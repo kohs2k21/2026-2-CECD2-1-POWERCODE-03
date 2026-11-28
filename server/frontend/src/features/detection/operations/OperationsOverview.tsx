@@ -7,11 +7,11 @@ import { Button } from "@/components/ui/button";
 import { ErrorState, LoadingState } from "@/components/ui/feedback";
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { methodName, versionLabel } from "@/features/detection/models/VersionList";
-import type { CatalogMethod } from "@/features/detection/models/modelsApi";
+import type { CatalogFrames, CatalogMethod } from "@/features/detection/models/modelsApi";
 import { HARD_TERM, SOFT_TERM, errorCode, softCondition } from "@/features/detection/rules/ruleDraft";
 import type { RuleSetState, SoftRuleField } from "@/features/detection/rules/ruleSetApi";
 import { DASH, msText, numberText, percentText, stampText } from "@/features/operations/format";
-import { frameLabels, frameOfModelKey, frameText, frameTrainable, methodsOfFrame, modelFrames, notTrainableReason, type ModelFrame } from "@/features/detection/models/modelFrames";
+import { frameName, frameOfModelKey, frameText, frameTrainable, methodsOfFrame, modelFrames, notTrainableReason, type ModelFrame } from "@/features/detection/models/modelFrames";
 import { CAUSE_LABELS, hoursText, methodBadge, undecided } from "./methodStatus";
 import type { ActiveModel, MethodPeriod, MethodStatus, MethodStatusReport, OperationalState } from "./operationsApi";
 import { useMethodStatus } from "./useOperations";
@@ -71,13 +71,13 @@ const ruleRows = (rules: RuleSetState, fields: SoftRuleField[]): RuleRow[] => [
 ];
 
 /** 빈 자리 한 줄: `운영 중인 <틀>이 없습니다` + 학습할 수 있는 알고리즘이 없으면 카탈로그 사유 코드 그대로(카탈로그를 읽은 뒤에만 자리를 나눈다). */
-const EmptySlotRow = ({ frame, methods }: { frame: ModelFrame; methods: CatalogMethod[] }) => (
+const EmptySlotRow = ({ frame, name, methods }: { frame: ModelFrame; name: string; methods: CatalogMethod[] }) => (
   <TableRow data-frame={frame} data-empty-slot={frame}>
     <TableHead scope="row" className="h-auto font-normal">
-      <span className="grid gap-0.5"><strong className="font-semibold">{frameLabels[frame]}</strong><span className="text-muted-foreground">{frameText.none}</span></span>
+      <span className="grid gap-0.5"><strong className="font-semibold">{name}</strong><span className="text-muted-foreground">{frameText.none}</span></span>
     </TableHead>
     <TableCell colSpan={STAT_HEAD.length + 2} className="whitespace-normal text-muted-foreground">
-      {frameText.emptySlot(frame)}
+      {frameText.emptySlot(name)}
       {!frameTrainable(methods) && ` · ${frameText.noTrainable}(${methods.length ? methods.map((method) => `${method.displayName} ${notTrainableReason(method)}`).join(", ") : frameText.noAlgorithm})`}
     </TableCell>
   </TableRow>
@@ -88,11 +88,13 @@ const NameCell = ({ name, note }: { name: ReactNode; note: string }) => (
 );
 
 /** 운영 버전 상태(사용자 9.6 운영 버전 overview): 지금 운영 중인 룰·모델과 방법별 작동 상태. 판정 정책은 보이지 않는다. */
-export const OperationsOverview = ({ state, rules, fields, methods, onRetire }: {
+export const OperationsOverview = ({ state, rules, fields, methods, frames, onRetire }: {
   state: OperationalState;
   rules: RuleSetState;
   fields: SoftRuleField[];
   methods: CatalogMethod[] | undefined;
+  /** 카탈로그 틀 이름(`frames.<frame>.displayName`). */
+  frames?: CatalogFrames;
   onRetire: (model: ActiveModel) => void;
 }) => {
   const location = useLocation();
@@ -169,7 +171,7 @@ export const OperationsOverview = ({ state, rules, fields, methods, onRetire }: 
                     <TableRow key={model.configVersionId} data-method={`ml:${model.modelKey}`} data-frame={frame ?? "unknown"}>
                       <TableHead scope="row" className="h-auto font-normal">
                         <span className="grid gap-0.5">
-                          {frame ? <strong className="font-semibold">{frameLabels[frame]}</strong> : <span className="text-muted-foreground">{methods ? frameText.unknownFrame : DASH}</span>}
+                          {frame ? <strong className="font-semibold">{frameName(frame, frames)}</strong> : <span className="text-muted-foreground">{methods ? frameText.unknownFrame : DASH}</span>}
                           <span>{methodName(methods, model.modelKey)}</span>
                         </span>
                       </TableHead>
@@ -181,7 +183,7 @@ export const OperationsOverview = ({ state, rules, fields, methods, onRetire }: 
                       <TableCell><Button size="sm" variant="outline" onClick={() => onRetire(model)}>운영에서 제외</Button></TableCell>
                     </TableRow>
                   );
-                }) : frame ? [<EmptySlotRow key={frame} frame={frame} methods={methodsOfFrame(methods, frame)} />] : []))}
+                }) : frame ? [<EmptySlotRow key={frame} frame={frame} name={frameName(frame, frames)} methods={methodsOfFrame(methods, frame)} />] : []))}
               </TableBody>
             </Table>
           </div>

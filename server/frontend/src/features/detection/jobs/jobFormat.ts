@@ -1,6 +1,6 @@
 import { paths, urlOptions } from "@/app/routes";
 import { frameOfMethod, modelLabelText } from "@/features/detection/models/modelFrames";
-import type { CatalogMethod } from "@/features/detection/models/modelsApi";
+import type { CatalogFrames, CatalogMethod } from "@/features/detection/models/modelsApi";
 import { DASH, dayText } from "@/features/operations/format";
 import type { JobListItem, JobResultLinks, JobStatus } from "./jobsApi";
 
@@ -56,14 +56,16 @@ const period = (input: Record<string, unknown>) => (text(input.from) || text(inp
  * 모델 키 → `행 단위 모델 · Isolation Forest`(틀 이름 · 카탈로그 표시 이름, modelFrames.ts). 틀을 모르면 표시 이름, 카탈로그에 없으면 키 그대로.
  * 키 생략 학습은 기본 IF다(trainer-service.md).
  */
-export const modelName = (methods: CatalogMethod[] | undefined, key: unknown) => {
+export const modelName = (methods: CatalogMethod[] | undefined, key: unknown, frames?: CatalogFrames) => {
   const modelKey = text(key) ?? "iforest";
   const method = methods?.find((item) => item.methodId === `ml:${modelKey}`);
-  return modelLabelText(frameOfMethod(method), method?.displayName) ?? method?.displayName ?? modelKey;
+  return modelLabelText(frameOfMethod(method), method?.displayName, frames) ?? method?.displayName ?? modelKey;
 };
 
 export type JobNames = {
   methods?: CatalogMethod[];
+  /** 카탈로그 틀 이름(`frames`). */
+  frames?: CatalogFrames;
   /** 평가 세트 id → 이름. 모르면 id 앞 8자리. */
   setName?: (id: string) => string | null;
   /** 모델 버전 id → 표시(`id8 · 이름`). */
@@ -77,7 +79,7 @@ export const jobTarget = (job: Pick<JobListItem, "kind" | "inputSpec">, names: J
   const version = (id: unknown) => (text(id) ? (names.versionLabel?.(String(id)) ?? short(id)) : DASH);
   switch (job.kind) {
     case "train":
-      return [modelName(names.methods, input.modelKey), period(input) ?? (text(input.snapshotId) ? `스냅샷 ${short(input.snapshotId)}` : null)].filter(Boolean).join(" · ");
+      return [modelName(names.methods, input.modelKey, names.frames), period(input) ?? (text(input.snapshotId) ? `스냅샷 ${short(input.snapshotId)}` : null)].filter(Boolean).join(" · ");
     case "evaluate":
       return `${version(input.configVersionId)} · ${text(input.purpose) ?? DASH}`;
     case "evaluation_set":

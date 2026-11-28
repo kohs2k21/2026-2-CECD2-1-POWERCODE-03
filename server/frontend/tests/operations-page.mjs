@@ -37,6 +37,7 @@ const { RadioGroup } = await import("../src/components/ui/radio-group.tsx");
 const { AuthSessionProvider } = await import("../src/services/auth/AuthSessionProvider.tsx");
 const { appRoutes } = await import("../src/app/appRoutes.tsx");
 const { useDraftStore } = await import("../src/stores/draftStore.ts");
+const { activeSetErrorText } = await import("../src/features/detection/operations/activeSetResult.tsx");
 const sample = await import("./evaluations-sample.ts");
 const { evaluationResponse } = await import("./evaluations-fake-api.mjs");
 const { methodBadge } = await import("../src/features/detection/operations/methodStatus.ts");
@@ -204,7 +205,7 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   const emptySlot = app.renderer.root.findAll((node) => node.type === "tr" && node.props["data-empty-slot"] === "trend")[0];
   assert.equal(text(emptySlot.children), "시계열 모델없음운영 중인 시계열 모델이 없습니다 · 학습할 수 있는 알고리즘 없음(Extended Isolation Forest research_only)");
   assert.ok(app.renderer.root.findAll((node) => node.type === "th").some((node) => text(node.children) === "자리 · 모델"));
-  assert.ok(app.shown().includes("틀마다 자리로 묶어 보임 · 같은 알고리즘이면 교체, 다른 알고리즘은 추가 운영(틀 안 교체는 아직 없음)"));
+  assert.ok(app.shown().includes("틀마다 1개 운영 · 같은 틀이면 교체(알고리즘이 달라도), 빈 틀이면 추가"));
   assert.ok(!app.shown().includes("모델 종류마다 운영 버전 1개"));
   assert.ok(app.shown().includes("판정 없이 실패 4건 · 최근 1시간 · 작업 실패 1 · 룰 세트 읽기 실패 1 · operational_state_unavailable 2 · 방법별 집계와 별도"));
   assert.ok(app.shown().includes("2a91e6d7 · V3 → 4d2f7c10 · V4"));
@@ -253,7 +254,24 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   await pressDialog(failing, "운영에서 제외");
   await wait(() => failing.shown().includes("active_set_revision_conflict · 운영 모델 4d2f7c10 · V4 유지"), "failure kept");
   await failing.cleanup();
+
+  // 두 틀 규칙 거절(model-version.md "두 틀 — 활성 집합 규칙" 절)은 코드 대신 문장으로(틀 이름은 카탈로그 frames).
+  operational = freshState();
+  routes = baseRoutes({ [`POST /api/configurations/${V_ACTIVE}/applications`]: () => json({ code: "active_frame_occupied:row" }, 422) });
+  const occupied = await mount("/detection/operations", { up: false });
+  await wait(() => occupied.button("운영에서 제외"), "retire button");
+  await occupied.click("운영에서 제외");
+  await approveDialog(occupied);
+  await pressDialog(occupied, "운영에서 제외");
+  await wait(() => occupied.shown().includes("이 변경 뒤 행 단위 모델이 2개 이상이 되어 저장하지 않았습니다 · 틀마다 1개만 운영할 수 있습니다 · 운영 모델 4d2f7c10 · V4 유지"), "readable refusal");
+  assert.ok(!occupied.shown().includes("active_frame_occupied"), "the code itself is not shown");
+  await occupied.cleanup();
 }
+assert.equal(activeSetErrorText("active_frame_empty:trend"), "운영 중인 시계열 모델이 없어 교체하지 않았습니다");
+assert.equal(activeSetErrorText("active_frame_occupied:row", { row: { displayName: "행 모델" } }), "이 변경 뒤 행 모델이 2개 이상이 되어 저장하지 않았습니다 · 틀마다 1개만 운영할 수 있습니다", "catalog frame name");
+assert.equal(activeSetErrorText("frame_mismatch:ml:iforest"), "모델 버전에 기록된 틀이 방법 목록의 틀과 달라 운영에 넣지 않았습니다");
+assert.equal(activeSetErrorText("active_frame_occupied:window"), "이 변경 뒤 같은 틀의 모델이 2개 이상이 되어 저장하지 않았습니다 · 틀마다 1개만 운영할 수 있습니다");
+assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_revision_conflict", "other codes unchanged");
 
 // 3) 복원: 지금과 다른 이전 집합만 후보(빈 집합 제외). 전용 경로로 targetRevision·confirmRetire.
 {

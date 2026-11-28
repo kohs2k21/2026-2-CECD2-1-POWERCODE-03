@@ -22,10 +22,16 @@ export type CatalogMethod = {
   parameterSchemaStatus: string;
   defaults: Record<string, unknown> | null;
   inputRequirements: { unit?: string; featureSet?: string; maxFeatures?: number; minTrainRows?: number; numericOnly?: boolean };
+  /** 틀(method-catalog v3 — `row`|`trend`). 없으면 화면은 틀 미확인으로 둔다. */
+  frame?: string;
+  resultCode?: string;
 };
+/** 틀 이름·틀별 추천(method-catalog v3 최상위 `frames`). 추천은 셋이 함께 null이거나 함께 값. */
+export type CatalogFrame = { displayName?: string; recommendedMethodId?: string | null; recommendedParameters?: Record<string, unknown> | null; evidence?: unknown };
+export type CatalogFrames = Partial<Record<"row" | "trend", CatalogFrame>>;
 export type TimeBasis = "esb_occurred_at" | "persisted_at";
 export type Capabilities = {
-  methodCatalog: { catalogVersion: string; methods: CatalogMethod[] };
+  methodCatalog: { catalogVersion: string; methods: CatalogMethod[]; frames?: CatalogFrames };
   snapshot: { timeBasis: TimeBasis };
   /** 값이 없으면 지원하지 않는 것으로 본다. */
   training?: { excludedIntervals?: boolean };

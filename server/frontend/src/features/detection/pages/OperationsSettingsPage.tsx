@@ -74,6 +74,7 @@ export const OperationsSettingsPage = () => {
   const [restoring, setRestoring] = useState(false);
   const [busy, setBusy] = useState(false);
   const methods = capabilities.data?.methodCatalog.methods;
+  const frames = capabilities.data?.methodCatalog.frames;
   // 하위 화면 뒤로가기는 들어온 영역으로: 모델 교체(운영 버전 상태 위 명령) → 운영 버전 상태, 작업 목록 → 작업
   const replaceState = { returnTo: sectionReturnTo(location, detectionSections.operationsStatus) } satisfies DetectionReturnState;
   const jobsState = { returnTo: sectionReturnTo(location, detectionSections.operationsJobs) } satisfies DetectionReturnState;
@@ -90,7 +91,7 @@ export const OperationsSettingsPage = () => {
     try {
       setBanner(changedBanner(await call(current.revision), current.models));
     } catch (error) {
-      setBanner(failedBanner(operation, error, current.models));
+      setBanner(failedBanner(operation, error, current.models, frames));
     } finally {
       setBusy(false);
       setRetiring(null);
@@ -117,7 +118,7 @@ export const OperationsSettingsPage = () => {
       {loading && <LoadingState>운영 상태 조회 중…</LoadingState>}
       {failed && <ErrorState title={failed} onRetry={() => { void state.refetch(); void rules.refetch(); }} retryLabel="다시 조회" />}
       {state.data && rules.data && (
-        <OperationsOverview state={state.data} rules={rules.data} fields={fields.data ?? []} methods={methods} onRetire={setRetiring} />
+        <OperationsOverview state={state.data} rules={rules.data} fields={fields.data ?? []} methods={methods} frames={frames} onRetire={setRetiring} />
       )}
       <Recommendations />
       <ActiveHistoryCard history={history} methods={methods} />

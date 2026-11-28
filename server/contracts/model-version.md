@@ -244,6 +244,7 @@ Status: draft
   - **`n_ml` = 행 틀 활성 모델 수**(0 또는 1). PROCESS 판정의 ML 방법은 행 틀 모델뿐이고 시계열 틀 모델은 PROCESS 판정 방법이 아니다. 공통 검사 (2) 정책 정합의 `n_ml`도 이 값
 - 비교 평가·교체 추천은 틀 단위([config-comparison-evaluation.md](config-comparison-evaluation.md) "두 틀 단위 비교" 절): `acceptedRecommendation` stale 기준 = **같은 틀의 활성 변경**(그 틀의 현재 활성 버전 ≠ 추천 기준선, 빼기로 비게 된 경우 포함), 다른 틀의 활성화·빼기만으로는 stale 아님. 자동 비교 상대 = 같은 틀의 활성 버전
 - 시계열 버전: 지금 시계열 틀에는 실행 가능한 방법이 없어 시계열 버전은 기존 gate의 `not_executable`로 활성화되지 않는다. 비교 평가도 접수에서 거절하고 학습 뒤 자동 비교는 생략한다(`comparison_frame_unsupported:trend`). 시계열 버전의 적용 관문·실행 가능 표시(`executable.trend`)는 후속 계약
+- API 저장 검사 [구현 — 활성 집합 저장]: `backend/src/services/activeModelSet.ts`가 이 절의 `apply`·`replace`·`restore` 틀 규칙(`frame_mismatch:<methodId>` → `active_frame_occupied:<frame>`·`active_frame_empty:<frame>` 순서), 활성화 항목 `frame` 복사, 저장 직전 틀당 1개 재검사, `acceptedRecommendation` stale의 같은 틀 기준, "탐지 방법 0개"의 행 틀 모델 수(활성 집합 변경·룰 세트 저장 공통, `ruleSetStore.ts` `activeModelCount`)를 적용한다. 구현에서 정한 값: 새 스냅샷의 모든 항목은 `frame`을 `row`|`trend` 문자열로 쓴다(키 없음·`null`은 `row`로 채워 쓰고 `null`은 쓰지 않음, 그대로 남는 항목 포함). 저장 직전 틀 점유 재검사는 `retire`에 걸지 않는다(모델 수를 늘리지 않으므로 — 이미 저장된 집합이 틀당 1개를 어겨도 빼기로 정리할 수 있게). 복원 변경 목록은 들어오는 버전마다 같은 틀의 빠지는 버전 하나를 `previousConfigVersionId`로 잇고 나머지는 `retired`. `acceptedRecommendation`의 형식·`modelKey` 일치 검사와 비교 평가 접수(`comparison_frame_mixed` 등)는 아직 `modelKey` 기준이다(비교 계약 "두 틀 단위 비교" 절 구현과 함께 바꿈)
 
 ## 운영 설정 — `detectionPolicy` 전역 값 [확정 11/02 Q-M1, Q-M2 귀결 — Detector 11/02 동의]
 

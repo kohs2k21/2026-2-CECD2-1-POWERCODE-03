@@ -9,6 +9,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { methodName, versionLabel } from "@/features/detection/models/VersionList";
 import type { CatalogMethod } from "@/features/detection/models/modelsApi";
+import { activeSlotOf } from "@/features/detection/models/modelFrames";
 import { errorCode } from "@/features/detection/rules/ruleDraft";
 import { DASH, stampText } from "@/features/operations/format";
 import type { ActiveChange, ActiveHistoryItem, ActiveModel } from "./operationsApi";
@@ -114,11 +115,18 @@ export const RestoreDialog = ({ candidates, current, methods, busy, onCancel, on
   const [picked, setPicked] = useState(candidates[0] ? String(candidates[0].revision) : "");
   const [checked, setChecked] = useState(false);
   const item = candidates.find((candidate) => String(candidate.revision) === picked);
-  // 와이어프레임: 같은 종류 운영 모델이 있으면 '현재 X 자리', 없으면 '추가 운영'. 그 버전 집합에 같은 종류가 없는 지금 운영 모델은 빠지므로
-  // 이력 표기와 같이 'X → 제외'로 보인다(확인 체크가 그 제외 확인을 겸한다).
+  // 와이어프레임: 같은 틀(자리)에 운영 모델이 있으면 '현재 X 자리', 없으면 '추가 운영'. 들어오는 버전 하나가 같은 틀의 빠지는 운영 모델 하나를 잇고,
+  // 이어지지 않고 빠지는 운영 모델은 이력 표기와 같이 'X → 제외'로 보인다(확인 체크가 그 제외 확인을 겸한다).
+  // 틀은 활성 집합 항목 값(activeSlotOf), 짝짓기는 서버 복원 변경 목록과 같다(model-version.md "두 틀 — 활성 집합 규칙" 절).
   const slot = (models: ActiveModel[]) => {
-    const replaced = current.filter((model) => models.some((other) => other.modelKey === model.modelKey && other.configVersionId !== model.configVersionId));
-    const removed = current.filter((model) => !models.some((other) => other.modelKey === model.modelKey));
+    const has = (list: ActiveModel[], model: ActiveModel) => list.some((other) => other.configVersionId === model.configVersionId);
+    const leaving = current.filter((model) => !has(models, model));
+    const replaced: ActiveModel[] = [];
+    for (const incoming of models.filter((model) => !has(current, model))) {
+      const previous = leaving.find((model) => activeSlotOf(model) === activeSlotOf(incoming) && !has(replaced, model));
+      if (previous) replaced.push(previous);
+    }
+    const removed = leaving.filter((model) => !has(replaced, model));
     return `${replaced.length ? ` · 현재 ${modelsText(replaced)} 자리` : " · 추가 운영"}${removed.length ? ` · ${modelsText(removed)} → 제외` : ""}`;
   };
   return (

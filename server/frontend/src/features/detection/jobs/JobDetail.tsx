@@ -61,7 +61,7 @@ const inputItems = (job: JobDetail, names: JobNames): { label: string; value: Re
   switch (job.kind) {
     case "train":
       return [
-        { label: "모델", value: modelName(names.methods, input.modelKey) },
+        { label: "모델", value: modelName(names.methods, input.modelKey, names.frames) },
         { label: "학습 기간", value: text(input.from) ? periodOf(input) : text(input.snapshotId) ? `스냅샷 ${id8(input.snapshotId)}` : DASH },
         { label: "입력 변수 세트", value: text(input.featureSetId) ? <Mono>{String(input.featureSetId)}</Mono> : DASH },
         { label: "요청 파라미터", value: parametersText(input.parameters) },

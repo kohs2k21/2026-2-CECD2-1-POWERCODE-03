@@ -2,7 +2,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { versionLabel } from "@/features/detection/models/VersionList";
 import { cn } from "@/lib/utils";
-import { frameLabels, frameOfModelKey, frameText, modelFrames, type ModelFrame } from "@/features/detection/models/modelFrames";
+import { frameName, frameOfModelKey, frameText, modelFrames, type ModelFrame } from "@/features/detection/models/modelFrames";
 import { useCapabilities } from "@/features/detection/models/useModels";
 import { MAX_COMPARE } from "./compareDraft";
 import type { CompareVersion } from "./evaluationsApi";
@@ -20,7 +20,8 @@ export const TargetStep = ({ versions, picked, included, setLabel, onToggle }: {
   onToggle: (id: string, checked: boolean) => void;
 }) => {
   const total = picked.length + included.length;
-  const methods = useCapabilities().data?.methodCatalog.methods;
+  const catalog = useCapabilities().data?.methodCatalog;
+  const methods = catalog?.methods;
   const frameOf = (version: CompareVersion) => frameOfModelKey(methods, version.modelKey);
   // 버전이 있는 틀만(빈 틀 묶음은 그리지 않음), 틀 순서대로 + 틀 미확인.
   const groups = [...modelFrames.map((frame) => ({ frame: frame as ModelFrame | null, items: versions.filter((version) => frameOf(version) === frame) })),
@@ -31,8 +32,8 @@ export const TargetStep = ({ versions, picked, included, setLabel, onToggle }: {
       <h3 className="text-sm font-medium">비교 모델 · 현재 운영 포함 최대 {MAX_COMPARE}개</h3>
       <p className="text-sm">평가 세트: <strong className="font-semibold">{setLabel}</strong></p>
       {groups.map(({ frame, items }) => (
-      <div key={frame ?? "unknown"} className="grid gap-2" role="group" aria-label={`${frame ? frameLabels[frame] : frameText.unknownFrame} 모델 버전 목록`} data-frame-group={frame ?? "unknown"}>
-        <h4 className="text-sm font-medium text-muted-foreground">{frame ? frameLabels[frame] : frameText.unknownFrame}</h4>
+      <div key={frame ?? "unknown"} className="grid gap-2" role="group" aria-label={`${frame ? frameName(frame, catalog?.frames) : frameText.unknownFrame} 모델 버전 목록`} data-frame-group={frame ?? "unknown"}>
+        <h4 className="text-sm font-medium text-muted-foreground">{frame ? frameName(frame, catalog?.frames) : frameText.unknownFrame}</h4>
         {items.filter((version) => version.active).map((version) => {
           const inside = included.includes(version);
           return (

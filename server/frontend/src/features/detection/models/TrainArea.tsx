@@ -20,7 +20,7 @@ import { FeatureStep, useFeatureSets } from "./FeatureStep";
 import { ModelStep } from "./ModelStep";
 import { DAY_MINUTES, minuteDay } from "./period";
 import { PeriodStep } from "./PeriodStep";
-import { frameLabels, frameNotes, frameText, frameTrainable, methodsOfFrame, notTrainableReason } from "./modelFrames";
+import { frameName, frameNotes, frameText, frameTrainable, methodsOfFrame, notTrainableReason } from "./modelFrames";
 import { draftFingerprint, freshDraft, jobBlocksRequest, modelKeyOf, readTrainDraft, readinessIssues, selectedMethod, trainRequest, writeTrainDraft, type PeriodDraft, type TrainDraft } from "./trainDraft";
 import { VERSIONS_QUERY, useCapabilities, useTrainJob } from "./useModels";
 import { detectionSections, sectionReturnTo } from "../detectionToc";
@@ -88,6 +88,7 @@ export const TrainArea = () => {
   const sourceId = sources.data?.[0]?.id ?? "";
   const featureSets = useFeatureSets(sourceId);
   const methods = methodsOfFrame(capabilities.data?.methodCatalog.methods, frame);
+  const nameOf = (value: typeof frame) => frameName(value, capabilities.data?.methodCatalog.frames);
   const trainable = frameTrainable(methods);
   const method = selectedMethod(methods, draft.modelKey);
   const featureSet = featureSets.data?.items.find((item) => item.id === draft.featureSetId) ?? null;
@@ -176,14 +177,14 @@ export const TrainArea = () => {
       <SectionCard id={detectionSections.modelsTrain.id} title={detectionSections.modelsTrain.label}>
         {jobId && <TrainJobStatus jobId={jobId} returnTo={sectionReturnTo(location, detectionSections.modelsTrain)} />}
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm" data-train-frame={frame}>
-          <span>{frameText.trainFrame}: <strong className="font-semibold">{frameLabels[frame]}</strong></span>
+          <span>{frameText.trainFrame}: <strong className="font-semibold">{nameOf(frame)}</strong></span>
           <span className="text-muted-foreground">{frameNotes[frame]}</span>
-          <Link className="text-link underline-offset-2 hover:underline" to={frameOption.hrefFor(other)}>{frameText.switchTo(other)}</Link>
+          <Link className="text-link underline-offset-2 hover:underline" to={frameOption.hrefFor(other)}>{frameText.switchTo(nameOf(other))}</Link>
         </p>
         {capabilities.data && !trainable && (
           <Alert role="status" data-train-blocked={frame}>
             <AlertDescription>
-              <p>{frameText.blocked(frame)}</p>
+              <p>{frameText.blocked(nameOf(frame))}</p>
               <ul className="mt-1 grid gap-0.5">
                 {methods.map((item) => <li key={item.methodId}>{item.displayName} · <span className="font-mono">{notTrainableReason(item)}</span></li>)}
                 {methods.length === 0 && <li>{frameText.noAlgorithm}</li>}

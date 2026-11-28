@@ -19,8 +19,9 @@ type ParameterRule = {
   type?: 'integer' | 'number' | 'string' | 'boolean'; const?: unknown; enum?: unknown[];
   minimum?: number; maximum?: number; exclusiveMinimum?: number; exclusiveMaximum?: number;
 };
+export type ModelFrame = 'row' | 'trend';
 export type MlMethod = {
-  methodId: string; kind: 'ml'; displayName: string; status: string; methodVersion: string;
+  methodId: string; kind: 'ml'; displayName: string; status: string; methodVersion: string; frame: ModelFrame; resultCode: string;
   executable: { process: boolean; window: boolean }; executableReason?: { process?: string; window?: string };
   parameterSchema: { additionalProperties?: boolean; required?: string[]; properties: Record<string, ParameterRule> };
   defaults: Record<string, unknown> | null; inputRequirements: Record<string, unknown>;
@@ -30,13 +31,19 @@ type MethodCatalog = {
   hardRules: Record<string, unknown>;
   softRule: { displayName: string; instanceIdPattern: string; operators: readonly SoftRuleOperator[]; severities: readonly string[]; maxRules: number; thresholdSerialization: string };
   softRuleFields: readonly SoftRuleField[]; methods: readonly MlMethod[];
+  /** 틀 이름·틀별 추천(method-catalog.md 틀·결과 코드·틀별 추천 절, v3). */
+  frames: Record<ModelFrame, { displayName: string; recommendedMethodId: string | null; recommendedParameters: Record<string, unknown> | null; evidence: unknown }>;
 };
+const FRAMES: readonly ModelFrame[] = ['row', 'trend'];
 
 function readCatalog(): MethodCatalog {
   const value = JSON.parse(readFileSync(new URL('../../../contracts/method-catalog.json', import.meta.url), 'utf8'));
   if (typeof value?.catalogVersion !== 'string' || !Array.isArray(value.softRuleFields) || !Array.isArray(value.methods) || !value.softRule) {
     throw new Error('method_catalog_invalid');
   }
+  // 활성 집합 틀 검사가 방법별 frame에 기대므로 v3 틀 값이 없거나 다르면 시작에서 실패한다.
+  if (!FRAMES.every((frame) => typeof value.frames?.[frame]?.displayName === 'string') ||
+      !value.methods.every((method: { frame?: unknown }) => FRAMES.includes(method.frame as ModelFrame))) throw new Error('method_catalog_invalid');
   return value;
 }
 
@@ -54,14 +61,11 @@ export const mlMethod = (modelKey: unknown) =>
   typeof modelKey === 'string' ? ML_METHODS.find((method) => modelKeyOf(method) === modelKey) : undefined;
 
 /**
- * 머신러닝 모델의 틀(models-ui.md 틀 절): 카탈로그 `inputRequirements.unit`으로만 정한다(`process_row` → row, `aggregated_window` → trend).
- * `executable.window`는 예전 시간창 경로 표시용이라 쓰지 않는다. 카탈로그에 없거나 unit이 다르면 null.
+ * 머신러닝 모델의 틀(method-catalog.md 틀·결과 코드·틀별 추천 절): 카탈로그 방법 항목의 `frame` 그대로. 카탈로그에 없으면 null.
+ * `executable.window`로 틀을 정하지 않는다.
  */
-export type ModelFrame = 'row' | 'trend';
-export const frameOfMethod = (method: Pick<MlMethod, 'inputRequirements'> | undefined): ModelFrame | null => {
-  const unit = method?.inputRequirements?.unit;
-  return unit === 'process_row' ? 'row' : unit === 'aggregated_window' ? 'trend' : null;
-};
+export const frameOfMethod = (method: Pick<MlMethod, 'frame'> | undefined): ModelFrame | null =>
+  method && FRAMES.includes(method.frame) ? method.frame : null;
 /**
  * 응답에 덧붙이는 모델 이름표(analysis-ui.md `mlModels`, operations-ui.md `models[]`): 키 그대로 + 카탈로그 표시 이름·틀.
  * 카탈로그에 없는 키(옛 데이터 등)는 methodName·frame을 null로 둔다(지어내지 않음).

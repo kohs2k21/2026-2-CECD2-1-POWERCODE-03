@@ -1,5 +1,5 @@
 // 활성 모델 집합(model-version.md 활성 집합 절)·운영 상태 일관 읽기·방법별 운영 상태(operations-ui.md) 통합 시험:
-// 인증·권한, gate(평가·실행 가능·산출물·v3), apply·replace·retire·restore, 리비전 충돌, 같은 modelKey 1개, 탐지 방법 0개, 추천 수락 불일치,
+// 인증·권한, gate(평가·실행 가능·산출물·v3), apply·replace·retire·restore, 리비전 충돌, 틀당 1개(두 틀 — 활성 집합 규칙 절), 탐지 방법 0개, 추천 수락 불일치,
 // 멱등키, 이력, v1·v2 경로 유지, 방법별 집계(성공·미판정·사유·기한 초과·첫 실행 대기 기준 시각·모델 버전 구분·옛 판정), 503.
 // 로컬 전용 새 QA 데이터베이스(qa_active_models*)만 허용한다. 실행 전 `npm run build`.
 import assert from 'node:assert/strict';
@@ -52,7 +52,7 @@ async function stopChild() {
 }
 
 /** 모델 버전 1개: 산출물(model·fit) + 학습 작업 + (선택) 적격 검증 평가. 합성 값만 쓴다. */
-async function seedVersion(sourceId, { modelKey = 'iforest', evaluation = true, artifacts = true, schemaVersion = 2, name = null, spec = {} } = {}) {
+async function seedVersion(sourceId, { modelKey = 'iforest', evaluation = true, artifacts = true, schemaVersion = 2, name = null, spec = {}, trainingSettings = {} } = {}) {
   const configId = id(), featureSet = id(), snapshot = id(), job = id(), model = id(), fit = id();
   await pool.query(`INSERT INTO ml_feature_sets(id,schema_version,transform_version,output_schema,content_hash,created_by_actor_id,created_at)
     VALUES($1,1,'t1','{}',$2,'fixture',clock_timestamp())`, [featureSet, sha(featureSet)]);
@@ -69,7 +69,7 @@ async function seedVersion(sourceId, { modelKey = 'iforest', evaluation = true, 
       VALUES($1,'model',$2,$3,1,$4,$5,$6,$7,'v1','t','{}',clock_timestamp())`, [model, `fixture/${model}`, sha(model), snapshot, featureSet, fit, job]);
   }
   await pool.query(`INSERT INTO ml_config_models(config_version_id,model_key,feature_set_id,model_artifact_id,fit_artifact_id,adapter_spec,training_settings,threshold_spec)
-    VALUES($1,$2,$3,$4,$5,'{}','{}','{}')`, [configId, modelKey, featureSet, artifacts ? model : null, artifacts ? fit : null]);
+    VALUES($1,$2,$3,$4,$5,'{}',$6::jsonb,'{}')`, [configId, modelKey, featureSet, artifacts ? model : null, artifacts ? fit : null, JSON.stringify(trainingSettings)]);
   let evaluationId = null;
   if (evaluation) {
     const evalJob = id();
@@ -142,6 +142,8 @@ try {
   const unknownSchema = await seedVersion(sourceId, { schemaVersion: 4 });
   // noSchema: schemaVersion 값이 null인 구성(키 자체가 없는 경우는 model-version-contract 단위 시험이 applicationEligibility로 확인).
   const noSchema = await seedVersion(sourceId, { schemaVersion: null });
+  // 버전 행 틀이 카탈로그(ml:iforest = row)와 다른 버전: 저장 시 frame 일치 검사로 거절.
+  const wrongFrame = await seedVersion(sourceId, { trainingSettings: { frame: 'trend' } });
 
   // 3) 형식·gate 거절은 집합을 바꾸지 않는다.
   assert.deepEqual(code(await apply(a.configId, { operation: 'apply', expectedRevision: 0 })), [400, 'invalid_application_request'], 'evaluationId is required');
@@ -156,6 +158,7 @@ try {
   // 판독할 수 없는 구성(schemaVersion 4·null)은 운영에 올리지 않는다(fail-closed). v3는 아래 10c에서 실제로 교체한다.
   assert.deepEqual(code(await apply(unknownSchema.configId, { operation: 'apply', evaluationId: unknownSchema.evaluationId, expectedRevision: 0 })), [422, 'config_schema_not_supported_yet']);
   assert.deepEqual(code(await apply(noSchema.configId, { operation: 'apply', evaluationId: noSchema.evaluationId, expectedRevision: 0 })), [422, 'config_schema_not_supported_yet']);
+  assert.deepEqual(code(await apply(wrongFrame.configId, { operation: 'apply', evaluationId: wrongFrame.evaluationId, expectedRevision: 0 })), [422, 'frame_mismatch:ml:iforest']);
   const conflict = await apply(a.configId, { operation: 'apply', evaluationId: a.evaluationId, expectedRevision: 5 });
   assert.deepEqual(code(conflict), [409, 'active_set_revision_conflict']);
   assert.equal(conflict.body.currentRevision, 0);
@@ -168,7 +171,7 @@ try {
   const applied = await apply(a.configId, { operation: 'apply', evaluationId: a.evaluationId, expectedRevision: 0 }, admin, key);
   assert.equal(applied.status, 200, JSON.stringify(applied.body));
   assert.deepEqual([applied.body.revision, applied.body.previousRevision, applied.body.appliesFrom], [1, 0, 'next_decision']);
-  assert.deepEqual(applied.body.models, [{ configVersionId: a.configId, modelKey: 'iforest', displayName: 'A', activatedAtRevision: 1 }]);
+  assert.deepEqual(applied.body.models, [{ configVersionId: a.configId, modelKey: 'iforest', frame: 'row', displayName: 'A', activatedAtRevision: 1 }]);
   assert.deepEqual(applied.body.changes, [{ type: 'activated', configVersionId: a.configId, modelKey: 'iforest' }], 'gate evidence stays in storage');
   assert.deepEqual((await apply(a.configId, { operation: 'apply', evaluationId: a.evaluationId, expectedRevision: 0 }, admin, key)).body, applied.body);
   assert.deepEqual(code(await apply(b.configId, { operation: 'apply', evaluationId: b.evaluationId, expectedRevision: 0 }, admin, key)), [409, 'idempotency_payload_conflict']);
@@ -176,13 +179,14 @@ try {
   assert.equal(stored.evaluationId, a.evaluationId);
   assert.deepEqual(Object.keys(stored.ruleSet).sort(), ['contentHash', 'contentHashVersion', 'revision']);
   assert.deepEqual(stored.activeModelSet, { before: 0, after: 1 });
-  assert.deepEqual(code(await apply(b.configId, { operation: 'apply', evaluationId: b.evaluationId, expectedRevision: 1 })), [422, 'active_model_key_duplicate:iforest']);
+  assert.deepEqual(code(await apply(b.configId, { operation: 'apply', evaluationId: b.evaluationId, expectedRevision: 1 })), [422, 'active_frame_occupied:row'], 'apply fills an empty frame only');
+  assert.equal((await stateOf()).activeModelSet.models[0].frame, 'row', 'the operational state carries the copied frame');
   const view = (await pool.query('SELECT active_model_set_revision AS r,active_models AS m FROM ops_operational_state')).rows[0];
   assert.deepEqual([Number(view.r), view.m.map((model) => model.configVersionId)], [1, [a.configId]], 'Detector reads the same set through the view');
   const listed = (await call(`/api/configurations/${a.configId}`, { token: admin })).body;
   assert.deepEqual([listed.active, listed.activeSince.revision], [true, 1]);
 
-  // 5) replace: 같은 modelKey 운영 버전과 교환.
+  // 5) replace: 같은 틀의 운영 버전과 교환.
   assert.deepEqual(code(await apply(b.configId, { operation: 'replace', evaluationId: b.evaluationId, expectedRevision: 1, expectedActiveVersionId: b.configId })), [409, 'active_version_mismatch']);
   assert.deepEqual(code(await apply(a.configId, { operation: 'replace', evaluationId: a.evaluationId, expectedRevision: 1, expectedActiveVersionId: a.configId })), [409, 'active_model_set_unchanged']);
   const replaced = await apply(b.configId, { operation: 'replace', evaluationId: b.evaluationId, expectedRevision: 1, expectedActiveVersionId: a.configId });
@@ -204,6 +208,8 @@ try {
   const retired = await apply(b.configId, { operation: 'retire', expectedRevision: 2, confirmRetire: true, note: '점검' });
   assert.equal(retired.status, 200, JSON.stringify(retired.body));
   assert.deepEqual([retired.body.revision, retired.body.models, retired.body.changes[0].type], [3, [], 'retired']);
+  assert.deepEqual(code(await apply(a.configId, { operation: 'replace', evaluationId: a.evaluationId, expectedRevision: 3, expectedActiveVersionId: b.configId })),
+    [422, 'active_frame_empty:row'], 'replace needs an operating version in the same frame');
 
   // 7) restore: 과거 집합을 새 리비전으로. 경로 :id는 쓰지 않는다. 빠지는 버전이 있으면 확인 필수.
   assert.deepEqual(code(await call('/api/active-models/restore', { method: 'POST', token: admin, body: { operation: 'restore', expectedRevision: 3, targetRevision: 0 } })), [409, 'active_model_set_unchanged']);
@@ -296,11 +302,26 @@ try {
   assert.deepEqual(dropResearch.body.models.map((model) => model.configVersionId), [b.configId], 'the kept version passes the gate again');
   assert.deepEqual(dropResearch.body.changes, [{ type: 'retired', configVersionId: research.configId, modelKey: 'minibatch_kmeans' }]);
 
+  // 10b-2) 이미 저장된 집합이 틀당 1개를 어길 때(틀 키 없는 과거 스냅샷에 행 틀 모델 2개): 추가·교체·같은 상태로의 복원은 거절하고 자동으로 줄이지 않는다.
+  // 운영에서 빼기는 모델 수를 늘리지 않아 그대로 된다(정리 경로).
+  const twoRows = await pushActiveModels(pool, [{ configVersionId: a.configId, modelKey: 'iforest' }, { configVersionId: b.configId, modelKey: 'iforest' }]);
+  assert.deepEqual((await stateOf()).activeModelSet.models.map((model) => model.frame), ['row', 'row'], 'old entries read as row');
+  assert.deepEqual(code(await apply(v3.configId, { operation: 'apply', evaluationId: v3.evaluationId, expectedRevision: twoRows })), [422, 'active_frame_occupied:row']);
+  assert.deepEqual(code(await apply(v3.configId, { operation: 'replace', evaluationId: v3.evaluationId, expectedRevision: twoRows, expectedActiveVersionId: b.configId })),
+    [422, 'active_frame_occupied:row'], 'replacing one still leaves two in the frame');
+  assert.equal(await revision(), twoRows);
+  const retiredA = await apply(a.configId, { operation: 'retire', expectedRevision: twoRows, confirmRetire: true });
+  assert.equal(retiredA.status, 200, JSON.stringify(retiredA.body));
+  assert.deepEqual(retiredA.body.models.map((model) => [model.configVersionId, model.frame]), [[b.configId, 'row']]);
+  assert.deepEqual(code(await call('/api/active-models/restore', { method: 'POST', token: admin, body: { operation: 'restore', expectedRevision: retiredA.body.revision, targetRevision: twoRows } })),
+    [422, 'active_frame_occupied:row'], 'a restore that breaks one per frame is refused');
+  assert.equal(await revision(), retiredA.body.revision);
+
   // 10c) 모델 버전(v3)은 v04 활성 집합 로더가 읽으므로 같은 gate로 교체된다. 버전 상세의 적용 가능 판단도 같은 결과다.
   const v3Before = (await call(`/api/configurations/${v3.configId}`, { token: admin })).body;
   assert.equal(v3Before.schemaVersion, 3);
   assert.deepEqual(v3Before.applicationEligibility, { eligible: true, evaluationId: v3.evaluationId, reason: null }, 'detail eligibility matches the gate');
-  const v3Replaced = await apply(v3.configId, { operation: 'replace', evaluationId: v3.evaluationId, expectedRevision: dropResearch.body.revision, expectedActiveVersionId: b.configId });
+  const v3Replaced = await apply(v3.configId, { operation: 'replace', evaluationId: v3.evaluationId, expectedRevision: retiredA.body.revision, expectedActiveVersionId: b.configId });
   assert.equal(v3Replaced.status, 200, JSON.stringify(v3Replaced.body));
   assert.deepEqual(v3Replaced.body.models.map((model) => [model.configVersionId, model.displayName]), [[v3.configId, 'V3']]);
   assert.deepEqual(v3Replaced.body.changes, [{ type: 'replaced', configVersionId: v3.configId, modelKey: 'iforest', previousConfigVersionId: b.configId }]);
@@ -314,7 +335,7 @@ try {
   assert.deepEqual(code(await call('/api/active-models/history', { token: admin })), [503, 'active_model_set_storage_unavailable']);
   assert.deepEqual(code(await call('/api/operations/method-status', { token: admin })), [503, 'operations_storage_unavailable']);
   assert.deepEqual(code(await call('/api/active-models/restore', { method: 'POST', token: admin, body: { operation: 'restore', expectedRevision: 5, targetRevision: 1, confirmRetire: true } })), [503, 'active_model_set_storage_unavailable']);
-  console.log('active-models integration passed: auth, operational state, gate, apply, replace, retire, restore, conflict, idempotency, history, legacy path, method status, 503');
+  console.log('active-models integration passed: auth, operational state, gate, frame rule, apply, replace, retire, restore, conflict, idempotency, history, legacy path, method status, 503');
 } finally {
   await stopChild();
   await pool.end();

@@ -59,6 +59,7 @@ export const useJobNames = (): JobNames => {
   const versions = useCompareVersions();
   return {
     methods: capabilities.data?.methodCatalog.methods,
+    frames: capabilities.data?.methodCatalog.frames,
     setName: (id) => sets.data?.items.find((set) => set.id === id)?.displayName ?? null,
     versionLabel: (id) => labelOf(versions.data, id),
   };

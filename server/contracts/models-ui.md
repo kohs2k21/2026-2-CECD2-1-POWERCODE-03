@@ -1,5 +1,5 @@
 Created: 2026-11-05T15:00:00+09:00
-Updated: 2026-11-28T18:00:00+09:00
+Updated: 2026-11-28T21:00:00+09:00
 Author: #128 Claude Code(WebUI builder)
 Status: current
 
@@ -24,10 +24,11 @@ Status: current
 
 ## 틀(행 단위 모델 / 시계열 모델)
 
-- 사용자 결정(11/28): 이상 탐지 ML의 기본 구조는 행 단위 모델 1개 + 시계열 모델 1개. 이 화면은 두 틀을 구역으로 나눠 보인다(표시 정리 단계 — 계약·API·활성 집합 규칙은 그대로)
-- 틀 판단: 방법 카탈로그 `inputRequirements.unit`만 — `process_row` → `row`(행 단위 모델), `aggregated_window` → `trend`(시계열 모델). `executable.window`는 예전 시간창 경로 표시용이라 쓰지 않는다. 버전의 틀은 그 버전 `modelKey`의 카탈로그 방법 틀, 카탈로그에 없는 키는 어느 구역에도 넣지 않는다
+- 사용자 결정(11/28): 이상 탐지 ML의 기본 구조는 행 단위 모델 1개 + 시계열 모델 1개. 이 화면은 두 틀을 구역으로 나눠 보인다. 운영(활성 집합)은 틀당 1개 — 규칙은 [model-version.md](model-version.md) "두 틀 — 활성 집합 규칙" 절, 운영 설정·모델 교체 화면은 [operations-ui.md](operations-ui.md)
+- 틀 판단: 방법 카탈로그(v3) 방법 항목의 `frame`(`row` = 행 단위 모델, `trend` = 시계열 모델)만. `frame`이 없는 방법은 틀 미확인으로 두고 `inputRequirements.unit` 등 다른 값으로 짐작하지 않는다. `executable.window`는 예전 시간창 경로 표시용이라 쓰지 않는다. 버전의 틀은 그 버전 `modelKey`의 카탈로그 방법 틀, 카탈로그에 없는 키는 어느 구역에도 넣지 않는다
 - 학습 가능 판단: 방법 하나가 학습 가능한가를 화면 공용 함수 하나(`modelFrames.ts` `methodTrainable`, 지금은 `executable.process`)로 정하고, 구역의 `학습 가능 m개`·[새 학습]·틀 학습 가능(`frameTrainable` = 그 틀에 학습 가능한 방법이 있는가)·3단계 선택 가능·기본 선택이 모두 이것을 쓴다. 시계열 틀 전용 실행 표시가 생기면 이 함수만 바꾼다. 지금 카탈로그는 시계열 틀이 연구 중인 Extended Isolation Forest 하나라 시계열 구역은 `현재 운영: 없음`·[새 학습] 비활성이 사실과 같다
-- 틀 이름·문구는 화면 한 곳(`modelFrames.ts`)에 둔다. 카탈로그가 틀 이름을 주게 되면 그곳만 바꾼다
+- 틀 이름: 카탈로그 `frames.<frame>.displayName`(지금 `행 단위 모델`·`시계열 모델`). 카탈로그를 읽지 않는 자리(목차·판정 분석·운영 현황 위젯)와 카탈로그에 이름이 없을 때는 화면 한 곳(`modelFrames.ts`)의 같은 기본 이름. 그 밖의 틀 문구도 그 파일에 둔다
+- 틀별 추천(`frames.<frame>.recommendedMethodId`): null이면 아무것도 표시하지 않는다(추천 배지를 만들지 않음). 값이 있을 때의 표시는 후속
 - 추천 표시(배지 `추천`)는 카탈로그에 추천 정보가 생긴 뒤에 둔다(지금은 없음)
 - 학습 요청 본문은 그대로(`modelKey`만 보낸다 — 틀은 카탈로그로 정해진다)
 

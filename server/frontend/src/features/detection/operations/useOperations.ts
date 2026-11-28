@@ -50,7 +50,7 @@ export const useRecentComparisons = () =>
     },
   });
 
-/** 교체 근거(와이어프레임 commonRun): 현재 운영 버전과 선택 버전이 모두 측정된 가장 최근 비교. 같은 종류 운영 모델이 없으면 선택 버전이 측정된 가장 최근 비교. */
+/** 교체 근거(와이어프레임 commonRun): 현재 운영 버전과 선택 버전이 모두 측정된 가장 최근 비교. 같은 틀의 운영 모델이 없으면 선택 버전이 측정된 가장 최근 비교. */
 export const evidenceFor = (details: ComparisonDetail[] | undefined, baseline: string | null, target: string | null) => {
   if (!details || !target) return null;
   return details.find((detail) => {

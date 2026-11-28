@@ -5,7 +5,8 @@ import type { Actor } from "@/features/detection/rules/ruleSetApi";
  * 운영 설정·모델 교체 API(model-version.md 활성 집합·일관 읽기 절, operations-ui.md 방법별 운영 상태 절). 판단 없이 조회·요청만 한다.
  * 판정 정책(detectionPolicy)은 응답에 있어도 화면에 쓰지 않는다(사용자 11/02 Q-M10).
  */
-export type ActiveModel = { configVersionId: string; modelKey: string; displayName: string | null; activatedAtRevision: number };
+/** `frame`: 활성화 때 복사한 틀(키 없는 과거 항목은 서버가 row로 채워 보낸다). */
+export type ActiveModel = { configVersionId: string; modelKey: string; frame?: string; displayName: string | null; activatedAtRevision: number };
 export type OperationalState = {
   ruleSet: { revision: number; contentHash: string; contentHashVersion: number; savedAt: string; savedBy: Actor };
   activeModelSet: { revision: number; models: ActiveModel[]; changedAt: string; changedBy: Actor; restoredFromRevision: number | null };
@@ -73,7 +74,7 @@ export type AcceptedRecommendation = { comparisonJobId: string; modelKey: string
 export type ActiveSetChanged = { revision: number; previousRevision: number; models: ActiveModel[]; changes: Omit<ActiveChange, "displayName">[]; changedAt: string };
 
 const applications = (configVersionId: string) => `/api/configurations/${encodeURIComponent(configVersionId)}/applications`;
-/** 같은 종류 운영 모델이 없으면 추가 운영(apply), 있으면 그 자리 교체(replace). */
+/** 같은 틀에 운영 모델이 없으면 추가(apply), 있으면 그 자리 교체(replace — 알고리즘이 달라도). */
 export const requestReplace = (target: string, input: { evaluationId: string; expectedRevision: number; baseline: string | null; acceptedRecommendation: AcceptedRecommendation | null }) =>
   httpClient.post<ActiveSetChanged>(applications(target), input.baseline
     ? { operation: "replace", evaluationId: input.evaluationId, expectedRevision: input.expectedRevision, expectedActiveVersionId: input.baseline, ...(input.acceptedRecommendation ? { acceptedRecommendation: input.acceptedRecommendation } : {}) }

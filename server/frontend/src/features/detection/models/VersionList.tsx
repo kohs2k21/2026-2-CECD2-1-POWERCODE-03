@@ -13,7 +13,7 @@ import { fullText } from "./period";
 import { modelKeyOf } from "./trainDraft";
 import { useCapabilities, useVersions } from "./useModels";
 import { detectionSections, frameSectionIds, sectionReturnTo } from "../detectionToc";
-import { frameLabels, frameNotes, frameOfModelKey, frameText, frameTrainable, methodTrainable, methodsOfFrame, notTrainableReason, type ModelFrame } from "./modelFrames";
+import { frameName, frameNotes, frameOfModelKey, frameText, frameTrainable, methodTrainable, methodsOfFrame, notTrainableReason, type ModelFrame } from "./modelFrames";
 
 export const TIME_BASIS_LABELS = { esb_occurred_at: "ESB 발생 시각 기준", persisted_at: "저장 시각 기준" } as const;
 export const periodText = (period: TrainingPeriod | null) =>
@@ -89,7 +89,7 @@ export const FrameVersionsSection = ({ frame, versions }: { frame: ModelFrame | 
   const items = all.items.filter(inFrame);
   const rows = [...items.filter((version) => version.active), ...items.filter((version) => !version.active)];
   const trainable = frameTrainable(methods);
-  const section = frame ? { id: frameSectionIds[frame], label: frameLabels[frame] } : unknownSection;
+  const section = frame ? { id: frameSectionIds[frame], label: frameName(frame, capabilities.data?.methodCatalog.frames) } : unknownSection;
   const trainTo = frame ? { pathname: paths.detectionModels, search: withSearchParam(withSearchParam(location.search, "frame", frame), "step", "1"), hash: detectionSections.modelsTrain.id } : null;
   return (
     <SectionCard
@@ -130,7 +130,7 @@ export const FrameVersionsSection = ({ frame, versions }: { frame: ModelFrame | 
       )}
       {all.first.isPending && <LoadingState>버전 조회 중…</LoadingState>}
       {all.first.isError && <ErrorState title={`버전 조회 실패 · ${errorCode(all.first.error)}`} onRetry={() => void all.first.refetch()} retryLabel="다시 조회" />}
-      {frame && all.first.data && capabilities.data && rows.length === 0 && !all.cursor && <EmptyState>{frameText.noVersions(frame)}</EmptyState>}
+      {frame && all.first.data && capabilities.data && rows.length === 0 && !all.cursor && <EmptyState>{frameText.noVersions(section.label)}</EmptyState>}
       {rows.length > 0 && capabilities.data && (
         <div className="max-h-80 overflow-auto" tabIndex={0} aria-label={`${section.label} 버전 목록`}>
           <Table>

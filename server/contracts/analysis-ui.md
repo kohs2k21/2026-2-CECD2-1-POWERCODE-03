@@ -1,5 +1,5 @@
 Created: 2026-11-03T18:00:00+09:00
-Updated: 2026-11-28T18:00:00+09:00
+Updated: 2026-11-28T21:00:00+09:00
 Author: #105 Claude Code(WebUI builder)
 Status: current
 
@@ -36,7 +36,7 @@ Status: current
 - 미확인 `unread`(목록 응답만): 요청자의 열람 시각(화면이 본 항목 시각, 아래 읽음 표시)이 없거나 항목 `occurredAt`보다 이르면 true(본 뒤 중간 판정·최종 판정이 새로 생기면 다시 미확인). 상세·판정 기록 응답에는 없다
 
 항목 필드: `id`, `kind`, `stage`, `signal`, `decisionId`(final만), `jobId`, `jobStatus`(작업 항목만), `sourceId`, `processObservationId`, `configVersionId`(작업은 입력 구성, v04 작업·판정은 구성이 없어 null), `status`·`ruleStatus`·`mlStatus`·`decisionCode`·`anomalyScore`(final만, 그 외 null. 점수는 문자열), `evidence`(final = 판정 evidence, interim = 마지막 열린 기록 payload, pending·failed = null), `occurredAt`, `decidedAt`(final만), `transactionId`, `processId`, `interfaceId`, `channelId`, `processStatus`, `responseCode`, `responseCodeMessage`(응답 코드 사전 메시지, 사전에 없으면 null — [response-codes-ui.md](response-codes-ui.md) 5절), `grade`, `riskStatus`, `riskLevel`, `workflowState`, `workflowChangedAt`, (목록만) `unread`·`causes`, (목록·상세) `mlModels`. 시각은 UTC ISO(마이크로초).
-- 모델 이름표 `mlModels`(추가 필드, 11/28, 목록·상세): 저장 evidence의 ML 모델 키(v4 `methodResults[]`의 `ml:<key>`, v3 `models[].modelKey`)를 나온 순서대로 한 번씩, 항목 `{modelKey, methodName, frame}`. `methodName` = 카탈로그 방법 `displayName`(알고리즘 이름), `frame` = `row`|`trend`(카탈로그 `inputRequirements.unit`에서). 카탈로그에 없는 키는 `methodName`·`frame`이 `null`, evidence가 없으면 `[]`. 판정을 다시 계산하지 않는다. 기존 필드는 그대로이고 추가 키만 늘었다 — 기존 소비자에 영향 없음. 틀 이름 문자열은 응답에 넣지 않는다(화면 한 곳 — [ui.md](ui.md) 틀 용어). 일반 사용자 화면이 관리자 전용 카탈로그 API 없이 이름·틀을 보이기 위한 값이다
+- 모델 이름표 `mlModels`(추가 필드, 11/28, 목록·상세): 저장 evidence의 ML 모델 키(v4 `methodResults[]`의 `ml:<key>`, v3 `models[].modelKey`)를 나온 순서대로 한 번씩, 항목 `{modelKey, methodName, frame}`. `methodName` = 카탈로그 방법 `displayName`(알고리즘 이름), `frame` = `row`|`trend`(카탈로그 방법 `frame` 그대로). 카탈로그에 없는 키는 `methodName`·`frame`이 `null`, evidence가 없으면 `[]`. 판정을 다시 계산하지 않는다. 기존 필드는 그대로이고 추가 키만 늘었다 — 기존 소비자에 영향 없음. 틀 이름 문자열은 응답에 넣지 않는다(화면 한 곳 — [ui.md](ui.md) 틀 용어). 일반 사용자 화면이 관리자 전용 카탈로그 API 없이 이름·틀을 보이기 위한 값이다
 - 이상 원인 `causes`(목록만, 사용자 11/13 목록 행 이상 원인 줄): 이상 신호(`signal=yes`)가 아니면 `[]`. 저장 evidence에서 이상(anomalous=true)인 방법만 옮기며 다시 판정하지 않는다. 항목 `{category(hard·soft·ml), methodId, ruleKey, code, observedStatus, fieldName, operator, threshold, unit, observedValue, modelName, score, scoreThreshold}`(해당 없는 키는 null)
   - v4(`schemaVersion` 4 + `methodResults[]`): `methodResults[]` anomalous=true 항목. 종합 근거 `composite.basisMethods`에 든 방법 먼저, 나머지는 저장 순서. 상태 규칙 `observedStatus` = 그 방법 `evidence[0].observedStatus`(없으면 v3 호환 `rules[]` 상태 규칙 값), 이상 징후 규칙 = `condition`(`fieldName`은 방법 카탈로그 `softRuleFields[].displayName`, 없으면 필드 ID)·`observedValue`, 머신러닝 모델 = `modelName`(카탈로그 `methods[].displayName`, 없으면 모델 키)·`score`(`scoreDetail.raw`, 없으면 `score`)·`scoreThreshold`(`scoreDetail.threshold`)
   - v3: `rules[]` result=hit(상태 규칙 → `hard:process-status`+`observedStatus`, 그 밖의 등록 Rule → `category=soft`·`ruleKey`) + `models[]` anomalous=true(`ml:<modelKey>`, `score` = 판정 행 `anomalyScore`)

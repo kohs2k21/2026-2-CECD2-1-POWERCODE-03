@@ -62,11 +62,13 @@ async function atRevision(db: Queryable, revision: number): Promise<RevisionRow 
   return row ?? null;
 }
 /**
- * 켜진 머신러닝 모델 수 = 현재 활성 모델 집합의 모델 수(model-version.md 활성 집합 절, 공통 검사 detection_methods_empty).
+ * 켜진 머신러닝 모델 수 = 현재 활성 모델 집합의 **행 틀** 모델 수(model-version.md "두 틀 — 활성 집합 규칙" 절, 공통 검사 detection_methods_empty).
+ * 시계열 모델은 PROCESS 판정 방법이 아니라 세지 않는다. 틀 키가 없는 과거 항목은 행 틀로 센다.
  * v04 판정이 쓰는 집합이다. v1·v2 운영의 ops_system_state 단일 구성은 세지 않는다.
  */
 export async function activeModelCount(db: Queryable): Promise<number> {
-  const { rows: [row] } = await db.query<{ n: number }>(`SELECT jsonb_array_length(COALESCE(active_models,'[]'::jsonb))::int AS n FROM ops_operational_state`);
+  const { rows: [row] } = await db.query<{ n: number }>(`SELECT (SELECT count(*) FROM jsonb_array_elements(COALESCE(active_models,'[]'::jsonb)) AS m
+      WHERE COALESCE(m->>'frame','row')='row')::int AS n FROM ops_operational_state`);
   if (!row) throw new Error('operational_state_unavailable');
   return row.n;
 }

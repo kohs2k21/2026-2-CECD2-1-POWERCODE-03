@@ -20,7 +20,7 @@ import { excludedText, policyText, rateText, ruleConditionText } from "@/feature
 import { useCompareVersions, useEvaluationSet } from "@/features/detection/evaluations/useEvaluations";
 import { methodName, parameterSummary, periodText, thresholdSummary, versionLabel } from "@/features/detection/models/VersionList";
 import type { CatalogMethod, ModelVersion } from "@/features/detection/models/modelsApi";
-import { frameLabels, frameOfModelKey, frameText } from "@/features/detection/models/modelFrames";
+import { activeSlotOf, frameName, frameOfModelKey, frameText } from "@/features/detection/models/modelFrames";
 import { modelKeyOf } from "@/features/detection/models/trainDraft";
 import { useCapabilities, useVersions } from "@/features/detection/models/useModels";
 import { errorCode } from "@/features/detection/rules/ruleDraft";
@@ -97,7 +97,7 @@ const Evidence = ({ detail, ids, base, versions, methods }: { detail: Comparison
     <div className="grid gap-4">
       <p className="text-sm">
         평가 세트 {set.data?.displayName ?? DASH} · {comparisonKey(detail).slice(0, 8)} · {ruleConditionText(detail.ruleSet?.revision)}
-        {base ? " · 바뀐 칸 강조" : " · 같은 종류의 운영 모델 없음(추가 운영)"}
+        {base ? " · 바뀐 칸 강조" : " · 같은 틀의 운영 모델 없음(추가 운영)"}
       </p>
       <h3 className="text-sm font-semibold">{ML_TERM} 정보</h3>
       {table(info, `${ML_TERM} 정보`)}
@@ -129,8 +129,8 @@ const Approve = ({ disabled, onRequest, back }: { disabled: boolean; onRequest: 
 };
 
 /**
- * 모델 교체(전체 페이지 3단계, 와이어프레임 cmd-replace): 1 버전 선택 → 2 비교 확인 → 3 승인·요청. 같은 종류의 운영 모델을 교체하고
- * 없으면 추가 운영한다. 룰은 바뀌지 않는다. 선택은 화면 초안(새로고침하면 1단계), 승인은 단계를 떠나면 다시 확인한다.
+ * 모델 교체(전체 페이지 3단계, 와이어프레임 cmd-replace): 1 버전 선택 → 2 비교 확인 → 3 승인·요청. 같은 틀(자리)의 운영 모델을 교체하고
+ * (알고리즘이 달라도) 그 틀이 비어 있으면 추가 운영한다(model-version.md "두 틀 — 활성 집합 규칙" 절). 룰은 바뀌지 않는다. 선택은 화면 초안(새로고침하면 1단계), 승인은 단계를 떠나면 다시 확인한다.
  */
 export const ReplacePage = () => {
   const location = useLocation();
@@ -151,6 +151,7 @@ export const ReplacePage = () => {
   const [stale, setStale] = useState(false);
   const [busy, setBusy] = useState(false);
   const methods = capabilities.data?.methodCatalog.methods;
+  const frames = capabilities.data?.methodCatalog.frames;
   const setDraft = (next: ReplaceDraft) => useDraftStore.getState().edit(paths.detectionReplace, next, { leaveFree: true });
 
   // 넘겨받은 선택(추천 수락·평가 상세 '이 모델로 교체')은 진입 때 한 번 초안에 넣는다.
@@ -165,8 +166,13 @@ export const ReplacePage = () => {
   const active = state.data?.activeModelSet.models ?? [];
   const items = versions.items;
   const target = items.find((version) => version.id === draft.target) ?? null;
-  const targetUsable = target !== null && eligible(target);
-  const base = target ? (active.find((model) => model.modelKey === target.modelKey)?.configVersionId ?? null) : null;
+  // 같은 틀의 운영 모델 = 교체 대상(알고리즘이 달라도). 틀은 카탈로그로 정하므로 카탈로그를 읽기 전·틀을 모르는 버전은 고를 수 없다.
+  const slotOf = (version: ModelVersion) => {
+    const frame = frameOfModelKey(methods, version.modelKey);
+    return frame ? (active.find((model) => activeSlotOf(model) === frame) ?? null) : null;
+  };
+  const targetUsable = target !== null && eligible(target) && frameOfModelKey(methods, target.modelKey) !== null;
+  const base = target ? (slotOf(target)?.configVersionId ?? null) : null;
   const evidence = targetUsable ? evidenceFor(comparisons.data, base, target!.id) : null;
   const accepted = draft.accepted && draft.accepted.targetVersionId === draft.target ? draft.accepted : null;
   const acceptedRec = accepted ? comparisons.data?.flatMap((detail) => detail.replacementRecommendations ?? []).find((rec) => rec.comparisonJobId === accepted.comparisonJobId && rec.modelKey === accepted.modelKey) : undefined;
@@ -192,17 +198,17 @@ export const ReplacePage = () => {
       await Promise.all(ACTIVE_SET_QUERIES.map((name) => queryClient.invalidateQueries({ queryKey: [name] })));
     } catch (error) {
       if (error instanceof HttpError && error.code === "accepted_recommendation_stale") setStale(true);
-      else setBanner(failedBanner("replace", error, active));
+      else setBanner(failedBanner("replace", error, active, frames));
       await Promise.all(ACTIVE_SET_QUERIES.map((name) => queryClient.invalidateQueries({ queryKey: [name] })));
     } finally {
       setBusy(false);
     }
   };
 
-  // 자리(틀) 표시만 더한다. 운영 변화 규칙은 그대로(같은 알고리즘이면 교체, 아니면 추가 운영).
+  // 자리(틀) 표시. 운영 변화: 같은 틀에 운영 모델이 있으면 교체, 없으면 추가 운영.
   const frameLabelOf = (modelKey: string | null) => {
     const frame = frameOfModelKey(methods, modelKey);
-    return frame ? frameLabels[frame] : methods ? frameText.unknownFrame : DASH;
+    return frame ? frameName(frame, frames) : methods ? frameText.unknownFrame : DASH;
   };
   const recall = (id: string) => {
     const detail = comparisons.data?.find((item) => measuredItem(item, id));
@@ -238,8 +244,8 @@ export const ReplacePage = () => {
                   <TableHeader><TableRow>{["선택", "버전", frameText.slot, "모델", "운영 변화", "최근 평가", "재현율(완료 기준)"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
                   <TableBody>
                     {items.map((version) => {
-                      const ok = eligible(version);
-                      const slot = active.find((model) => model.modelKey === version.modelKey)?.configVersionId;
+                      const ok = eligible(version) && frameOfModelKey(methods, version.modelKey) !== null;
+                      const slot = slotOf(version)?.configVersionId;
                       return (
                         <TableRow key={version.id} className={cn(!ok && "text-muted-foreground", version.id === draft.target && "bg-accent")} data-version={version.id}
                           title={ok ? undefined : (version.applicationEligibility?.reason ?? (version.active ? undefined : version.executable ? undefined : "not_executable"))}>

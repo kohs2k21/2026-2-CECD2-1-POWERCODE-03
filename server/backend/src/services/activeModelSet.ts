@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { mlMethod } from '../ruleset/methodCatalog.js';
+import { frameOfMethod, mlMethod, type ModelFrame } from '../ruleset/methodCatalog.js';
 import { RULE_SET_LOCK, enabledRuleCount, type ActorResolver } from '../ruleset/ruleSetStore.js';
 
 /**
@@ -18,7 +18,12 @@ export class ActiveSetError extends Error {
   constructor(readonly code: string, readonly status = 400, readonly detail?: Record<string, unknown>) { super(code); }
 }
 
-export type ActiveModel = { configVersionId: string; modelKey: string; displayName: string | null; activatedAtRevision: number };
+/**
+ * 활성 집합 항목. `frame`은 활성화 때 카탈로그 틀을 복사한 값이다(model-version.md "두 틀 — 활성 집합 규칙" 절).
+ * 키가 없는 과거 스냅샷 항목은 `row`로 읽는다. 저장된 값은 바꾸지 않고 읽은 그대로 둔다(카탈로그와 다르면 복원이 frame_mismatch로 막는다).
+ */
+export type ActiveModel = { configVersionId: string; modelKey: string; frame: string; displayName: string | null; activatedAtRevision: number };
+const storedFrame = (value: unknown) => (value === undefined || value === null ? 'row' : String(value));
 type Change = {
   type: 'activated' | 'replaced' | 'retired' | 'restored'; configVersionId: string; modelKey: string; previousConfigVersionId?: string;
   /** 조작 시점 근거(model-version.md gate_evidence 제안 항목). 활성 집합 표에 별도 열이 없어 변경 항목에 남긴다. */
@@ -41,9 +46,15 @@ async function setAt(db: Queryable, revision: number): Promise<SetRow | null> {
   const { rows: [row] } = await db.query<SetRow>(`SELECT ${COLUMNS} FROM ops_active_model_set_revisions r WHERE r.revision=$1`, [revision]);
   return row ?? null;
 }
-const modelsOf = (row: SetRow): ActiveModel[] => (row.snapshot.models ?? []).map((model) => ({
-  configVersionId: model.configVersionId, modelKey: model.modelKey, displayName: model.displayName ?? null, activatedAtRevision: Number(model.activatedAtRevision),
+/**
+ * 스냅샷 항목 읽기. 저장(INSERT)도 이 값으로 쓰므로 새 스냅샷의 `frame`은 항상 문자열이다 — 키 없음·null은 `row`로 채우고 null은 쓰지 않는다
+ * (Detector는 null을 형식 오류로 본다). 카탈로그 값이 아닌 문자열은 바꾸지 않고 그대로 둔다(복원이 frame_mismatch로 막는다).
+ */
+export const snapshotModels = (snapshot: { models?: Partial<ActiveModel>[] } | null | undefined): ActiveModel[] => (snapshot?.models ?? []).map((model) => ({
+  configVersionId: model.configVersionId as string, modelKey: model.modelKey as string, frame: storedFrame(model.frame), displayName: model.displayName ?? null,
+  activatedAtRevision: Number(model.activatedAtRevision),
 }));
+const modelsOf = (row: SetRow): ActiveModel[] => snapshotModels(row.snapshot);
 
 /** 스냅샷의 표시 이름은 저장 시점 값이다. 구성의 현재 이름(불변 행)을 우선해 보여 준다. */
 async function withNames(db: Queryable, models: ActiveModel[]) {
@@ -162,7 +173,8 @@ export function parseActiveSetRequest(body: unknown): ActiveSetRequest {
 
 // ---------- gate ----------
 
-type GatedVersion = { configVersionId: string; modelKey: string; displayName: string | null; evaluationId: string };
+/** `frame` = 카탈로그 틀, `versionFrame` = 버전 행 `training_settings.frame`(없으면 `row`). 둘의 비교는 gate 뒤 checkFrames가 한다. */
+type GatedVersion = { configVersionId: string; modelKey: string; frame: ModelFrame; versionFrame: string; displayName: string | null; evaluationId: string };
 /** 활성화할 수 있는 구성 schemaVersion. 워커 `READABLE_SCHEMA_VERSIONS`(1·2·3)와 같다. 2는 룰 전용(모델 없음)이 대부분이라 보통 아래 모델 수 검사에서 걸린다. */
 export const ACTIVATABLE_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3];
 
@@ -178,10 +190,13 @@ async function gateVersion(db: Queryable, configVersionId: string, evaluationId:
   // 판독 가능한 구성만 운영에 올린다(fail-closed, model-version.md schemaVersion 3 판독 규칙 절). v3는 v04 활성 집합 로더가 읽는다
   // (구성의 featureSetId와 ml_config_models 1행). 그 밖의 값(키 없음 포함)은 거절한다.
   if (!ACTIVATABLE_SCHEMA_VERSIONS.includes(spec.schemaVersion)) throw new ActiveSetError('config_schema_not_supported_yet', 422);
-  const { rows: models } = await db.query<{ modelKey: string }>('SELECT model_key AS "modelKey" FROM ml_config_models WHERE config_version_id=$1', [configVersionId]);
+  const { rows: models } = await db.query<{ modelKey: string; versionFrame: unknown }>(
+    `SELECT model_key AS "modelKey",training_settings->'frame' AS "versionFrame" FROM ml_config_models WHERE config_version_id=$1`, [configVersionId]);
   if (models.length !== 1) throw new ActiveSetError('model_artifacts_not_ready', 409);
   const modelKey = models[0].modelKey;
-  if (mlMethod(modelKey)?.executable.process !== true) throw new ActiveSetError(`method_not_executable:ml:${modelKey}`, 409);
+  const method = mlMethod(modelKey);
+  const frame = frameOfMethod(method);
+  if (method?.executable.process !== true || !frame) throw new ActiveSetError(`method_not_executable:ml:${modelKey}`, 409);
   if (spec.operationalEligibility?.eligible === false || spec.preparedDatasetId ||
       (await db.query(`SELECT 1 FROM ml_config_models cm JOIN ml_artifacts a ON a.id=cm.model_artifact_id
         JOIN data_prepared_datasets d ON d.snapshot_id=a.snapshot_id WHERE cm.config_version_id=$1 LIMIT 1`, [configVersionId])).rowCount) {
@@ -202,10 +217,32 @@ async function gateVersion(db: Queryable, configVersionId: string, evaluationId:
         AND NOT EXISTS (SELECT 1 FROM data_prepared_datasets d WHERE d.snapshot_id=e.snapshot_id)
       ORDER BY e.completed_at DESC, e.id DESC LIMIT 1`, [configVersionId, evaluationId]);
   if (!gate) throw new ActiveSetError('evaluation_gate_not_met', 409);
-  return { configVersionId, modelKey, displayName: typeof spec.displayName === 'string' ? spec.displayName : null, evaluationId: gate.id };
+  return {
+    configVersionId, modelKey, frame, versionFrame: storedFrame(models[0].versionFrame),
+    displayName: typeof spec.displayName === 'string' ? spec.displayName : null, evaluationId: gate.id,
+  };
 }
 
-/** 추천 수락(config-comparison-evaluation.md 수락 경로·stale 절). 비교 결과에 그 추천이 없으면 mismatch, 같은 modelKey 운영 버전이 바뀌었으면 stale. */
+/**
+ * 저장 시 `frame` 일치 검사(model-version.md "두 틀 — 활성 집합 규칙" 절): 카탈로그 틀 ≠ 버전 행 틀(없으면 row), 또는 복원 스냅샷 항목의 틀(없으면 row) ≠
+ * 카탈로그 틀이면 422 `frame_mismatch:<methodId>`. gate를 모두 통과한 뒤, 틀 점유 검사 전에 부른다. 다른 틀로 옮겨 주는 보정은 없다.
+ */
+export function checkFrames(versions: readonly { modelKey: string; frame: string; versionFrame: string; snapshotFrame?: string }[]) {
+  const wrong = versions.find((version) => version.versionFrame !== version.frame || (version.snapshotFrame !== undefined && version.snapshotFrame !== version.frame));
+  if (wrong) throw new ActiveSetError(`frame_mismatch:ml:${wrong.modelKey}`, 422);
+}
+
+/** 결과 상태의 틀 점유(틀당 최대 1개). 어긴 틀이 있으면 422 `active_frame_occupied:<frame>`. 자동으로 줄이지 않는다. */
+export function checkFrameOccupancy(models: readonly Pick<ActiveModel, 'frame'>[]) {
+  const frames = models.map((model) => model.frame);
+  const occupied = frames.find((frame, index) => frames.indexOf(frame) !== index);
+  if (occupied) throw new ActiveSetError(`active_frame_occupied:${occupied}`, 422);
+}
+
+/** "탐지 방법 0개"에서 세는 모델 = 행 틀 활성 모델(시계열 모델은 PROCESS 판정 방법이 아님). */
+export const rowModelCount = (models: readonly Pick<ActiveModel, 'frame'>[]) => models.filter((model) => model.frame === 'row').length;
+
+/** 추천 수락(config-comparison-evaluation.md 수락 경로·stale 절). 비교 결과에 그 추천이 없으면 mismatch, 같은 틀의 운영 버전이 바뀌었으면 stale. */
 async function checkAccepted(db: Queryable, accepted: AcceptedRecommendation, target: GatedVersion, current: ActiveModel[]) {
   if (accepted.targetVersionId !== target.configVersionId || accepted.modelKey !== target.modelKey) throw new ActiveSetError('accepted_recommendation_mismatch');
   const { rows: [comparison] } = await db.query<{ summary: Record<string, any>; setStatus: string | null }>(
@@ -214,7 +251,8 @@ async function checkAccepted(db: Queryable, accepted: AcceptedRecommendation, ta
   const recommendations: Record<string, any>[] = Array.isArray(comparison?.summary?.replacementRecommendations) ? comparison!.summary.replacementRecommendations : [];
   const recommendation = recommendations.find((item) => item?.modelKey === accepted.modelKey);
   if (!recommendation || String(recommendation.targetVersionId ?? '').toLowerCase() !== accepted.targetVersionId) throw new ActiveSetError('accepted_recommendation_mismatch');
-  const activeNow = current.find((model) => model.modelKey === accepted.modelKey)?.configVersionId ?? null;
+  // stale 기준 = 같은 틀의 활성 변경(model-version.md "두 틀 — 활성 집합 규칙" 절). 다른 틀의 활성화·빼기만으로는 stale이 아니다.
+  const activeNow = current.find((model) => model.frame === target.frame)?.configVersionId ?? null;
   const baseline = recommendation.baselineConfigVersionId ? String(recommendation.baselineConfigVersionId).toLowerCase() : null;
   if (activeNow !== baseline || comparison!.setStatus !== 'ready') throw new ActiveSetError('accepted_recommendation_stale');
 }
@@ -237,18 +275,26 @@ async function planChange(db: Queryable, configVersionId: string | null, request
     evaluationId: version.evaluationId, acceptedRecommendation: accepted, ruleSet: evidence.ruleSet, detectionPolicyRevision: evidence.detectionPolicyRevision,
     activeModelSet: { before: revision - 1, after: revision },
   });
-  const entry = (version: GatedVersion): ActiveModel => ({ configVersionId: version.configVersionId, modelKey: version.modelKey, displayName: version.displayName, activatedAtRevision: revision });
+  // 활성화하는 항목에 카탈로그 틀을 복사한다(gate·checkFrames 뒤라 버전 행 틀과 같다).
+  const entry = (version: GatedVersion): ActiveModel => ({
+    configVersionId: version.configVersionId, modelKey: version.modelKey, frame: version.frame, displayName: version.displayName, activatedAtRevision: revision,
+  });
 
   if (request.operation === 'apply' || request.operation === 'replace') {
+    // 순서(model-version.md "두 틀 — 활성 집합 규칙" 절): gate → frame_mismatch → 틀 점유 → 공통 검사.
     const target = await gateVersion(db, configVersionId!, request.evaluationId);
-    const same = current.find((model) => model.modelKey === target.modelKey);
+    checkFrames([target]);
+    const inFrame = current.filter((model) => model.frame === target.frame);
     if (request.acceptedRecommendation) await checkAccepted(db, request.acceptedRecommendation, target, current);
     if (request.operation === 'apply') {
-      if (same) throw new ActiveSetError(`active_model_key_duplicate:${target.modelKey}`, 422);
+      // apply = 빈 틀 채우기만. 같은 modelKey(같은 틀)가 이미 있어도 이 코드다.
+      if (inFrame.length) throw new ActiveSetError(`active_frame_occupied:${target.frame}`, 422);
       return { models: [...current, entry(target)], changes: [{ type: 'activated', configVersionId: target.configVersionId, modelKey: target.modelKey, gate: gateOf(target, request.acceptedRecommendation) }], note: null, restoredFrom: null };
     }
-    if (!same) throw new ActiveSetError('active_model_key_missing', 422);
-    if (same.configVersionId !== request.expectedActiveVersionId) throw new ActiveSetError('active_version_mismatch', 409, { currentActiveVersionId: same.configVersionId });
+    // replace = 같은 틀 안 교체(알고리즘이 달라도 됨). 같은 자리(순서)에 넣는다.
+    if (!inFrame.length) throw new ActiveSetError(`active_frame_empty:${target.frame}`, 422);
+    const same = inFrame.find((model) => model.configVersionId === request.expectedActiveVersionId);
+    if (!same) throw new ActiveSetError('active_version_mismatch', 409, { currentActiveVersionId: inFrame[0].configVersionId });
     if (same.configVersionId === target.configVersionId) throw new ActiveSetError('active_model_set_unchanged', 409);
     return {
       models: current.map((model) => (model === same ? entry(target) : model)),
@@ -276,15 +322,21 @@ async function planChange(db: Queryable, configVersionId: string | null, request
   if (!added.length && !removed.length) throw new ActiveSetError('active_model_set_unchanged', 409);
   if (removed.length && !request.confirmRetire) throw new ActiveSetError('retire_confirmation_required', 422);
   // 스냅샷의 모든 버전에 gate를 다시 건다(model-version.md restore 행): 그대로 남는 버전도 지금 실행 가능·산출물·적격 평가가 있어야 한다.
-  for (const item of kept) await gateVersion(db, item.configVersionId, null);
-  const gated: GatedVersion[] = [];
-  for (const item of added) gated.push(await gateVersion(db, item.configVersionId, null));
+  // 그다음 항목마다 틀 일치(버전 행·스냅샷 항목 둘 다 카탈로그와 같아야 함). 결과 상태의 틀 점유는 저장 직전 검사가 막는다.
+  const checked: (GatedVersion & { snapshotFrame: string })[] = [];
+  for (const item of wanted) checked.push({ ...await gateVersion(db, item.configVersionId, null), snapshotFrame: item.frame });
+  checkFrames(checked);
+  const gated = checked.filter((version) => added.some((item) => item.configVersionId === version.configVersionId));
+  // 같은 틀에서 빠지는 버전이 있으면 그 버전을 이은 복원으로 적는다(전에는 같은 modelKey 기준). 이어 받지 않은 나머지는 빼기로 적는다.
+  const used = new Set<string>();
+  const restored = gated.map((version) => {
+    const previous = removed.find((model) => model.frame === version.frame && !used.has(model.configVersionId));
+    if (previous) used.add(previous.configVersionId);
+    return { type: 'restored' as const, configVersionId: version.configVersionId, modelKey: version.modelKey, ...(previous ? { previousConfigVersionId: previous.configVersionId } : {}), gate: gateOf(version, null) };
+  });
   const changes: Change[] = [
-    ...gated.map((version) => {
-      const previous = removed.find((model) => model.modelKey === version.modelKey);
-      return { type: 'restored' as const, configVersionId: version.configVersionId, modelKey: version.modelKey, ...(previous ? { previousConfigVersionId: previous.configVersionId } : {}), gate: gateOf(version, null) };
-    }),
-    ...removed.filter((model) => !gated.some((version) => version.modelKey === model.modelKey))
+    ...restored,
+    ...removed.filter((model) => !used.has(model.configVersionId))
       .map((model) => ({ type: 'retired' as const, configVersionId: model.configVersionId, modelKey: model.modelKey })),
   ];
   return { models: [...kept, ...gated.map(entry)], changes, note: null, restoredFrom: request.targetRevision };
@@ -303,11 +355,11 @@ export async function changeActiveModelSet(pool: Pool, configVersionId: string |
     const revision = currentRevision + 1;
     const current = modelsOf(row);
     const plan = await planChange(client, configVersionId, request, current, revision);
-    // 같은 modelKey는 동시에 1개(Detector 합의). 복원 스냅샷도 이 규칙으로 저장됐지만 저장 직전에 한 번 더 막는다.
-    const keys = plan.models.map((model) => model.modelKey);
-    const duplicate = keys.find((key, index) => keys.indexOf(key) !== index);
-    if (duplicate) throw new ActiveSetError(`active_model_key_duplicate:${duplicate}`, 422);
-    if (!plan.models.length && await enabledRuleCount(client) === 0) throw new ActiveSetError('detection_methods_empty', 422);
+    // 틀당 최대 1개(model-version.md "두 틀 — 활성 집합 규칙" 절). 결과 상태를 저장 직전에 다시 본다 — 틀 없는 과거 스냅샷에 행 틀 모델이
+    // 둘 있으면 복원을 거절하고 자동으로 줄이지 않는다. 운영에서 빼기는 모델 수를 늘리지 않으므로 이 검사를 하지 않는다
+    // (이미 저장된 집합이 규칙을 어겨도 빼기로 정리할 수 있게).
+    if (request.operation !== 'retire') checkFrameOccupancy(plan.models);
+    if (!rowModelCount(plan.models) && await enabledRuleCount(client) === 0) throw new ActiveSetError('detection_methods_empty', 422);
     const { rows: [saved] } = await client.query<{ changedAt: string }>(`INSERT INTO ops_active_model_set_revisions
         (revision,snapshot,changes,note,restored_from_revision,changed_by_actor_id,changed_at)
       VALUES($1,$2::jsonb,$3::jsonb,$4,$5,$6,clock_timestamp()) RETURNING ${ISO('changed_at')} AS "changedAt"`,

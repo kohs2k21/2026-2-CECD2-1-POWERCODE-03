@@ -366,6 +366,17 @@ SELECT r.rolname,
 - 시험(`erd-v03-email-alerts.mjs`, `erd-v03.mjs`가 호출): `erd033_upgrade`(001~032 + 032 시점 역할 스크립트 → 033: PK·FK 2개(cascade·set null)·UNIQUE 2개·부분 색인·트리거 없음, 기존 표 색인 수 그대로, 역할 스크립트 재적용 전 42501, 재적용 뒤 역할 5개 권한 정확 일치, 실제 LOGIN API의 설정 upsert·켜기 CHECK·연결 확인 기록·경계 설정·알림 대상 ON CONFLICT·발송 once key·SKIP LOCKED 가져오기·정리 DELETE, TRUNCATE·다른 역할 42501, CHECK 경계(포트·보안·비밀번호 형식·주소·받는 사람·payload·상태별 열), 다시 실행 42P07 뒤 상태 그대로, DBML parity). API 경로는 `backend/tests/email-alerts.integration.mjs`(CI 단계 "Email alerts API and runner under runtime role")
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 묶음에 033·`qa_email_alerts_service` 추가, `erd-v03.mjs`에 `rolesBefore033`(033 블록을 뺀 역할 스크립트)을 두고 030~032 시점에 역할 스크립트를 적용하는 `collectorMetrics030`·`feedbackCorrection032`에 넘김(026·028·029의 `rolesBefore030`은 030 블록과 함께 033 블록도 뺌)
 
+## 034 시계열 모델 버전의 피처셋 없음
+
+- 파일 `034_trend_model_feature_set_optional.sql`, 033까지 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 002 표 소유자로 실행. 문장 1개(`ALTER TABLE` 안의 NOT NULL 해제·CHECK DROP·ADD가 함께 성공·실패, 031과 같이 BEGIN..COMMIT 없음), 새 표·함수·트리거·인덱스·enum·권한 변경 없음(`scripts/database-roles.sql` 재적용 불필요 — trainer INSERT는 002 GRANT 그대로), 자동 down migration 없음. 재실행해도 결과 같음
+- 왜: 시계열 틀 모델(`ml:trend-iforest`, `contracts/model-version.md` "시계열 모델" 절)은 피처셋을 쓰지 않고 1분 칸 집계(`worker/trend_aggregation.py`)로 학습한다. `ml_config_models.feature_set_id NOT NULL`(002)이라 그 버전 행을 저장할 수 없다. 뜻 없는 피처셋 id를 넣는 대안은 쓰지 않음
+- 변경: ① `ml_config_models.feature_set_id` NOT NULL 해제(FK 그대로) ② 이름 있는 CHECK `ml_config_models_feature_set_frame_check` = `feature_set_id IS NOT NULL OR training_settings->>'frame' IS NOT DISTINCT FROM 'trend'`(행 틀·`frame` 없는 과거 행은 계속 필수 — `frame` 키가 없을 때 `= 'trend'`는 NULL이 되어 CHECK를 통과하므로 `IS NOT DISTINCT FROM`). `ml_artifacts.feature_set_id`는 002부터 NULL 허용이라 그대로(시계열 산출물은 NULL로 등록)
+- 함께 바뀐 읽기: API 활성 집합 gate의 산출물 일치 조인을 `cm.feature_set_id IS NOT DISTINCT FROM m.feature_set_id`(fit도 같음)로(`backend/src/services/activeModelSet.ts`) — NULL끼리 같게 본다. v1·v2 단일 구성 적용 경로(`configRoutes.ts`)는 v3를 받지 않으므로 그대로
+- 잠금: 문장 동안 `ml_config_models`에 ACCESS EXCLUSIVE, 새 CHECK 검증으로 표 heap을 읽음(학습 1회 = 1행이라 작다). 그동안 Trainer 학습 저장·API 버전 조회·Detector 활성 모델 적재가 잠깐 기다린다. 기존 행은 모두 값이 있어 검증 실패 없음
+- 배포 순서: migration 034 → Trainer → API. 034 전에 새 Trainer가 시계열 학습을 저장하면 그 작업만 23502로 실패하고 행 학습은 영향 없음. 이전 Trainer·API는 034 뒤에도 그대로(피처셋 있는 행만 쓰고 읽음)
+- 되돌림: `feature_set_id`가 NULL인 행이 생기기 전에만 CHECK를 지우고 NOT NULL을 다시 건다
+- 시험(`erd-v03-trend-model.mjs`, `erd-v03.mjs`가 호출): `erd034_upgrade`(001~033 + 피처셋 있는 행 → 034 한 문자열: 열 NULL 허용·CHECK 1개만 추가·검증됨, 기존 행 그대로, `feature_set_id` NULL + `frame` row·키 없음 23514, NULL + trend 허용, 재실행 같은 카탈로그·같은 판정, 남은 migration 뒤 DBML parity). 아직 실행하지 않음 — 버리는 PostgreSQL 컨테이너에서 실행할 대상. 함께 바꾼 기존 파일: `prepare-runtime-db.py` `later` 묶음에 034 추가, `schema.dbml` `ml_config_models.feature_set_id` NULL 허용
+
 ## 큐와 소유권
 
 - 001의 `detection_logs/training_jobs`는 기존 물리 큐. 기존 Python helper의 payload·물리 lease 경로 보존

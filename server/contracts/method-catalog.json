@@ -245,7 +245,8 @@
       },
       "executable": {
         "process": true,
-        "window": true
+        "window": true,
+        "trend": false
       },
       "runtime": {
         "library": "scikit-learn",
@@ -326,7 +327,8 @@
       },
       "executable": {
         "process": false,
-        "window": true
+        "window": true,
+        "trend": false
       },
       "executableReason": {
         "process": "server_adapter_missing"
@@ -404,11 +406,13 @@
       },
       "executable": {
         "process": false,
-        "window": false
+        "window": false,
+        "trend": false
       },
       "executableReason": {
         "process": "research_only",
-        "window": "research_only"
+        "window": "research_only",
+        "trend": "research_only"
       },
       "runtime": {
         "library": "research-bundle"
@@ -446,6 +450,110 @@
         "commit": "7f24e03"
       },
       "canDisable": true
+    },
+    {
+      "methodId": "ml:trend-iforest",
+      "kind": "ml",
+      "category": "ML",
+      "frame": "trend",
+      "displayName": "Isolation Forest",
+      "status": "supported",
+      "methodVersion": "trend-iforest-v1",
+      "resultCode": "ML_TREND_IFOREST",
+      "uiTarget": {
+        "scope": "server",
+        "path": "server/worker/trend_model.py"
+      },
+      "executable": {
+        "process": false,
+        "window": false,
+        "trend": true
+      },
+      "runtime": {
+        "library": "scikit-learn",
+        "artifactFormat": "trend-iforest-v1"
+      },
+      "parameterSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "n_estimators",
+          "max_samples",
+          "contamination",
+          "random_state",
+          "thresholdPolicy"
+        ],
+        "properties": {
+          "n_estimators": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 1024
+          },
+          "max_samples": {
+            "type": "integer",
+            "minimum": 64,
+            "maximum": 4096
+          },
+          "contamination": {
+            "const": "auto"
+          },
+          "random_state": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "thresholdPolicy": {
+            "const": "trend-calibration-q999-v1"
+          }
+        }
+      },
+      "parameterSchemaStatus": "verified",
+      "defaults": {
+        "n_estimators": 128,
+        "max_samples": 512,
+        "contamination": "auto",
+        "random_state": 42,
+        "thresholdPolicy": "trend-calibration-q999-v1"
+      },
+      "defaultsSource": "server/worker/methods/registry.py TREND_IFOREST_DEFAULTS",
+      "inputRequirements": {
+        "unit": "aggregated_window",
+        "featureSet": "not_required",
+        "numericOnly": true,
+        "fields": [
+          "arrivals_w",
+          "arrivals_5",
+          "backlog_w",
+          "fail_rate_w",
+          "elapsed_p95_w",
+          "elapsed_shift"
+        ],
+        "window": {
+          "aggregationKey": "source_adapter_process",
+          "groupBy": [
+            "source",
+            "adapter_type",
+            "process_id"
+          ],
+          "binMinutes": 1,
+          "allowedLatenessSec": 120,
+          "timezone": "Asia/Seoul",
+          "featureRecipe": "trend-features-v1",
+          "aggregationRuleVersion": "trend-aggregation-v1",
+          "lookbackMinutes": [
+            15,
+            30,
+            60
+          ],
+          "defaultLookbackMinutes": 30
+        }
+      },
+      "sourceRef": {
+        "path": "server/worker/trend_model.py",
+        "lines": "30-158",
+        "commit": "trend-iforest-initial"
+      },
+      "canDisable": true,
+      "notes": "시계열 틀(1분 칸·창 W분). 집계·창 변수는 server/worker/trend_aggregation.py(trend-aggregation-v1·trend-features-v1). 피처셋을 쓰지 않음(featureSetId null). 판정선 = 보정 tick 점수 0.999 분위수(추정값)"
     }
   ]
 }

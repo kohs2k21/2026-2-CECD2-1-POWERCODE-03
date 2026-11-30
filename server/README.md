@@ -44,6 +44,8 @@ The analysis list and detail (`/analysis`, [`contracts/analysis-ui.md`](contract
 
 `server/worker/`에는 CSV Collector, 변수·학습·탐지 워커와 모니터의 DB 경로가 구현되어 있다. 최신 ERD와 `005_research_runtime.sql`까지 필요하다. P 수치 변수 추천과 Process 행 Isolation Forest 학습·실시간 점수 계산은 `server/worker/model_adapters.py`에 연결되어 있다. 피처 v5·Rule v2 생성 서비스와 최신 v12 1분 시간창 탐지를 연결했다. 정확한 마이그레이션·서버 설정은 `server/worker/DEPLOYMENT.md`를 따른다. 관리자 학습·탐지 운영 화면은 #100에서 옛 화면 폐지, 작업·평가·학습·적용은 탐지 설정 화면(`/detection/operations`·`/detection/models`·`/detection/evaluations`)에서 재연결 예정이다. Research 노트북은 런타임 의존성이 아니다.
 
+시계열 틀 모델 `ml:trend-iforest`(1분 칸·창 W분 Isolation Forest)는 피처셋 없이 같은 `train`·`evaluate` 작업으로 학습·검증 평가한다(`worker/trainer/trend_training.py`, 공용 집계 `worker/trend_aggregation.py`, 산출물 `trend-iforest-v1` = `model.joblib` + `fit.json`). 계약은 [`contracts/model-version.md`](contracts/model-version.md) "시계열 모델" 절, 저장에는 `034_trend_model_feature_set_optional.sql`이 필요하다.
+
 2026-10-15 컨테이너 구조는 web/api/collector/detector/trainer/llm과 기존 PostgreSQL의 7개 기본 서비스로 전환했다. Collector는 제공된 Bearer 조회 API를 지속 호출해 안전한 응답 snapshot을 축적하며 응답 시간·오류·빈 응답·DB 저장 시간을 함께 기록한다. 진행 중 목록의 비어 있지 않은 T/P/M 형식은 미제공이므로 자동 탐지 입력 변환은 미확정 상태로 표시한다. 006/007 migration과 실행 설정은 [Docker 배포 문서](infra/DOCKER_DEPLOYMENT.md)를 따른다.
 
 ### 기존 CPU / PostgreSQL 간소 데모

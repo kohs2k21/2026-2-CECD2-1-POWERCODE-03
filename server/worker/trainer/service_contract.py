@@ -38,7 +38,8 @@ def enrich_result(conn, job, result):
     if models:
         key, model_id, model_hash, fit_id, fit_hash, feature_id, settings, threshold = models[0]
         manifest = {'modelKey': key, 'modelArtifactId': str(model_id), 'modelHash': model_hash,
-                    'fitArtifactId': str(fit_id), 'fitHash': fit_hash, 'featureSetId': str(feature_id),
+                    'fitArtifactId': str(fit_id), 'fitHash': fit_hash,
+                    'featureSetId': None if feature_id is None else str(feature_id),
                     'featureNames': settings.get('featureNames'), 'definitionsHash': settings.get('definitionsHash'),
                     'thresholdSpec': threshold}
     result.update({'serviceContractVersion': CONTRACT_VERSION, 'snapshotId': str(snapshot_id),

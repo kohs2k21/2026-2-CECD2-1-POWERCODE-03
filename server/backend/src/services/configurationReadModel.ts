@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { ML_METHODS, mlMethod, modelKeyOf } from '../ruleset/methodCatalog.js';
+import { ML_METHODS, executableInFrame, frameOfMethod, mlMethod, modelKeyOf, type ModelFrame } from '../ruleset/methodCatalog.js';
 import { realCalendarTime } from '../ruleset/thresholdStats.js';
 import { activeContext, recommendationState, type ActiveContext } from './comparisonEvaluation.js';
 import { ACTIVATABLE_SCHEMA_VERSIONS } from './activeModelSet.js';
@@ -73,16 +73,20 @@ export async function readActiveState(db: Pick<PoolClient, 'query'>): Promise<Ac
 /** 카탈로그 기준 방법 상태(실행 가능 여부는 저장값이 아니라 지금 카탈로그). 카탈로그에 없는 키는 실행 불가다. */
 const methodState = (modelKey: string, enabled: boolean) => {
   const method = mlMethod(modelKey);
+  const frame = frameOfMethod(method);
   return {
     methodId: `ml:${modelKey}`, kind: 'ml', enabled, status: method?.status ?? 'unknown',
-    executable: method?.executable ?? { process: false, window: false },
-    executableReason: method ? (method.executableReason?.process ?? null) : 'method_not_in_catalog',
+    executable: method?.executable ?? { process: false, window: false, trend: false },
+    // 실행 불가 사유는 그 방법의 틀 키(행 process, 시계열 trend).
+    executableReason: method ? ((frame === 'trend' ? method.executableReason?.trend : method.executableReason?.process) ?? null) : 'method_not_in_catalog',
+    inFrame: executableInFrame(method),
   };
 };
+type MethodState = ReturnType<typeof methodState>;
 const v3 = (spec: Spec) => spec.schemaVersion === 3;
 const requestedMode = (spec: Spec): string | null =>
   v3(spec) ? 'ml' : spec.schemaVersion === 1 || spec.schemaVersion === 2 ? (spec.detectionPolicy?.mode ?? 'parallel') : null;
-const specMethods = (spec: Spec, modelKeys: string[]) =>
+const specMethods = (spec: Spec, modelKeys: string[]): MethodState[] =>
   v3(spec) && Array.isArray(spec.methods)
     ? spec.methods.map((item: Spec) => methodState(String(item.methodId).slice(3), item.enabled === true))
     : modelKeys.map((key) => methodState(key, true));
@@ -99,19 +103,32 @@ function operationalEligibility(spec: Spec) {
   return spec.preparedDatasetId ? { eligible: false, reason: 'prepared_detector_reproduction_unverified' } : { eligible: true, reason: null };
 }
 
-type StoredSummary = { featureNames?: unknown; parameters?: unknown; thresholdValue?: unknown };
+type StoredSummary = { featureNames?: unknown; parameters?: unknown; thresholdValue?: unknown; frame?: unknown; windowSpec?: unknown; keyCount?: unknown };
 /**
  * 목록의 입력 변수·학습 파라미터·판정선 요약. 저장된 값만 쓰고 없으면 null이다(#111 이전 v1·v2 행은 파라미터가 없다). 모델 없는 구성은 요약 자체가 null.
- * v3 파라미터는 spec의 `methods[0].parameters`가 정본이다.
+ * v3 파라미터는 spec의 `methods[0].parameters`가 정본이다. 시계열 버전은 `window{lookbackMinutes, binMinutes, keyCount}`를 더한다(행 버전은 없음).
  */
 function modelSummary(spec: Spec, stored: StoredSummary | null) {
   if (!stored) return null;
   const parameters = (v3(spec) ? spec.methods?.[0]?.parameters : undefined) ?? stored.parameters ?? null;
+  const window = stored.windowSpec && typeof stored.windowSpec === 'object' ? stored.windowSpec as Record<string, unknown> : null;
+  const count = (value: unknown) => (Number.isInteger(value) ? value as number : null);
   return {
     featureCount: Array.isArray(stored.featureNames) ? stored.featureNames.length : null, parameters,
     thresholdValue: typeof stored.thresholdValue === 'string' ? stored.thresholdValue : null,
+    ...(stored.frame === 'trend' ? { window: { lookbackMinutes: count(window?.lookbackMinutes), binMinutes: count(window?.binMinutes), keyCount: count(stored.keyCount) } } : {}),
   };
 }
+/** 버전의 틀: 버전 행 `training_settings.frame`(없으면 row — model-version.md "두 틀" 절). 모델 없는 구성은 null. */
+function versionFrame(stored: StoredSummary | null): ModelFrame | null {
+  if (!stored) return null;
+  return stored.frame === 'trend' ? 'trend' : 'row';
+}
+/** 시계열 버전은 비교를 접수하지 않고 학습 뒤 자동 비교도 생략한다(config-comparison-evaluation.md "두 틀 단위 비교" 절). */
+export const TREND_COMPARISON_SKIPPED = {
+  comparisonJobId: null, evaluationSetId: null, status: 'skipped', completedAt: null, auto: true,
+  reason: 'comparison_frame_unsupported:trend', recommendation: null,
+} as const;
 
 /** 그 버전이 항목(기준 운영 버전 포함)인 가장 최근 비교 작업. 없으면 null. */
 type StoredComparison = {
@@ -151,7 +168,7 @@ async function comparisonContext(db: Pick<PoolClient, 'query'>, rows: VersionRow
 export function projectVersion(row: VersionRow, active: ActiveState, comparisons: ActiveContext | null = null) {
   const { spec } = row;
   const methods = specMethods(spec, row.modelKeys);
-  const executable = methods.length > 0 && methods.every((method: { enabled: boolean; executable: { process: boolean } }) => !method.enabled || method.executable.process);
+  const executable = methods.length > 0 && methods.every((method) => !method.enabled || method.inFrame);
   const operational = operationalEligibility(spec);
   const applicationEligibility =
     !ACTIVATABLE_SCHEMA_VERSIONS.includes(spec.schemaVersion) ? { eligible: false, evaluationId: null, reason: 'config_schema_not_supported_yet' }
@@ -161,14 +178,17 @@ export function projectVersion(row: VersionRow, active: ActiveState, comparisons
           : { eligible: false, evaluationId: null, reason: row.unavailableEvaluation ? 'method_results_unavailable' : 'no_eligible_evaluation' };
   const since = active.get(row.id) ?? null;
   const modelKey = methods[0]?.methodId.slice(3) ?? null;
+  const frame = versionFrame(row.modelSummary);
   return {
     id: row.id, sourceId: row.sourceId, schemaVersion: spec.schemaVersion ?? null, displayName: spec.displayName ?? null, contentHash: row.contentHash,
-    contentHashVersion: spec.contentHashVersion ?? 1, createdAt: row.createdAt, requestedMode: requestedMode(spec), modelKey,
+    contentHashVersion: spec.contentHashVersion ?? 1, createdAt: row.createdAt, requestedMode: requestedMode(spec), modelKey, frame,
+    featureSetId: spec.featureSetId ?? null,
     active: since !== null, activeSince: since,
     createdFrom: spec.createdFrom ?? { kind: 'train', trainJobId: row.trainJobId, recommendationJobId: null },
-    executable, methods, trainingSelection: trainingSelection(spec, row.trainInput), operationalEligibility: operational, applicationEligibility,
+    executable, methods: methods.map(({ inFrame: _inFrame, ...method }) => method),
+    trainingSelection: trainingSelection(spec, row.trainInput), operationalEligibility: operational, applicationEligibility,
     modelSummary: modelSummary(spec, row.modelSummary), latestEvaluation: row.latestEvaluation,
-    latestComparison: latestComparisonOf(row.latestComparison, modelKey, comparisons),
+    latestComparison: frame === 'trend' ? { ...TREND_COMPARISON_SKIPPED } : latestComparisonOf(row.latestComparison, modelKey, comparisons),
     ...(v3(spec) ? {} : { legacyRules: { statusRule: spec.statusRulePolicy !== undefined, ruleVersionIds: spec.ruleVersionIds ?? [] } }),
   };
 }
@@ -178,11 +198,13 @@ const VERSION_COLUMNS = `c.id,c.source_id AS "sourceId",c.configuration_spec AS 
   j.id AS "trainJobId",j.input_spec AS "trainInput",e.summary AS "latestEvaluation",g.id AS "eligibleEvaluationId",COALESCE(u.found,false) AS "unavailableEvaluation",
   lc.summary AS "latestComparison"`;
 const VERSION_JOINS = `LEFT JOIN LATERAL (SELECT array_agg(model_key ORDER BY model_key) AS keys,(array_agg(jsonb_build_object('featureNames',training_settings->'featureNames',
-      'parameters',training_settings->'parameters','thresholdValue',threshold_spec->'value') ORDER BY model_key))[1] AS summary
+      'parameters',training_settings->'parameters','thresholdValue',threshold_spec->'value','frame',training_settings->'frame',
+      'windowSpec',training_settings->'windowSpec','keyCount',training_settings->'keyCount') ORDER BY model_key))[1] AS summary
     FROM ml_config_models WHERE config_version_id=c.id) m ON true
   LEFT JOIN LATERAL (SELECT id,input_spec FROM run_jobs WHERE result_config_version_id=c.id AND kind='train' AND status='succeeded' ORDER BY finished_at DESC,id DESC LIMIT 1) j ON true
   LEFT JOIN LATERAL (SELECT jsonb_build_object('evaluationId',id,'snapshotId',snapshot_id,'purpose',purpose,'metricVersion',evaluation_spec_version,
-      'applicability',applicability,'completedAt',completed_at) AS summary
+      'applicability',applicability,'completedAt',completed_at,'populationCount',population_count,'scoredCount',scored_count,
+      'unavailableCount',unavailable_count) AS summary
     FROM run_evaluations WHERE config_version_id=c.id ORDER BY completed_at DESC,id DESC LIMIT 1) e ON true
   LEFT JOIN LATERAL (SELECT x.id FROM run_evaluations x WHERE x.config_version_id=c.id AND x.purpose='validation' AND x.applicability='valid'
       AND x.scored_count>0 AND x.unavailable_count=0 AND NOT EXISTS(SELECT 1 FROM data_prepared_datasets d WHERE d.snapshot_id=x.snapshot_id)
@@ -211,7 +233,7 @@ async function readOnly<T>(pool: Pick<Pool, 'connect'>, read: (client: PoolClien
 }
 
 export function readConfigurations(pool: Pick<Pool, 'connect'>, query: ConfigurationQuery) {
-  const runnable = ML_METHODS.filter((method) => method.executable.process).map(modelKeyOf);
+  const runnable = ML_METHODS.filter(executableInFrame).map(modelKeyOf);
   return readOnly(pool, async (client) => {
     const active = await readActiveState(client);
     // 실행 가능 = 모델이 있고 전부 지금 카탈로그에서 실행 가능. v3 행의 모델도 ml_config_models 1행이라 같은 식이다.
@@ -239,7 +261,7 @@ export function readConfigurations(pool: Pick<Pool, 'connect'>, query: Configura
 }
 
 type ModelRow = {
-  modelKey: string; featureSetId: string; modelArtifactId: string | null; fitArtifactId: string | null;
+  modelKey: string; featureSetId: string | null; modelArtifactId: string | null; fitArtifactId: string | null;
   adapterSpec: unknown; trainingSettings: Spec; thresholdSpec: unknown;
 };
 

@@ -103,6 +103,7 @@ export const METHOD_DESCRIPTIONS: Record<string, string> = {
   "ml:iforest": "무작위 분할 트리를 여러 개 만들어, 적은 분할로 쉽게 고립되는 관측을 이상으로 봅니다.",
   "ml:minibatch_kmeans": "정상 관측을 K개 군집으로 묶고, 가장 가까운 군집 중심에서 멀리 떨어진 관측을 이상으로 봅니다.",
   "ml:eif": "Isolation Forest의 축 방향 분할 대신 기울어진 초평면으로 분할해 축 방향 편향을 줄인 변형입니다.",
+  "ml:trend-iforest": "대상별 1분 단위 건수·처리 시간·실패 비율의 흐름을 보고, 평소와 다른 분을 이상으로 봅니다.",
 };
 export const parameterLabel = (key: string) => PARAMETER_TEXT[key]?.label ?? key;
 

@@ -1,5 +1,5 @@
 Created: 2026-10-21T00:00:00+09:00
-Updated: 2026-11-28T18:33:11+09:00
+Updated: 2026-11-30T18:00:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: draft
 
@@ -26,7 +26,7 @@ Status: draft
 - stale: **그 틀의 활성 변경**(그 틀의 현재 활성 버전 ≠ 추천의 `baselineConfigVersionId`, 빼기로 비게 된 경우 포함) 또는 평가 세트/데이터 변경. 다른 틀의 활성화·빼기만으로는 stale이 아니다
 - 자동 비교 평가 상대 = 같은 틀의 활성 버전
 - 행 틀 항목의 종합(`composite`)은 지금처럼 항목 모델 1개 + 고정 룰 세트(PROCESS 판정 방법은 행 틀 모델뿐)
-- 시계열 틀 [확정 11/28 — 구현 전]: 시계열(`frame=trend`) 버전은 **비교 접수에서 거절**한다 — 후보나 자동 포함 기준선에 시계열 버전이 있으면 400 `comparison_frame_unsupported:trend`(같은 절 `comparison_frame_mixed`와 같은 접수 검증 400). 학습 뒤 자동 비교도 **생략**한다(자동 비교 절 — 접수했다가 모든 항목이 `method_not_executable`로 실패해 `comparison_all_items_failed`로 끝나지 않게 함). 시계열 비교의 평가 단위·지표가 정해지는 후속 계약에서 이 거절을 푼다
+- 시계열 틀 [확정 11/28 — 구현됨 11/30: API `comparisonEvaluation.ts` 접수 거절, 워커 `trainer/comparison.py` 같은 코드로 작업 종료(실행 가능한 시계열 방법만), 버전 응답 `latestComparison.status = "skipped"`]: 시계열(`frame=trend`) 버전은 **비교 접수에서 거절**한다 — 후보나 자동 포함 기준선에 시계열 버전이 있으면 400 `comparison_frame_unsupported:trend`(같은 절 `comparison_frame_mixed`와 같은 접수 검증 400). 학습 뒤 자동 비교도 **생략**한다(자동 비교 절 — 접수했다가 모든 항목이 `method_not_executable`로 실패해 `comparison_all_items_failed`로 끝나지 않게 함). 시계열 비교의 평가 단위·지표가 정해지는 후속 계약에서 이 거절을 푼다
 - 저장된 값의 틀 [확정 11/28 — 구현 전]: 틀 키가 없는 과거 비교 결과(`run_config_comparisons`의 `input_spec`·`summary`, 추천 원소)는 **`frame` 없음 = `row`**로 읽는다(활성 집합 스냅샷 규칙과 같음 — 11/28 전 비교는 모두 행 단위 IF)
 
 ## v1 구현 범위(11/13) — 이 절이 아래 초안보다 우선

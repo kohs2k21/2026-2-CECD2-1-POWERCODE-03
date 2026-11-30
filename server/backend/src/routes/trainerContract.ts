@@ -1,6 +1,6 @@
 /** Versioned Trainer discovery; capabilities are not training/evaluation results. */
 import { validateFeatureExpression } from './trainerFeatureValidation.js';
-import { METHOD_CATALOG, ML_METHODS, modelKeyOf } from '../ruleset/methodCatalog.js';
+import { METHOD_CATALOG, ML_METHODS, executableInFrame, modelKeyOf } from '../ruleset/methodCatalog.js';
 import { SYNTHETIC_PROFILES, SYNTHETIC_CATALOG_VERSION, staticSpecHash } from './syntheticEvaluationContract.js';
 export const TRAINER_CONTRACT = 'trainer-service-v1';
 export const EVALUATION_FAMILIES = ['rule_ml', 'synthetic', 'execution_cost', 'operational'] as const;
@@ -13,7 +13,8 @@ export const TRAINING_EXCLUSION_SUPPORTED = true as boolean;
 export const TRAINER_CAPABILITIES = {
   contractVersion: TRAINER_CONTRACT,
   methodCatalog: METHOD_CATALOG,
-  models: ML_METHODS.map(method => ({ key: modelKeyOf(method), displayName: method.displayName, supported: method.executable.process })),
+  // supported = 그 방법의 틀에서 학습 가능(행 executable.process, 시계열 executable.trend). 틀은 methodCatalog.methods[].frame.
+  models: ML_METHODS.map(method => ({ key: modelKeyOf(method), displayName: method.displayName, supported: executableInFrame(method) })),
   evaluationFamilies: EVALUATION_FAMILIES,
   fittedFeatures: { operations: ['group_median', 'group_centered'], groupBy: ['P.adapter_type'],
     unknownGroup: 'missing', fitSplit: 'train' },

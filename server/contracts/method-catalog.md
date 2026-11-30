@@ -1,11 +1,12 @@
 Created: 2026-10-21T00:00:00+09:00
-Updated: 2026-11-28T23:01:32+09:00
+Updated: 2026-11-30T18:00:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: draft
 
 # 방법 카탈로그 계약 v3 (초안 — Issue #94 v2 + 11/28 두 틀)
 
-- 4차 개정(사용자 11/28 결정 — 이상 ML 두 틀): ML 방법 항목에 **`frame`**(`row`|`trend`)·**`resultCode`**, 카탈로그 최상위 **`frames.<frame>`**(틀 이름·틀별 추천) 추가, `catalogVersion` `method-catalog-v3`. 기존 방법 id·값은 바꾸지 않음. 규칙은 아래 "틀·결과 코드·틀별 추천" 절, 생성 시험이 고정. `executable.window`(v12 표시용)는 그대로 두고, 시계열 실행 가능 표시 `executable.trend`는 서버 시계열 어댑터를 넣는 변경에서 추가(이번에 없음)
+- 4차 개정(사용자 11/28 결정 — 이상 ML 두 틀): ML 방법 항목에 **`frame`**(`row`|`trend`)·**`resultCode`**, 카탈로그 최상위 **`frames.<frame>`**(틀 이름·틀별 추천) 추가, `catalogVersion` `method-catalog-v3`. 기존 방법 id·값은 바꾸지 않음. 규칙은 아래 "틀·결과 코드·틀별 추천" 절, 생성 시험이 고정. `executable.window`(v12 표시용)는 그대로 둠
+- 5차 개정(11/30 — 시계열 모델 1개): 방법 **`ml:trend-iforest`**(시계열 IF, `supported`, 서버 어댑터 `server/worker/trend_model.py`) 추가, `executable`에 **`trend`** 키(필수, 기존 항목은 false)·`executableReason.trend` 추가, `inputRequirements.window`(시계열 학습 창 규격, 화면이 읽음) 추가. `catalogVersion`은 v3 그대로(항목·선택 키 추가, 기존 값 불변). `frames.*` 추천은 계속 `null`(실험 전)
 - 변경 요약(#94): 대분류를 **hard / soft / ml**로 재편(사용자 11/02). 통계 SR R00~R23 **전부 삭제**·`sr:*` 폐기(호환 표만), PROCESS SR 프로토타입(#75) 미등재 유지, HR 연구 8종·`hr:process-status`·`rule` 템플릿은 카탈로그에서 제거(하드룰은 detection-decision.md(#92)가 정의). 신규 **소프트룰 등록 필드 목록 `softRuleFields[]`**(단위·타입·원천 식). ML 카탈로그(IF 등)는 `ml:` 접두로 유지, `displayName` 유지(10/22 승인)
 - 2차 개정(사용자 11/02 9.4·WebUI 대조): `softRuleFields[].sourceMissingPolicy`(원천 열 누락 시 `not_applicable` = 이상 아님 / `unavailable` = 미판정) 추가 — `elapsed_ms`의 END_TIME 누락은 **null → 그 룰은 평가하지 않음**(하드룰 `hard:negative-duration`의 `not_applicable`과 같은 취지); `displayPrecisionMode`(`fixed`/`significant`) 추가 — ratio는 유효숫자 4
 - 3차 정정(Issue #116, 11/04): 예시 JSON의 `generatedFrom`(`generatedAt` 생략, `gitRef`는 계약 근거 ref 상수)·`ml:iforest`의 `defaultsSource`(레지스트리 `IFOREST_DEFAULTS` 우선 표기)를 #111 생성물 `method-catalog.json`과 일치시키고, 카탈로그 JSON 생성(`--write`)·검증(`--check`) 명령을 생성 절에 명시
@@ -70,11 +71,15 @@ Status: draft
 |---|---|---|---|---|---|---|
 | `ml:iforest` | Isolation Forest | supported | server `server/worker/model_adapters.py`(연구 `research/anomaly_detection/code/process_anomaly_pipeline/artifacts/process_if_v1.manifest.json`) | process ✓(`process-iforest-v1`) / window ✓(v12 번들 `if`, `window_worker.py:105`) | `n_estimators` int 16..1024, `max_samples` int 64..4096, `contamination` const `auto`, `random_state` int ≥0, `thresholdPolicy` const `train-internal-p99-v1`; defaults [확정 Q-H] `{n_estimators:128, max_samples:512, contamination:"auto", random_state:42, thresholdPolicy:"train-internal-p99-v1"}`(레지스트리 `methods/registry.py` `IFOREST_DEFAULTS`; 원본 `model_adapters.py:121-127`) | `{unit:process_row, featureSet:required, numericOnly:true, maxFeatures:32, minTrainRows:600, fitOperations:[group_median, group_centered]}` |
 | `ml:minibatch_kmeans` | MiniBatch K-Means | research | research `research/anomaly_detection/code/analysis/minibatch_kmeans_common.py` | process ✗(`server_adapter_missing`) / window ✓ | `research_declared`: `k` int 2..64, `batch_size`·`max_iter`·`n_init`·`random_state` int, `quantile` number 0..1; defaults `{k:6, batch_size:2048, max_iter:100, n_init:5, random_state:42, quantile:0.99}` | `{unit:process_row, featureSet:required, numericOnly:true}` — 서버 피처셋 호환 미확인(N13) |
-| `ml:eif` | Extended Isolation Forest | research | research `research/evaluation/long_term_trend/models.py` | process ✗ / window ✗(`research_only`) | `research_declared`: `ntrees` int, `sample_size` int, `extension_level` const `dimension-1`; defaults `{ntrees:128, sample_size:256}` | `{unit:aggregated_window, featureSet:not_required}` |
+| `ml:eif` | Extended Isolation Forest | research | research `research/evaluation/long_term_trend/models.py` | process ✗ / window ✗ / trend ✗(`research_only`) | `research_declared`: `ntrees` int, `sample_size` int, `extension_level` const `dimension-1`; defaults `{ntrees:128, sample_size:256}` | `{unit:aggregated_window, featureSet:not_required}` |
+| `ml:trend-iforest` | Isolation Forest(시계열 틀 — 화면 이름표 `시계열 모델 · Isolation Forest`) | supported | server `server/worker/trend_model.py` | process ✗ / window ✗ / **trend ✓**(`trend-iforest-v1`) | IF와 같은 범위(`n_estimators` 16..1024, `max_samples` 64..4096, `contamination` const `auto`, `random_state` ≥0), `thresholdPolicy` const **`trend-calibration-q999-v1`**; defaults `{n_estimators:128, max_samples:512, contamination:"auto", random_state:42, thresholdPolicy:"trend-calibration-q999-v1"}`(레지스트리 `TREND_IFOREST_DEFAULTS`) | `{unit:aggregated_window, featureSet:not_required, numericOnly:true, fields:[창 변수 6개], window:{…}}` |
 
 - `runtime.library`: `scikit-learn`(iforest·kmeans) / `research-bundle`(eif). v1의 `scipy`·`statsmodels`는 SR 전용이라 enum에서 제거
 - `resultSchema` 필드는 **삭제**(Detector 11/02 회신): 방법별 결과는 evidence v4 `methodResults[]`(DB `evidence_version` = `detector-evidence-v4`, detection-decision.md(#92))로 정의되며 카탈로그가 형식 이름을 들고 있지 않음. v1의 `method-result-v1` 자리 초안 폐기
 - 시간창(WINDOW) 경로 `executable.window`는 표시용 [확정 10/21 Q-J]
+- **`executable.trend`** [11/30]: 서버 시계열 어댑터(`MethodAdapter` prepare/fit/score)가 있고 서버가 그 방법으로 시계열 학습·검증 평가를 할 수 있으면 true(필수 키, 행 방법은 항상 false). `ml:trend-iforest`만 true. `executable.trend=true`인 항목은 어댑터가 실제로 있어야 한다(생성 시험). 시계열 판정(Detector)이 이 방법을 실행하는지는 Detector 계약(`trend-decision.md`)이 정한다
+- **`inputRequirements.window`** [11/30, 시계열 방법만]: 학습 창 규격. `{aggregationKey:"source_adapter_process", groupBy:["source","adapter_type","process_id"], binMinutes:1, allowedLatenessSec:120, timezone:"Asia/Seoul", featureRecipe:"trend-features-v1", aggregationRuleVersion:"trend-aggregation-v1", lookbackMinutes:[15,30,60], defaultLookbackMinutes:30}`. 값은 `server/worker/trend_aggregation.py` 상수와 같고(생성 시험), 학습 요청 `windowSpec`은 `lookbackMinutes`만 고른다([model-version.md](model-version.md) "시계열 모델" 절). schema는 `lookbackMinutes` ≤ 60(Detector 저장 상한, 공용 모듈·학습 요청·산출물 검사도 60 초과 거절)
+- `inputRequirements.fields`(시계열): 창 변수 이름·순서 `arrivals_w, arrivals_5, backlog_w, fail_rate_w, elapsed_p95_w, elapsed_shift`(`trend-features-v1`)
 
 ## 틀·결과 코드·틀별 추천 [확정 11/28 — 사용자 결정(이상 ML 두 틀)]
 
@@ -82,13 +87,13 @@ Status: draft
 - 방법 항목 **`frame`**: 레지스트리가 `inputRequirements.unit`에서 **1:1로 만든다**(손으로 적지 않음) — `process_row` → `row`, `aggregated_window` → `trend`. `unit` 값이 늘어 1:1이 깨지면 이 규칙을 먼저 바꾼다(계약 변경). `executable.window`로 틀을 정하지 않는다
 - **`frame` 불변**: 한 `methodId`의 `frame`은 바꾸지 않는다. 틀을 바꾸려면 새 `methodId`. 같은 알고리즘을 두 틀에서 쓰면 항목을 따로 둔다(입력·파라미터·산출물이 다름)
 - 방법 id: 행 단위 `ml:<algo>`(기존 id 그대로, 예 `ml:iforest`·`ml:lof`), 시계열 **`ml:trend-<algo>`**(예 `ml:trend-iforest`). `ml:trend-` 접두 ⇔ `frame=trend`. 예외 1개: 연구 전용 기존 항목 `ml:eif`(`frame=trend`, 실행 불가)는 접두 없이 두고, **실행 가능해질 때 `ml:trend-eif`로 다시 등재**한다. 예외는 실행 불가(`status`가 `supported`가 아니고 `executable` 값이 모두 false)인 동안만 허용하며 새 예외는 두지 않는다
-- **`resultCode`**: 그 방법이 T일 때 방법 결과에 남기는 코드(detection-decision.md 6절). 값은 기계 규칙 **`ML_<modelKey 대문자, '-'→'_'>`** — `ml:lof` → `ML_LOF`, `ml:trend-iforest` → `ML_TREND_IFOREST`. 예외는 **`ml:iforest` = `IF_ANOMALY` 하나**(과거 판정 행·화면·집계 호환). 카탈로그 전체에서 유일 — `trend-iforest`와 `trend_iforest`처럼 같은 코드가 되는 키는 함께 둘 수 없다. 시계열 방법 코드를 쓰는 자리는 시계열 판정 계약(후속)이 정한다. 틀로 묶어 볼 때는 코드가 아니라 `methodId` → `frame`으로 묶는다
+- **`resultCode`**: 그 방법이 T일 때 방법 결과에 남기는 코드(detection-decision.md 6절). 값은 기계 규칙 **`ML_<modelKey 대문자, '-'→'_'>`** — `ml:lof` → `ML_LOF`, `ml:trend-iforest` → `ML_TREND_IFOREST`. 예외는 **`ml:iforest` = `IF_ANOMALY` 하나**(과거 판정 행·화면·집계 호환). 카탈로그 전체에서 유일 — `trend-iforest`와 `trend_iforest`처럼 같은 코드가 되는 키는 함께 둘 수 없다. 시계열 방법 코드를 쓰는 자리는 시계열 판정 계약 [trend-decision.md](trend-decision.md)(3절 `code`)이 정한다. 틀로 묶어 볼 때는 코드가 아니라 `methodId` → `frame`으로 묶는다
   - 현재 코드: Detector 행 경로는 레지스트리 방법 항목의 `resultCode`를 읽는다(고정 사전 없음, IF 결과 `IF_ANOMALY` 불변)
 - 최상위 **`frames`**: 키 `row`·`trend` 정확히 2개, 값 `{displayName, recommendedMethodId, recommendedParameters, evidence}`
   - `displayName`: 틀 이름(잠정 `행 단위 모델` / `시계열 모델`). 화면 이름표는 `frames.<frame>.displayName · 방법 displayName`(서버 값만 사용, 화면 하드코딩 없음)
   - 추천(틀마다 **0..1개**): `recommendedMethodId`·`recommendedParameters`·`evidence {reportRef, evaluationSet, metric, decidedAt}`. 셋은 함께 `null`이거나 함께 값. **지금은 모두 `null`**(실험 전 — 운영 중인 IF를 추천으로 표시하지 않음)
-  - 채울 수 있는 조건: `recommendedMethodId`가 **같은 `frame`의 방법**이고 **그 틀에서 실행 가능**(행 = `executable.process=true`, 시계열 = `executable.trend`가 생긴 뒤 true). 그래서 추천은 그 서버 어댑터를 넣는 변경과 **같은 변경**에서 채운다. `recommendedParameters`는 그 방법 `parameterSchema`를 통과. `evidence`: `reportRef` = 근거 실험 보고 참조, `evaluationSet` = 평가 세트, `metric` = 고른 지표, `decidedAt` = 결정 시각(ISO 8601). 갱신은 새 실험 보고 때만
-- 실행 가능 표시: 행 틀 = `executable.process`(그대로). `executable.window`는 v12 시간창 표시용이라 틀 판단·시계열 실행 근거가 아님. `executable.trend`는 서버 시계열 어댑터를 넣는 변경에서 추가 → **지금 시계열 틀에는 실행 가능한 방법이 없다**
+  - 채울 수 있는 조건: `recommendedMethodId`가 **같은 `frame`의 방법**이고 **그 틀에서 실행 가능**(행 = `executable.process=true`, 시계열 = `executable.trend=true`). 그래서 추천은 그 서버 어댑터를 넣는 변경과 **같은 변경**에서 채운다. `recommendedParameters`는 그 방법 `parameterSchema`를 통과. `evidence`: `reportRef` = 근거 실험 보고 참조, `evaluationSet` = 평가 세트, `metric` = 고른 지표, `decidedAt` = 결정 시각(ISO 8601). 갱신은 새 실험 보고 때만
+- 실행 가능 표시: 행 틀 = `executable.process`(그대로), 시계열 틀 = **`executable.trend`**(11/30 추가). `executable.window`는 v12 시간창 표시용이라 틀 판단·시계열 실행 근거가 아님. 지금 시계열 틀에서 실행 가능한 방법은 `ml:trend-iforest` 하나. API 학습 접수·활성 집합 gate·버전 `executable`·`models[].supported`는 모두 그 방법 틀의 키를 본다(`backend/src/ruleset/methodCatalog.ts` `executableInFrame`, 워커 `MlMethod.trainable`)
 - 현재 항목의 틀
 
 | methodId | frame | resultCode | 비고 |
@@ -96,6 +101,7 @@ Status: draft
 | `ml:iforest` | `row` | `IF_ANOMALY`(호환 예외) | 지원 |
 | `ml:minibatch_kmeans` | `row` | `ML_MINIBATCH_KMEANS` | 연구, 실행 불가 |
 | `ml:eif` | `trend` | `ML_EIF` | 연구, 실행 불가, `ml:trend-` 접두 예외(실행 가능해질 때 `ml:trend-eif`) |
+| `ml:trend-iforest` | `trend` | `ML_TREND_IFOREST` | 지원(11/30), `executable.trend=true` |
 
 ## 레지스트리 인터페이스 [유지 10/21 Q-K]
 
@@ -107,7 +113,7 @@ Status: draft
 ## 조회 API
 
 - `GET /api/jobs/capabilities`에 `methodCatalog` [유지 10/21]: `{catalogVersion, generatedFrom: {gitRef}, categoryDisplayNames, hardRules, softRuleFields, softRule, frames, methods}`(생성 JSON 그대로 — `frames`·방법 `frame`·`resultCode`는 11/28 추가). 별도 엔드포인트 없음. 하드룰 실제 목록(id·조건·위험도)은 `GET /api/rule-set`([rule-set.md](rule-set.md))이 Detector 정의값을 투영
-- 기존 `models[{key, displayName, supported}]` 유지: `key` = `ml:*`의 `<model_key>`, `supported := executable.process`
+- 기존 `models[{key, displayName, supported}]` 유지: `key` = `ml:*`의 `<model_key>`, `supported` = 그 방법 틀의 실행 가능 키(행 `executable.process`, 시계열 `executable.trend` — 11/30). 틀은 `methodCatalog.methods[].frame`
 - API 구현(#128): `backend/src/ruleset/methodCatalog.ts`가 `method-catalog.json`을 읽어 `methodCatalog`로 노출하고 `models`를 `methods[]`에서 파생한다. 배포 이미지는 `backend/Dockerfile`이 같은 파일을 `/contracts`에 넣는다
 
 ## 예시 카탈로그 JSON(스키마 검증 대상)
@@ -158,56 +164,10 @@ Status: draft
     "trend": {"displayName": "시계열 모델", "recommendedMethodId": null, "recommendedParameters": null, "evidence": null}
   },
   "methods": [
-    {"methodId": "ml:iforest", "kind": "ml", "category": "ML", "frame": "row", "displayName": "Isolation Forest", "status": "supported",
-     "methodVersion": "process-iforest-v1", "resultCode": "IF_ANOMALY",
-     "uiTarget": {"scope": "server", "path": "server/worker/model_adapters.py",
-                  "ref": "research/anomaly_detection/code/process_anomaly_pipeline/artifacts/process_if_v1.manifest.json"},
-     "executable": {"process": true, "window": true},
-     "runtime": {"library": "scikit-learn", "artifactFormat": "process-iforest-v1"},
-     "parameterSchema": {"type": "object", "additionalProperties": false,
-       "required": ["n_estimators", "max_samples", "contamination", "random_state", "thresholdPolicy"],
-       "properties": {"n_estimators": {"type": "integer", "minimum": 16, "maximum": 1024},
-                      "max_samples": {"type": "integer", "minimum": 64, "maximum": 4096},
-                      "contamination": {"const": "auto"},
-                      "random_state": {"type": "integer", "minimum": 0},
-                      "thresholdPolicy": {"const": "train-internal-p99-v1"}}},
-     "parameterSchemaStatus": "verified",
-     "defaults": {"n_estimators": 128, "max_samples": 512, "contamination": "auto", "random_state": 42, "thresholdPolicy": "train-internal-p99-v1"},
-     "defaultsSource": "server/worker/methods/registry.py IFOREST_DEFAULTS (= 7f24e03 server/worker/model_adapters.py:121-127)",
-     "inputRequirements": {"unit": "process_row", "featureSet": "required", "numericOnly": true, "maxFeatures": 32, "minTrainRows": 600,
-                           "fitOperations": ["group_median", "group_centered"]},
-     "sourceRef": {"path": "server/worker/model_adapters.py", "lines": "89-127", "commit": "7f24e03"},
-     "canDisable": true},
-    {"methodId": "ml:minibatch_kmeans", "kind": "ml", "category": "ML", "frame": "row", "displayName": "MiniBatch K-Means", "status": "research",
-     "methodVersion": "research-minibatch-kmeans-v8", "resultCode": "ML_MINIBATCH_KMEANS",
-     "uiTarget": {"scope": "research", "path": "research/anomaly_detection/code/analysis/minibatch_kmeans_common.py"},
-     "executable": {"process": false, "window": true}, "executableReason": {"process": "server_adapter_missing"},
-     "runtime": {"library": "scikit-learn"},
-     "parameterSchema": {"type": "object", "additionalProperties": false,
-       "properties": {"k": {"type": "integer", "minimum": 2, "maximum": 64}, "batch_size": {"type": "integer", "minimum": 1},
-                      "max_iter": {"type": "integer", "minimum": 1}, "n_init": {"type": "integer", "minimum": 1},
-                      "random_state": {"type": "integer", "minimum": 0}, "quantile": {"type": "number", "minimum": 0, "maximum": 1}}},
-     "parameterSchemaStatus": "research_declared",
-     "defaults": {"k": 6, "batch_size": 2048, "max_iter": 100, "n_init": 5, "random_state": 42, "quantile": 0.99},
-     "defaultsSource": "research/anomaly_detection/code/analysis/minibatch_kmeans_common.py:35-46",
-     "inputRequirements": {"unit": "process_row", "featureSet": "required", "numericOnly": true},
-     "sourceRef": {"path": "research/anomaly_detection/code/analysis/minibatch_kmeans_common.py", "lines": "35-46", "commit": "7f24e03"},
-     "canDisable": true,
-     "notes": "PROCESS 경로 피처 정의는 연구 인코더 기준, 서버 피처셋 호환 미확인(N13)"},
-    {"methodId": "ml:eif", "kind": "ml", "category": "ML", "frame": "trend", "displayName": "Extended Isolation Forest", "status": "research",
-     "methodVersion": "research-eif-long-term-trend", "resultCode": "ML_EIF",
-     "uiTarget": {"scope": "research", "path": "research/evaluation/long_term_trend/models.py"},
-     "executable": {"process": false, "window": false}, "executableReason": {"process": "research_only", "window": "research_only"},
-     "runtime": {"library": "research-bundle"},
-     "parameterSchema": {"type": "object", "additionalProperties": false,
-       "properties": {"ntrees": {"type": "integer", "minimum": 1}, "sample_size": {"type": "integer", "minimum": 1},
-                      "extension_level": {"const": "dimension-1"}}},
-     "parameterSchemaStatus": "research_declared",
-     "defaults": {"ntrees": 128, "sample_size": 256},
-     "defaultsSource": "research/evaluation/if_feature_comparison/models.py:19",
-     "inputRequirements": {"unit": "aggregated_window", "featureSet": "not_required"},
-     "sourceRef": {"path": "research/evaluation/long_term_trend/models.py", "lines": "56-58", "commit": "7f24e03"},
-     "canDisable": true}
+    {"methodId": "ml:iforest", "kind": "ml", "category": "ML", "frame": "row", "displayName": "Isolation Forest", "status": "supported", "methodVersion": "process-iforest-v1", "resultCode": "IF_ANOMALY", "uiTarget": {"scope": "server", "path": "server/worker/model_adapters.py", "ref": "research/anomaly_detection/code/process_anomaly_pipeline/artifacts/process_if_v1.manifest.json"}, "executable": {"process": true, "window": true, "trend": false}, "runtime": {"library": "scikit-learn", "artifactFormat": "process-iforest-v1"}, "parameterSchema": {"type": "object", "additionalProperties": false, "required": ["n_estimators", "max_samples", "contamination", "random_state", "thresholdPolicy"], "properties": {"n_estimators": {"type": "integer", "minimum": 16, "maximum": 1024}, "max_samples": {"type": "integer", "minimum": 64, "maximum": 4096}, "contamination": {"const": "auto"}, "random_state": {"type": "integer", "minimum": 0}, "thresholdPolicy": {"const": "train-internal-p99-v1"}}}, "parameterSchemaStatus": "verified", "defaults": {"n_estimators": 128, "max_samples": 512, "contamination": "auto", "random_state": 42, "thresholdPolicy": "train-internal-p99-v1"}, "defaultsSource": "server/worker/methods/registry.py IFOREST_DEFAULTS (= 7f24e03 server/worker/model_adapters.py:121-127)", "inputRequirements": {"unit": "process_row", "featureSet": "required", "numericOnly": true, "maxFeatures": 32, "minTrainRows": 600, "fitOperations": ["group_median", "group_centered"]}, "sourceRef": {"path": "server/worker/model_adapters.py", "lines": "89-127", "commit": "7f24e03"}, "canDisable": true},
+    {"methodId": "ml:minibatch_kmeans", "kind": "ml", "category": "ML", "frame": "row", "displayName": "MiniBatch K-Means", "status": "research", "methodVersion": "research-minibatch-kmeans-v8", "resultCode": "ML_MINIBATCH_KMEANS", "uiTarget": {"scope": "research", "path": "research/anomaly_detection/code/analysis/minibatch_kmeans_common.py"}, "executable": {"process": false, "window": true, "trend": false}, "executableReason": {"process": "server_adapter_missing"}, "runtime": {"library": "scikit-learn"}, "parameterSchema": {"type": "object", "additionalProperties": false, "properties": {"k": {"type": "integer", "minimum": 2, "maximum": 64}, "batch_size": {"type": "integer", "minimum": 1}, "max_iter": {"type": "integer", "minimum": 1}, "n_init": {"type": "integer", "minimum": 1}, "random_state": {"type": "integer", "minimum": 0}, "quantile": {"type": "number", "minimum": 0, "maximum": 1}}}, "parameterSchemaStatus": "research_declared", "defaults": {"k": 6, "batch_size": 2048, "max_iter": 100, "n_init": 5, "random_state": 42, "quantile": 0.99}, "defaultsSource": "research/anomaly_detection/code/analysis/minibatch_kmeans_common.py:35-46", "inputRequirements": {"unit": "process_row", "featureSet": "required", "numericOnly": true}, "sourceRef": {"path": "research/anomaly_detection/code/analysis/minibatch_kmeans_common.py", "lines": "35-46", "commit": "7f24e03"}, "canDisable": true, "notes": "PROCESS 경로 피처 정의는 연구 인코더 기준, 서버 피처셋 호환 미확인(N13)"},
+    {"methodId": "ml:eif", "kind": "ml", "category": "ML", "frame": "trend", "displayName": "Extended Isolation Forest", "status": "research", "methodVersion": "research-eif-long-term-trend", "resultCode": "ML_EIF", "uiTarget": {"scope": "research", "path": "research/evaluation/long_term_trend/models.py"}, "executable": {"process": false, "window": false, "trend": false}, "executableReason": {"process": "research_only", "window": "research_only", "trend": "research_only"}, "runtime": {"library": "research-bundle"}, "parameterSchema": {"type": "object", "additionalProperties": false, "properties": {"ntrees": {"type": "integer", "minimum": 1}, "sample_size": {"type": "integer", "minimum": 1}, "extension_level": {"const": "dimension-1"}}}, "parameterSchemaStatus": "research_declared", "defaults": {"ntrees": 128, "sample_size": 256}, "defaultsSource": "research/evaluation/if_feature_comparison/models.py:19", "inputRequirements": {"unit": "aggregated_window", "featureSet": "not_required"}, "sourceRef": {"path": "research/evaluation/long_term_trend/models.py", "lines": "56-58", "commit": "7f24e03"}, "canDisable": true},
+    {"methodId": "ml:trend-iforest", "kind": "ml", "category": "ML", "frame": "trend", "displayName": "Isolation Forest", "status": "supported", "methodVersion": "trend-iforest-v1", "resultCode": "ML_TREND_IFOREST", "uiTarget": {"scope": "server", "path": "server/worker/trend_model.py"}, "executable": {"process": false, "window": false, "trend": true}, "runtime": {"library": "scikit-learn", "artifactFormat": "trend-iforest-v1"}, "parameterSchema": {"type": "object", "additionalProperties": false, "required": ["n_estimators", "max_samples", "contamination", "random_state", "thresholdPolicy"], "properties": {"n_estimators": {"type": "integer", "minimum": 16, "maximum": 1024}, "max_samples": {"type": "integer", "minimum": 64, "maximum": 4096}, "contamination": {"const": "auto"}, "random_state": {"type": "integer", "minimum": 0}, "thresholdPolicy": {"const": "trend-calibration-q999-v1"}}}, "parameterSchemaStatus": "verified", "defaults": {"n_estimators": 128, "max_samples": 512, "contamination": "auto", "random_state": 42, "thresholdPolicy": "trend-calibration-q999-v1"}, "defaultsSource": "server/worker/methods/registry.py TREND_IFOREST_DEFAULTS", "inputRequirements": {"unit": "aggregated_window", "featureSet": "not_required", "numericOnly": true, "fields": ["arrivals_w", "arrivals_5", "backlog_w", "fail_rate_w", "elapsed_p95_w", "elapsed_shift"], "window": {"aggregationKey": "source_adapter_process", "groupBy": ["source", "adapter_type", "process_id"], "binMinutes": 1, "allowedLatenessSec": 120, "timezone": "Asia/Seoul", "featureRecipe": "trend-features-v1", "aggregationRuleVersion": "trend-aggregation-v1", "lookbackMinutes": [15, 30, 60], "defaultLookbackMinutes": 30}}, "sourceRef": {"path": "server/worker/trend_model.py", "lines": "30-158", "commit": "trend-iforest-initial"}, "canDisable": true, "notes": "시계열 틀(1분 칸·창 W분). 집계·창 변수는 server/worker/trend_aggregation.py(trend-aggregation-v1·trend-features-v1). 피처셋을 쓰지 않음(featureSetId null). 판정선 = 보정 tick 점수 0.999 분위수(추정값)"}
   ]
 }
 ```
@@ -231,6 +191,7 @@ Status: draft
 - 확정(사용자 11/03, #92 U1): 대분류 키 `hard/soft/ml`·식별자 접두 `hard:`/`soft:`/`ml:` — 11/02 세션 합의안 승인(rule-set.md Q-R7·model-version.md Q-M4 같은 질문; 표기 갱신 #106)
 - 유지(10/21): Q-H IF 기본값 / Q-I `supported := executable.process` / Q-J window 표시만 / Q-K 레지스트리 + 생성 JSON / Q3-1 저장 거부 / N13 KMeans 피처셋 대응 미확정 / N18 `k` 2..64
 - 확정(11/02 9.4): `elapsed_ms`의 END_TIME 누락은 이상 아님(값 null, 평가 안 함) — `sourceMissingPolicy`
-- 확정(사용자 11/28, 이상 ML 두 틀): 방법 `frame`(`unit`에서 1:1, 불변)·`resultCode`(`ML_<KEY>`, 예외 `IF_ANOMALY`), 시계열 id `ml:trend-<algo>`, 최상위 `frames`(이름 잠정·추천 0..1, 지금 `null`), `catalogVersion` v3. `executable.trend`·시계열 항목 추가는 서버 시계열 어댑터 변경에서
+- 확정(사용자 11/28, 이상 ML 두 틀): 방법 `frame`(`unit`에서 1:1, 불변)·`resultCode`(`ML_<KEY>`, 예외 `IF_ANOMALY`), 시계열 id `ml:trend-<algo>`, 최상위 `frames`(이름 잠정·추천 0..1, 지금 `null`), `catalogVersion` v3
+- 11/30(시계열 모델 1개, 사용자 범위 "틀마다 모델 1개"): `ml:trend-iforest`·`executable.trend`·`inputRequirements.window` 추가. 7f24e03 뒤 새로 생긴 서버 파일의 `sourceRef.commit`은 해시 대신 표지 `trend-iforest-initial`(레지스트리 `TREND_SOURCE_REF`, 병합 뒤 해시로 바꿀 수 있음)
 - 결정 질문: Q-C1 초기 필드 6종 확정 여부(후보 `success_ratio`·`elapsed_s`·`retry_ratio` 추가 여부) / Q-C2 `elapsed_ms` 음수 처리(값 그대로 vs unavailable — Detector 의미론과 함께) / Q-C3 `displayPrecisionMode` 기본값 `fixed`·ratio만 `significant`(제안) vs 전 필드 `significant`
 - 남은 의존: 하드룰 내장 목록 전체 key·조건·위험도(detection-decision.md(#92, #112 정정) — 1차 목록 U3(11/03) 2개 → 사용자 11/04 확정 4개(#116): `hard:process-status`(`process-status-hr-v2`)·`hard:negative-duration`(`negative-duration-v1`)·`hard:success-with-error`(`success-with-error-v1`)·`hard:count-conservation`(`count-conservation-v1`) — 조건·기본 위험도는 정본 4.3(#112))

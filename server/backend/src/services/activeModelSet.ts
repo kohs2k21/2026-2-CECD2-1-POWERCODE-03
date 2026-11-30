@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { frameOfMethod, mlMethod, type ModelFrame } from '../ruleset/methodCatalog.js';
+import { executableInFrame, frameOfMethod, mlMethod, type ModelFrame } from '../ruleset/methodCatalog.js';
 import { RULE_SET_LOCK, enabledRuleCount, type ActorResolver } from '../ruleset/ruleSetStore.js';
 
 /**
@@ -175,6 +175,8 @@ export function parseActiveSetRequest(body: unknown): ActiveSetRequest {
 
 /** `frame` = 카탈로그 틀, `versionFrame` = 버전 행 `training_settings.frame`(없으면 `row`). 둘의 비교는 gate 뒤 checkFrames가 한다. */
 type GatedVersion = { configVersionId: string; modelKey: string; frame: ModelFrame; versionFrame: string; displayName: string | null; evaluationId: string };
+/** 시계열 판정의 칸 지연 허용(초). Detector 시계열 판정과 같은 값(trend_aggregation.ALLOWED_LATENESS_SEC). */
+export const TREND_ALLOWED_LATENESS_SEC = 120;
 /** 활성화할 수 있는 구성 schemaVersion. 워커 `READABLE_SCHEMA_VERSIONS`(1·2·3)와 같다. 2는 룰 전용(모델 없음)이 대부분이라 보통 아래 모델 수 검사에서 걸린다. */
 export const ACTIVATABLE_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3];
 
@@ -190,13 +192,17 @@ async function gateVersion(db: Queryable, configVersionId: string, evaluationId:
   // 판독 가능한 구성만 운영에 올린다(fail-closed, model-version.md schemaVersion 3 판독 규칙 절). v3는 v04 활성 집합 로더가 읽는다
   // (구성의 featureSetId와 ml_config_models 1행). 그 밖의 값(키 없음 포함)은 거절한다.
   if (!ACTIVATABLE_SCHEMA_VERSIONS.includes(spec.schemaVersion)) throw new ActiveSetError('config_schema_not_supported_yet', 422);
-  const { rows: models } = await db.query<{ modelKey: string; versionFrame: unknown }>(
-    `SELECT model_key AS "modelKey",training_settings->'frame' AS "versionFrame" FROM ml_config_models WHERE config_version_id=$1`, [configVersionId]);
+  const { rows: models } = await db.query<{ modelKey: string; versionFrame: unknown; latenessSec: unknown }>(
+    `SELECT model_key AS "modelKey",training_settings->'frame' AS "versionFrame",
+       training_settings->'windowSpec'->'allowedLatenessSec' AS "latenessSec" FROM ml_config_models WHERE config_version_id=$1`, [configVersionId]);
   if (models.length !== 1) throw new ActiveSetError('model_artifacts_not_ready', 409);
   const modelKey = models[0].modelKey;
   const method = mlMethod(modelKey);
   const frame = frameOfMethod(method);
-  if (method?.executable.process !== true || !frame) throw new ActiveSetError(`method_not_executable:ml:${modelKey}`, 409);
+  // 실행 가능 = 그 틀의 키(행 executable.process, 시계열 executable.trend).
+  if (!executableInFrame(method) || !frame) throw new ActiveSetError(`method_not_executable:ml:${modelKey}`, 409);
+  // 시계열 버전: 학습 창의 지연 허용 = 판정 쪽 값(model-version.md "시계열 모델" 절, 1차는 둘 다 120초).
+  if (frame === 'trend' && models[0].latenessSec !== TREND_ALLOWED_LATENESS_SEC) throw new ActiveSetError(`window_lateness_mismatch:ml:${modelKey}`, 422);
   if (spec.operationalEligibility?.eligible === false || spec.preparedDatasetId ||
       (await db.query(`SELECT 1 FROM ml_config_models cm JOIN ml_artifacts a ON a.id=cm.model_artifact_id
         JOIN data_prepared_datasets d ON d.snapshot_id=a.snapshot_id WHERE cm.config_version_id=$1 LIMIT 1`, [configVersionId])).rowCount) {
@@ -207,7 +213,7 @@ async function gateVersion(db: Queryable, configVersionId: string, evaluationId:
        JOIN ml_artifacts AS m ON m.id = cm.model_artifact_id AND m.kind = 'model'
        JOIN ml_artifacts AS f ON f.id = cm.fit_artifact_id AND f.kind = 'fit'
       WHERE cm.config_version_id = $1 AND cm.model_key = $2
-        AND cm.feature_set_id = m.feature_set_id AND cm.feature_set_id = f.feature_set_id
+        AND cm.feature_set_id IS NOT DISTINCT FROM m.feature_set_id AND cm.feature_set_id IS NOT DISTINCT FROM f.feature_set_id
         AND m.fit_artifact_id = f.id AND m.snapshot_id = f.snapshot_id`, [configVersionId, modelKey]);
   if (artifacts.rowCount !== 1) throw new ActiveSetError('model_artifacts_not_ready', 409);
   const { rows: [gate] } = await db.query<{ id: string }>(

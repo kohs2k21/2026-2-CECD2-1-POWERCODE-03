@@ -8,7 +8,8 @@ const accepted = value => assert.equal(featureSetCapability([value]).supported, 
 const rejected = value => assert.equal(featureSetCapability([value]).supported, false);
 
 test('catalog supports exactly the executable recipe and four evaluation families', () => {
-  assert.deepEqual(TRAINER_CAPABILITIES.models.filter(x => x.supported).map(x => x.key), ['iforest']);
+  // 틀마다 학습 가능한 방법 1개: 행 iforest(executable.process), 시계열 trend-iforest(executable.trend).
+  assert.deepEqual(TRAINER_CAPABILITIES.models.filter(x => x.supported).map(x => x.key), ['iforest', 'trend-iforest']);
   assert.deepEqual(TRAINER_CAPABILITIES.evaluationFamilies, ['rule_ml', 'synthetic', 'execution_cost', 'operational']);
 });
 test('plain, arithmetic, fitted, and typed derived expressions are discoverable', () => {

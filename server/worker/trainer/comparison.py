@@ -419,6 +419,11 @@ def check_item(conn: Any, config_id: uuid.UUID, source_id: uuid.UUID, snapshot_i
             (training_schema is not None and training_schema[0] == "prepared-features-v1"):
         return model_key, "prepared_not_comparable"
     method = method_for_key(model_key)
+    if method is not None and method.frame == "trend" and method.executable_trend:
+        # 시계열 버전 비교는 접수에서 거절한다(config-comparison-evaluation.md "두 틀 단위 비교" 절). 큐에 직접 들어온
+        # 작업도 항목 실패(method_not_executable)로 두지 않고 같은 코드로 작업을 끝낸다. 실행할 수 없는 시계열 방법
+        # (`ml:eif`)은 지금처럼 항목 실패 `method_not_executable`이다.
+        raise ValueError("comparison_frame_unsupported:trend")
     if method is None or not method.executable_process:
         code = f"method_not_executable:ml:{model_key}"
         return model_key, code if _ERROR_CODE.fullmatch(code) else "method_not_executable"

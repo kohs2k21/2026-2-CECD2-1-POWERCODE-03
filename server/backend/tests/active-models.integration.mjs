@@ -52,9 +52,10 @@ async function stopChild() {
 }
 
 /** 모델 버전 1개: 산출물(model·fit) + 학습 작업 + (선택) 적격 검증 평가. 합성 값만 쓴다. */
-async function seedVersion(sourceId, { modelKey = 'iforest', evaluation = true, artifacts = true, schemaVersion = 2, name = null, spec = {}, trainingSettings = {} } = {}) {
-  const configId = id(), featureSet = id(), snapshot = id(), job = id(), model = id(), fit = id();
-  await pool.query(`INSERT INTO ml_feature_sets(id,schema_version,transform_version,output_schema,content_hash,created_by_actor_id,created_at)
+async function seedVersion(sourceId, { modelKey = 'iforest', evaluation = true, artifacts = true, schemaVersion = 2, name = null, spec = {}, trainingSettings = {}, noFeatureSet = false } = {}) {
+  // noFeatureSet: 시계열 버전처럼 피처셋 없이(ml_config_models·ml_artifacts feature_set_id NULL, migration 034).
+  const configId = id(), featureSet = noFeatureSet ? null : id(), snapshot = id(), job = id(), model = id(), fit = id();
+  if (featureSet) await pool.query(`INSERT INTO ml_feature_sets(id,schema_version,transform_version,output_schema,content_hash,created_by_actor_id,created_at)
     VALUES($1,1,'t1','{}',$2,'fixture',clock_timestamp())`, [featureSet, sha(featureSet)]);
   await pool.query(`INSERT INTO data_snapshots(id,source_id,status,observation_cutoff_at,selection_spec,split_spec,schema_version,created_by_actor_id,created_at,ready_at)
     VALUES($1,$2,'ready',clock_timestamp(),'{}','{}','v1','fixture',clock_timestamp(),clock_timestamp())`, [snapshot, sourceId]);
@@ -327,6 +328,33 @@ try {
   assert.deepEqual(v3Replaced.body.changes, [{ type: 'replaced', configVersionId: v3.configId, modelKey: 'iforest', previousConfigVersionId: b.configId }]);
   const v3After = (await call(`/api/configurations/${v3.configId}`, { token: admin })).body;
   assert.deepEqual([v3After.active, v3After.activeSince.revision], [true, v3Replaced.body.revision]);
+
+  // 10d) 시계열 버전(ml:trend-iforest, 피처셋 NULL — migration 034, model-version.md "시계열 모델" 절): 산출물 일치(IS NOT DISTINCT FROM)와
+  // 적격 평가로 gate를 지나고, 행 버전과 다른 틀이라 active_frame_occupied 없이 함께 운영된다. 학습 창 지연 허용이 판정 쪽(120초)과 다르면 422.
+  const trendSpec = { contractVersion: 'model-version-v1', contentHashVersion: 2, featureSetId: null,
+    methods: [{ methodId: 'ml:trend-iforest', kind: 'ml', enabled: true, featureSetId: null }] };
+  const trendSettings = { frame: 'trend', windowSpec: { aggregationKey: 'source_adapter_process', binMinutes: 1, allowedLatenessSec: 120,
+    featureRecipe: 'trend-features-v1', lookbackMinutes: 30 }, keyCount: 3 };
+  const trendVersion = await seedVersion(sourceId, { modelKey: 'trend-iforest', schemaVersion: 3, name: 'T', noFeatureSet: true, spec: trendSpec, trainingSettings: trendSettings });
+  const lateVersion = await seedVersion(sourceId, { modelKey: 'trend-iforest', schemaVersion: 3, name: 'T60', noFeatureSet: true, spec: trendSpec,
+    trainingSettings: { ...trendSettings, windowSpec: { ...trendSettings.windowSpec, allowedLatenessSec: 60 } } });
+  assert.equal((await pool.query('SELECT feature_set_id FROM ml_config_models WHERE config_version_id=$1', [trendVersion.configId])).rows[0].feature_set_id, null);
+  const beforeTrend = await revision();
+  assert.deepEqual(code(await apply(lateVersion.configId, { operation: 'apply', evaluationId: lateVersion.evaluationId, expectedRevision: beforeTrend })),
+    [422, 'window_lateness_mismatch:ml:trend-iforest'], 'lateness must equal the decision side');
+  assert.equal(await revision(), beforeTrend);
+  const trendDetailBefore = (await call(`/api/configurations/${trendVersion.configId}`, { token: admin })).body;
+  assert.deepEqual([trendDetailBefore.frame, trendDetailBefore.featureSetId, trendDetailBefore.executable], ['trend', null, true]);
+  assert.deepEqual(trendDetailBefore.applicationEligibility, { eligible: true, evaluationId: trendVersion.evaluationId, reason: null }, 'the artifact gate passes with a NULL feature set');
+  assert.deepEqual(trendDetailBefore.modelSummary.window, { lookbackMinutes: 30, binMinutes: 1, keyCount: 3 });
+  assert.equal(trendDetailBefore.latestComparison.status, 'skipped');
+  const trendApplied = await apply(trendVersion.configId, { operation: 'apply', evaluationId: trendVersion.evaluationId, expectedRevision: beforeTrend });
+  assert.equal(trendApplied.status, 200, JSON.stringify(trendApplied.body));
+  assert.deepEqual(trendApplied.body.models.map((model) => [model.configVersionId, model.frame]), [[v3.configId, 'row'], [trendVersion.configId, 'trend']],
+    'the trend version fills the empty trend frame next to the row version');
+  assert.deepEqual(trendApplied.body.changes, [{ type: 'activated', configVersionId: trendVersion.configId, modelKey: 'trend-iforest' }]);
+  assert.deepEqual(code(await apply(lateVersion.configId, { operation: 'apply', evaluationId: lateVersion.evaluationId, expectedRevision: trendApplied.body.revision })),
+    [422, 'window_lateness_mismatch:ml:trend-iforest'], 'checked before frame occupancy');
 
   // 11) 저장소 실패는 503(빈 집합·성공 대체 없음).
   await stopChild();

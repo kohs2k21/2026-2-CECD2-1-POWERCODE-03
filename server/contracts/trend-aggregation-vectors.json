@@ -1,0 +1,1467 @@
+{
+  "description": "시계열 틀 공용 집계 시험 벡터 — server/worker/trend_aggregation.py(규칙 trend-aggregation-v1, 창 변수 trend-features-v1, 정본 계약 trend-decision.md). 칸 시각은 Asia/Seoul ISO 문자열, 실수 비교 허용 오차 1e-9. 실행: server/worker/tests/test_trend_aggregation.py",
+  "aggregationRuleVersion": "trend-aggregation-v1",
+  "featureRecipe": "trend-features-v1",
+  "featureNames": [
+    "arrivals_w",
+    "arrivals_5",
+    "backlog_w",
+    "fail_rate_w",
+    "elapsed_p95_w",
+    "elapsed_shift"
+  ],
+  "constants": {
+    "BIN_MINUTES": 1,
+    "ALLOWED_LATENESS_SEC": 120,
+    "LOOKBACK_MINUTES_MAX": 60,
+    "EPISODE_GAP_MINUTES": 10,
+    "MIN_TRAFFIC": 5,
+    "EVIDENCE_MAX_BYTES": 16384,
+    "FEATURE_VALUES_MAX": 64
+  },
+  "bins": [
+    {
+      "name": "판정 경로(닫힘 검사 켬): 칸 배정·처리시간·END 없음·END<START·기한 경계·지연·리비전·키 없음·시각 해석",
+      "sourceId": "s1",
+      "applyLateness": true,
+      "allowedLatenessSec": 120,
+      "rows": [
+        {
+          "note": "r1 같은 칸 유입·완료",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T09:00:10",
+          "end_time_raw": "2026-11-01T09:00:20",
+          "status": "S",
+          "persisted_at": "2026-11-01T09:00:30+09:00"
+        },
+        {
+          "note": "r2 유입 09:00, 완료 09:01, 실패, 15.5초",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T09:00:50",
+          "end_time_raw": "2026-11-01T09:01:05.500",
+          "status": "F",
+          "persisted_at": "2026-11-01T09:01:10+09:00"
+        },
+        {
+          "note": "r3 END 없음 → 완료는 START 칸, 처리시간 없음",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T09:01:30",
+          "end_time_raw": null,
+          "status": "S",
+          "persisted_at": "2026-11-01T09:01:40+09:00"
+        },
+        {
+          "note": "r4 END<START → 완료는 END 칸, 처리시간 없음",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T09:02:00",
+          "end_time_raw": "2026-11-01T09:01:59",
+          "status": "S",
+          "persisted_at": "2026-11-01T09:02:10+09:00"
+        },
+        {
+          "note": "r5 저장 = 칸 끝 + 120초 정각 → 기한 안",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T09:02:10",
+          "end_time_raw": "2026-11-01T09:02:20",
+          "status": "S",
+          "persisted_at": "2026-11-01T09:05:00+09:00"
+        },
+        {
+          "note": "r6 저장 = 칸 끝 + 121초 → 지연 건수만",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T09:02:30",
+          "end_time_raw": "2026-11-01T09:02:40",
+          "status": "S",
+          "persisted_at": "2026-11-01T09:05:01+09:00"
+        },
+        {
+          "note": "r7 e7 리비전 1",
+          "adapter_type": "DB",
+          "process_id": "P2",
+          "execution_id": "e7",
+          "revision_no": 1,
+          "start_time_raw": "2026-11-01T09:00:05",
+          "end_time_raw": "2026-11-01T09:00:06",
+          "status": "S",
+          "persisted_at": "2026-11-01T09:00:10+09:00"
+        },
+        {
+          "note": "r8 e7 리비전 2(기한 안 최신 → 이 값)",
+          "adapter_type": "DB",
+          "process_id": "P2",
+          "execution_id": "e7",
+          "revision_no": 2,
+          "start_time_raw": "2026-11-01T09:00:05",
+          "end_time_raw": "2026-11-01T09:00:09",
+          "status": "F",
+          "persisted_at": "2026-11-01T09:01:00+09:00"
+        },
+        {
+          "note": "r9a e9 리비전 1(기한 안)",
+          "adapter_type": "DB",
+          "process_id": "P2",
+          "execution_id": "e9",
+          "revision_no": 1,
+          "start_time_raw": "2026-11-01T09:01:00",
+          "end_time_raw": "2026-11-01T09:01:01",
+          "status": "S",
+          "persisted_at": "2026-11-01T09:01:05+09:00"
+        },
+        {
+          "note": "r9b e9 리비전 2(기한 밖 → 칸에 넣지 않음, 리비전 1이 칸 값. 이 리비전은 late 목록에 지연 도착 1건으로 기록)",
+          "adapter_type": "DB",
+          "process_id": "P2",
+          "execution_id": "e9",
+          "revision_no": 2,
+          "start_time_raw": "2026-11-01T09:01:00",
+          "end_time_raw": "2026-11-01T09:01:02",
+          "status": "F",
+          "persisted_at": "2026-11-01T09:10:00+09:00"
+        },
+        {
+          "note": "r10 키 없음",
+          "adapter_type": "",
+          "process_id": "P9",
+          "start_time_raw": "2026-11-01T09:00:00",
+          "end_time_raw": "2026-11-01T09:00:01",
+          "status": "S",
+          "persisted_at": null
+        },
+        {
+          "note": "r11 두 시각 모두 해석 불가",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "yesterday",
+          "end_time_raw": null,
+          "status": "S",
+          "persisted_at": null
+        },
+        {
+          "note": "r12 오프셋 있는 시각(UTC) — 저장 시각 없음 = 기한 안",
+          "adapter_type": "SERVICE",
+          "process_id": "P3",
+          "start_time_raw": "2026-11-01T00:03:30Z",
+          "end_time_raw": "2026-11-01T09:03:31+09:00",
+          "status": "S",
+          "persisted_at": null
+        },
+        {
+          "note": "r13 START \\N → 유입 없음, 완료만",
+          "adapter_type": "SERVICE",
+          "process_id": "P3",
+          "start_time_raw": "\\N",
+          "end_time_raw": "2026-11-01T09:04:10",
+          "status": "F",
+          "persisted_at": null
+        },
+        {
+          "note": "r14 START·END 칸 모두 늦음 → 지연 리비전 1건(칸 2개)",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T09:03:50",
+          "end_time_raw": "2026-11-01T09:04:10",
+          "status": "S",
+          "persisted_at": "2026-11-01T09:08:00+09:00"
+        }
+      ],
+      "expected": {
+        "rowCount": 15,
+        "rejected": {
+          "key_missing": 1,
+          "time_unparseable": 1
+        },
+        "bins": [
+          {
+            "adapterType": "FILE",
+            "processId": "P1",
+            "bin": "2026-11-01T09:00:00+09:00",
+            "arrivals": 2,
+            "completions": 1,
+            "failures": 0,
+            "elapsedMs": [
+              10000.0
+            ]
+          },
+          {
+            "adapterType": "FILE",
+            "processId": "P1",
+            "bin": "2026-11-01T09:01:00+09:00",
+            "arrivals": 1,
+            "completions": 3,
+            "failures": 1,
+            "elapsedMs": [
+              15500.0
+            ]
+          },
+          {
+            "adapterType": "FILE",
+            "processId": "P1",
+            "bin": "2026-11-01T09:02:00+09:00",
+            "arrivals": 2,
+            "completions": 1,
+            "failures": 0,
+            "elapsedMs": [
+              10000.0
+            ]
+          },
+          {
+            "adapterType": "DB",
+            "processId": "P2",
+            "bin": "2026-11-01T09:00:00+09:00",
+            "arrivals": 1,
+            "completions": 1,
+            "failures": 1,
+            "elapsedMs": [
+              4000.0
+            ]
+          },
+          {
+            "adapterType": "DB",
+            "processId": "P2",
+            "bin": "2026-11-01T09:01:00+09:00",
+            "arrivals": 1,
+            "completions": 1,
+            "failures": 0,
+            "elapsedMs": [
+              1000.0
+            ]
+          },
+          {
+            "adapterType": "SERVICE",
+            "processId": "P3",
+            "bin": "2026-11-01T09:03:00+09:00",
+            "arrivals": 1,
+            "completions": 1,
+            "failures": 0,
+            "elapsedMs": [
+              1000.0
+            ]
+          },
+          {
+            "adapterType": "SERVICE",
+            "processId": "P3",
+            "bin": "2026-11-01T09:04:00+09:00",
+            "arrivals": 0,
+            "completions": 1,
+            "failures": 1,
+            "elapsedMs": []
+          }
+        ],
+        "late": [
+          {
+            "adapterType": "FILE",
+            "processId": "P1",
+            "bins": [
+              "2026-11-01T09:02:00+09:00"
+            ],
+            "persistedAt": "2026-11-01T09:05:01+09:00"
+          },
+          {
+            "adapterType": "DB",
+            "processId": "P2",
+            "bins": [
+              "2026-11-01T09:01:00+09:00"
+            ],
+            "persistedAt": "2026-11-01T09:10:00+09:00"
+          },
+          {
+            "adapterType": "FILE",
+            "processId": "P1",
+            "bins": [
+              "2026-11-01T09:03:00+09:00",
+              "2026-11-01T09:04:00+09:00"
+            ],
+            "persistedAt": "2026-11-01T09:08:00+09:00"
+          }
+        ],
+        "lateRows": [
+          {
+            "note": "tick 09:03의 watermarkAt 09:05:00 — r6(09:05:01)은 세지 않음",
+            "adapterType": "FILE",
+            "processId": "P1",
+            "first": "2026-11-01T09:00:00+09:00",
+            "until": "2026-11-01T09:03:00+09:00",
+            "watermarkAt": "2026-11-01T09:05:00+09:00",
+            "expected": 0
+          },
+          {
+            "note": "watermarkAt 이하면 1",
+            "adapterType": "FILE",
+            "processId": "P1",
+            "first": "2026-11-01T09:00:00+09:00",
+            "until": "2026-11-01T09:03:00+09:00",
+            "watermarkAt": "2026-11-01T09:06:00+09:00",
+            "expected": 1
+          },
+          {
+            "note": "r14는 칸 두 개가 빠져도 1건",
+            "adapterType": "FILE",
+            "processId": "P1",
+            "first": "2026-11-01T09:03:00+09:00",
+            "until": "2026-11-01T09:05:00+09:00",
+            "watermarkAt": "2026-11-01T09:08:00+09:00",
+            "expected": 1
+          },
+          {
+            "note": "창 밖 칸은 세지 않음",
+            "adapterType": "DB",
+            "processId": "P2",
+            "first": "2026-11-01T09:02:00+09:00",
+            "until": "2026-11-01T09:05:00+09:00",
+            "watermarkAt": "2026-11-01T09:10:00+09:00",
+            "expected": 0
+          }
+        ]
+      },
+      "timezoneName": "Asia/Seoul"
+    },
+    {
+      "name": "학습 일괄 경로(닫힘 검사 끔): 늦게 저장된 행도 칸에 넣고 지연 0, 리비전은 전체 중 최신",
+      "sourceId": "s1",
+      "applyLateness": false,
+      "allowedLatenessSec": 120,
+      "rows": [
+        {
+          "note": "재생으로 하루 뒤 저장",
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T09:02:30",
+          "end_time_raw": "2026-11-01T09:02:40",
+          "status": "S",
+          "persisted_at": "2026-11-02T09:05:01+09:00"
+        },
+        {
+          "note": "e9 리비전 1",
+          "adapter_type": "DB",
+          "process_id": "P2",
+          "execution_id": "e9",
+          "revision_no": 1,
+          "start_time_raw": "2026-11-01T09:01:00",
+          "end_time_raw": "2026-11-01T09:01:01",
+          "status": "S",
+          "persisted_at": "2026-11-01T09:01:05+09:00"
+        },
+        {
+          "note": "e9 리비전 2(늦게 저장됐어도 최신 → 이 값)",
+          "adapter_type": "DB",
+          "process_id": "P2",
+          "execution_id": "e9",
+          "revision_no": 2,
+          "start_time_raw": "2026-11-01T09:01:00",
+          "end_time_raw": "2026-11-01T09:01:02",
+          "status": "F",
+          "persisted_at": "2026-11-01T09:10:00+09:00"
+        }
+      ],
+      "expected": {
+        "rowCount": 3,
+        "rejected": {},
+        "bins": [
+          {
+            "adapterType": "FILE",
+            "processId": "P1",
+            "bin": "2026-11-01T09:02:00+09:00",
+            "arrivals": 1,
+            "completions": 1,
+            "failures": 0,
+            "elapsedMs": [
+              10000.0
+            ]
+          },
+          {
+            "adapterType": "DB",
+            "processId": "P2",
+            "bin": "2026-11-01T09:01:00+09:00",
+            "arrivals": 1,
+            "completions": 1,
+            "failures": 1,
+            "elapsedMs": [
+              2000.0
+            ]
+          }
+        ],
+        "late": []
+      },
+      "timezoneName": "Asia/Seoul"
+    },
+    {
+      "name": "시간대 인자: 오프셋 없는 원문은 원본 시간대(검증된 UTC)로 해석",
+      "sourceId": "s1",
+      "applyLateness": false,
+      "allowedLatenessSec": 120,
+      "timezoneName": "UTC",
+      "rows": [
+        {
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T00:05:10",
+          "end_time_raw": "2026-11-01T00:05:11",
+          "status": "S"
+        }
+      ],
+      "expected": {
+        "rowCount": 1,
+        "rejected": {},
+        "late": [],
+        "bins": [
+          {
+            "adapterType": "FILE",
+            "processId": "P1",
+            "bin": "2026-11-01T09:05:00+09:00",
+            "arrivals": 1,
+            "completions": 1,
+            "failures": 0,
+            "elapsedMs": [
+              1000.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "빈 시간대 이름(검증됐지만 시간대 없음): 오프셋 없는 원문 해석 불가, 오프셋 있는 원문은 그대로",
+      "sourceId": "s1",
+      "applyLateness": false,
+      "allowedLatenessSec": 120,
+      "timezoneName": "",
+      "rows": [
+        {
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T00:05:10",
+          "end_time_raw": null,
+          "status": "S"
+        },
+        {
+          "adapter_type": "FILE",
+          "process_id": "P1",
+          "start_time_raw": "2026-11-01T00:06:10Z",
+          "end_time_raw": null,
+          "status": "S"
+        }
+      ],
+      "expected": {
+        "rowCount": 2,
+        "rejected": {
+          "time_unparseable": 1
+        },
+        "late": [],
+        "bins": [
+          {
+            "adapterType": "FILE",
+            "processId": "P1",
+            "bin": "2026-11-01T09:06:00+09:00",
+            "arrivals": 1,
+            "completions": 1,
+            "failures": 0,
+            "elapsedMs": []
+          }
+        ]
+      }
+    }
+  ],
+  "sourceTimezone": [
+    {
+      "clockBasis": null,
+      "expected": [
+        "Asia/Seoul",
+        true
+      ]
+    },
+    {
+      "clockBasis": {
+        "status": "unverified",
+        "timezone": "UTC"
+      },
+      "expected": [
+        "Asia/Seoul",
+        true
+      ]
+    },
+    {
+      "clockBasis": {
+        "status": "verified",
+        "timezone": "UTC"
+      },
+      "expected": [
+        "UTC",
+        false
+      ]
+    },
+    {
+      "clockBasis": {
+        "status": "verified"
+      },
+      "expected": [
+        "",
+        false
+      ]
+    }
+  ],
+  "binValues": [
+    {
+      "name": "evidence bins·lastBin 값 이름(처리시간 = 그 칸 p50·p95, 실패 비율)",
+      "bin": {
+        "arrivals": 3,
+        "completions": 4,
+        "failures": 1,
+        "elapsedMs": [
+          100,
+          200,
+          300,
+          400
+        ]
+      },
+      "expected": {
+        "arrivals": 3,
+        "completions": 4,
+        "elapsedMedianMs": 250.0,
+        "elapsedP95Ms": 385.0,
+        "failures": 1,
+        "failureRatio": 0.25
+      }
+    },
+    {
+      "name": "처리시간 값 없음·완료 0 → null",
+      "bin": {
+        "arrivals": 1,
+        "completions": 0,
+        "failures": 0,
+        "elapsedMs": []
+      },
+      "expected": {
+        "arrivals": 1,
+        "completions": 0,
+        "elapsedMedianMs": null,
+        "elapsedP95Ms": null,
+        "failures": 0,
+        "failureRatio": null
+      }
+    },
+    {
+      "name": "반올림(소수 넷째 자리)",
+      "bin": {
+        "arrivals": 0,
+        "completions": 3,
+        "failures": 1,
+        "elapsedMs": [
+          100.123456
+        ]
+      },
+      "expected": {
+        "arrivals": 0,
+        "completions": 3,
+        "elapsedMedianMs": 100.1235,
+        "elapsedP95Ms": 100.1235,
+        "failures": 1,
+        "failureRatio": 0.3333
+      }
+    }
+  ],
+  "rounding": {
+    "valid": [
+      [
+        0.071428571,
+        0.0714
+      ],
+      [
+        120.5,
+        120.5
+      ],
+      [
+        1234567.891234,
+        1234567.8912
+      ],
+      [
+        123456789.12345,
+        123456789.123
+      ],
+      [
+        3,
+        3
+      ],
+      [
+        -1e-05,
+        0.0
+      ],
+      [
+        null,
+        null
+      ]
+    ],
+    "invalid": [
+      12345678901234,
+      10000000000000.0,
+      -10000000000000.0,
+      1e+20,
+      -2500000000000000.0,
+      true,
+      "1"
+    ],
+    "note": "1e20처럼 Python JSON 표기는 짧아도(1e+20) PostgreSQL jsonb는 자릿수를 다 쓰므로 절댓값 1e13 이상 실수는 거절"
+  },
+  "coverage": [
+    {
+      "name": "확인 범위 [100,110), 105 미확인",
+      "start": 100,
+      "end": 110,
+      "unknown": [
+        105
+      ],
+      "checks": [
+        {
+          "first": 100,
+          "until": 105,
+          "covers": true
+        },
+        {
+          "first": 100,
+          "until": 106,
+          "covers": false
+        },
+        {
+          "first": 106,
+          "until": 110,
+          "covers": true
+        },
+        {
+          "first": 99,
+          "until": 101,
+          "covers": false
+        },
+        {
+          "first": 106,
+          "until": 111,
+          "covers": false
+        }
+      ]
+    }
+  ],
+  "windows": [
+    {
+      "name": "W=6, 창 칸 1..6(tick 7), 앞쪽 3칸·뒤쪽 3칸",
+      "baseBin": "2026-11-01T10:00:00+09:00",
+      "lookbackMinutes": 6,
+      "tickOffset": 7,
+      "bins": [
+        {
+          "offset": 0,
+          "arrivals": 9,
+          "completions": 0,
+          "failures": 0,
+          "elapsedMs": []
+        },
+        {
+          "offset": 1,
+          "arrivals": 2,
+          "completions": 2,
+          "failures": 1,
+          "elapsedMs": [
+            100,
+            300
+          ]
+        },
+        {
+          "offset": 2,
+          "arrivals": 1,
+          "completions": 0,
+          "failures": 0,
+          "elapsedMs": []
+        },
+        {
+          "offset": 3,
+          "arrivals": 0,
+          "completions": 1,
+          "failures": 0,
+          "elapsedMs": [
+            200
+          ]
+        },
+        {
+          "offset": 4,
+          "arrivals": 3,
+          "completions": 2,
+          "failures": 0,
+          "elapsedMs": [
+            400,
+            800
+          ]
+        },
+        {
+          "offset": 5,
+          "arrivals": 0,
+          "completions": 0,
+          "failures": 0,
+          "elapsedMs": []
+        },
+        {
+          "offset": 6,
+          "arrivals": 1,
+          "completions": 1,
+          "failures": 1,
+          "elapsedMs": [
+            600
+          ]
+        }
+      ],
+      "expected": {
+        "values": {
+          "arrivals_w": 7.0,
+          "arrivals_5": 5.0,
+          "backlog_w": 0.13353139262452252,
+          "fail_rate_w": 0.3333333333333333,
+          "elapsed_p95_w": 750.0,
+          "elapsed_shift": 1.0952900264761318
+        },
+        "completions": 6,
+        "transformed": {
+          "arrivals_w": 2.0794415416798357,
+          "arrivals_5": 1.791759469228055,
+          "backlog_w": 0.13353139262452252,
+          "fail_rate_w": 0.3333333333333333,
+          "elapsed_p95_w": 6.621405651764134,
+          "elapsed_shift": 1.0952900264761318
+        }
+      }
+    },
+    {
+      "name": "완료 0건: 실패율·p95 None, 처리시간 이동 0",
+      "baseBin": "2026-11-01T10:00:00+09:00",
+      "lookbackMinutes": 15,
+      "tickOffset": 1,
+      "bins": [
+        {
+          "offset": 0,
+          "arrivals": 3,
+          "completions": 0,
+          "failures": 0,
+          "elapsedMs": []
+        }
+      ],
+      "expected": {
+        "values": {
+          "arrivals_w": 3.0,
+          "arrivals_5": 3.0,
+          "backlog_w": 1.3862943611198906,
+          "fail_rate_w": null,
+          "elapsed_p95_w": null,
+          "elapsed_shift": 0.0
+        },
+        "completions": 0,
+        "transformed": {
+          "arrivals_w": 1.3862943611198906,
+          "arrivals_5": 1.3862943611198906,
+          "backlog_w": 1.3862943611198906,
+          "fail_rate_w": null,
+          "elapsed_p95_w": null,
+          "elapsed_shift": 0.0
+        }
+      }
+    }
+  ],
+  "references": [
+    {
+      "name": "중앙값·MAD(None 값 제외), expectedCountW, 활동 칸 60 이상",
+      "adapterType": "FILE",
+      "processId": "P1",
+      "activeBins": 60,
+      "transformed": [
+        {
+          "arrivals_w": 1.0,
+          "arrivals_5": 0.0,
+          "backlog_w": 0.0,
+          "fail_rate_w": null,
+          "elapsed_p95_w": 5.0,
+          "elapsed_shift": 0.0
+        },
+        {
+          "arrivals_w": 2.0,
+          "arrivals_5": 1.0,
+          "backlog_w": 0.5,
+          "fail_rate_w": 0.5,
+          "elapsed_p95_w": null,
+          "elapsed_shift": 0.1
+        },
+        {
+          "arrivals_w": 4.0,
+          "arrivals_5": 1.0,
+          "backlog_w": 1.0,
+          "fail_rate_w": 0.0,
+          "elapsed_p95_w": 7.0,
+          "elapsed_shift": -0.1
+        }
+      ],
+      "arrivalsW": [
+        2,
+        3,
+        10
+      ],
+      "expected": {
+        "adapterType": "FILE",
+        "processId": "P1",
+        "median": [
+          2.0,
+          1.0,
+          0.5,
+          0.25,
+          6.0,
+          0.0
+        ],
+        "mad": [
+          1.0,
+          0.0,
+          0.5,
+          0.25,
+          1.0,
+          0.1
+        ],
+        "expectedCountW": 3.0,
+        "activeBins": 60,
+        "trainingTicks": 3
+      }
+    },
+    {
+      "name": "활동 칸 59 → 기준값 없음",
+      "adapterType": "FILE",
+      "processId": "P1",
+      "activeBins": 59,
+      "transformed": [
+        {
+          "arrivals_w": 1.0,
+          "arrivals_5": 0.0,
+          "backlog_w": 0.0,
+          "fail_rate_w": null,
+          "elapsed_p95_w": 5.0,
+          "elapsed_shift": 0.0
+        }
+      ],
+      "arrivalsW": [
+        2
+      ],
+      "expected": {
+        "adapterType": "FILE",
+        "processId": "P1",
+        "median": null,
+        "mad": null,
+        "expectedCountW": null,
+        "activeBins": 59,
+        "trainingTicks": 1
+      }
+    }
+  ],
+  "normalize": [
+    {
+      "name": "z = (x−중앙값)/max(1.4826·MAD, 바닥값), None·중앙값 없음은 0",
+      "transformed": {
+        "arrivals_w": 2.0,
+        "arrivals_5": 1.0,
+        "backlog_w": 0.5,
+        "fail_rate_w": null,
+        "elapsed_p95_w": 6.0,
+        "elapsed_shift": 0.2
+      },
+      "reference": {
+        "median": [
+          1.0,
+          1.0,
+          0.0,
+          0.1,
+          null,
+          0.0
+        ],
+        "mad": [
+          0.5,
+          0.0,
+          0.01,
+          0.05,
+          null,
+          0.1
+        ]
+      },
+      "expected": [
+        1.3489815189531904,
+        0.0,
+        5.0,
+        0.0,
+        0.0,
+        1.3489815189531904
+      ]
+    },
+    {
+      "name": "±10으로 자름",
+      "transformed": {
+        "arrivals_w": 100.0,
+        "arrivals_5": -100.0,
+        "backlog_w": 0.0,
+        "fail_rate_w": 0.0,
+        "elapsed_p95_w": 0.0,
+        "elapsed_shift": 0.0
+      },
+      "reference": {
+        "median": [
+          1.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "mad": [
+          0.5,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "expected": [
+        10.0,
+        -10.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "statuses": [
+    {
+      "name": "범위 미확인이 가장 먼저",
+      "covered": false,
+      "reference": null,
+      "historyOk": false,
+      "arrivalsW": 0,
+      "expected": {
+        "cause": "coverage_unknown",
+        "detail": null
+      }
+    },
+    {
+      "name": "표에 없는 키",
+      "covered": true,
+      "reference": null,
+      "historyOk": false,
+      "arrivalsW": 0,
+      "expected": {
+        "cause": "new_key",
+        "detail": null
+      }
+    },
+    {
+      "name": "창이 이력 시작보다 앞 → detail window",
+      "covered": true,
+      "reference": {
+        "median": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "expectedCountW": 30
+      },
+      "historyOk": false,
+      "arrivalsW": 0,
+      "expected": {
+        "cause": "insufficient_history",
+        "detail": "window"
+      }
+    },
+    {
+      "name": "표에 있으나 기준값 없음 → detail reference",
+      "covered": true,
+      "reference": {
+        "median": null,
+        "expectedCountW": null
+      },
+      "historyOk": true,
+      "arrivalsW": 50,
+      "expected": {
+        "cause": "insufficient_history",
+        "detail": "reference"
+      }
+    },
+    {
+      "name": "둘 다 맞으면 reference 우선",
+      "covered": true,
+      "reference": {
+        "median": null,
+        "expectedCountW": null
+      },
+      "historyOk": false,
+      "arrivalsW": 50,
+      "expected": {
+        "cause": "insufficient_history",
+        "detail": "reference"
+      }
+    },
+    {
+      "name": "평소·지금 모두 5건 미만",
+      "covered": true,
+      "reference": {
+        "median": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "expectedCountW": 4.5
+      },
+      "historyOk": true,
+      "arrivalsW": 4,
+      "expected": {
+        "cause": "insufficient_traffic",
+        "detail": null
+      }
+    },
+    {
+      "name": "expectedCountW 없음 = 미만으로 봄",
+      "covered": true,
+      "reference": {
+        "median": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "expectedCountW": null
+      },
+      "historyOk": true,
+      "arrivalsW": 4,
+      "expected": {
+        "cause": "insufficient_traffic",
+        "detail": null
+      }
+    },
+    {
+      "name": "expectedCountW 없어도 지금 5건 이상이면 점수",
+      "covered": true,
+      "reference": {
+        "median": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "expectedCountW": null
+      },
+      "historyOk": true,
+      "arrivalsW": 5,
+      "expected": null
+    },
+    {
+      "name": "평소 적어도 지금 5건 이상이면 점수",
+      "covered": true,
+      "reference": {
+        "median": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "expectedCountW": 4.5
+      },
+      "historyOk": true,
+      "arrivalsW": 5,
+      "expected": null
+    },
+    {
+      "name": "평소 5건 이상이면 지금 0건도 점수",
+      "covered": true,
+      "reference": {
+        "median": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "expectedCountW": 5
+      },
+      "historyOk": true,
+      "arrivalsW": 0,
+      "expected": null
+    }
+  ],
+  "intervals": [
+    {
+      "name": "T 사이 틈 10 이하 잇기(사이 not_ready 셈). T가 아닌 26에서 26 − 15 = 11 ≥ 11이라 닫고, 27의 T는 새 구간, 끝 구간 열림",
+      "ticks": [
+        [
+          0,
+          "normal"
+        ],
+        [
+          1,
+          "anomaly"
+        ],
+        [
+          2,
+          "not_ready"
+        ],
+        [
+          3,
+          "not_ready"
+        ],
+        [
+          4,
+          "normal"
+        ],
+        [
+          5,
+          "anomaly"
+        ],
+        [
+          6,
+          "not_ready"
+        ],
+        [
+          15,
+          "anomaly"
+        ],
+        [
+          16,
+          "normal"
+        ],
+        [
+          26,
+          "normal"
+        ],
+        [
+          27,
+          "anomaly"
+        ],
+        [
+          30,
+          "not_ready"
+        ]
+      ],
+      "endTick": null,
+      "expected": [
+        {
+          "firstTick": 1,
+          "lastAnomalyTick": 15,
+          "closed": true,
+          "anomalyCount": 3,
+          "notReadyMinutes": 3
+        },
+        {
+          "firstTick": 27,
+          "lastAnomalyTick": 27,
+          "closed": false,
+          "anomalyCount": 1,
+          "notReadyMinutes": 0
+        }
+      ]
+    },
+    {
+      "name": "틈 정확히 10(11 − 0 − 1)은 잇고 11(23 − 11 − 1)은 닫기 — tick이 없는 분도 틈",
+      "ticks": [
+        [
+          0,
+          "anomaly"
+        ],
+        [
+          11,
+          "anomaly"
+        ],
+        [
+          23,
+          "anomaly"
+        ]
+      ],
+      "endTick": null,
+      "expected": [
+        {
+          "firstTick": 0,
+          "lastAnomalyTick": 11,
+          "closed": true,
+          "anomalyCount": 2,
+          "notReadyMinutes": 0
+        },
+        {
+          "firstTick": 23,
+          "lastAnomalyTick": 23,
+          "closed": false,
+          "anomalyCount": 1,
+          "notReadyMinutes": 0
+        }
+      ]
+    },
+    {
+      "name": "끝 tick − 마지막 T = 11(38 − 27)이면 닫힘",
+      "ticks": [
+        [
+          27,
+          "anomaly"
+        ],
+        [
+          30,
+          "not_ready"
+        ]
+      ],
+      "endTick": 38,
+      "expected": [
+        {
+          "firstTick": 27,
+          "lastAnomalyTick": 27,
+          "closed": true,
+          "anomalyCount": 1,
+          "notReadyMinutes": 0
+        }
+      ]
+    },
+    {
+      "name": "끝 tick − 마지막 T = 10(37 − 27)이면 열린 채",
+      "ticks": [
+        [
+          27,
+          "anomaly"
+        ]
+      ],
+      "endTick": 37,
+      "expected": [
+        {
+          "firstTick": 27,
+          "lastAnomalyTick": 27,
+          "closed": false,
+          "anomalyCount": 1,
+          "notReadyMinutes": 0
+        }
+      ]
+    },
+    {
+      "name": "failed tick도 틈으로 셈(not_ready 분에는 안 넣음), T 아닌 failed에서도 11이면 닫힘",
+      "ticks": [
+        [
+          0,
+          "anomaly"
+        ],
+        [
+          3,
+          "failed"
+        ],
+        [
+          8,
+          "anomaly"
+        ],
+        [
+          19,
+          "failed"
+        ],
+        [
+          20,
+          "anomaly"
+        ]
+      ],
+      "endTick": null,
+      "expected": [
+        {
+          "firstTick": 0,
+          "lastAnomalyTick": 8,
+          "closed": true,
+          "anomalyCount": 2,
+          "notReadyMinutes": 0
+        },
+        {
+          "firstTick": 20,
+          "lastAnomalyTick": 20,
+          "closed": false,
+          "anomalyCount": 1,
+          "notReadyMinutes": 0
+        }
+      ]
+    }
+  ],
+  "advance": [
+    {
+      "name": "증분: T 아닌 tick 15(15 − 5 = 10) → 열린 채",
+      "state": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2,
+        "pendingNotReady": 1
+      },
+      "tick": 15,
+      "status": "normal",
+      "expectedState": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2,
+        "pendingNotReady": 1
+      },
+      "expectedClosed": null
+    },
+    {
+      "name": "증분: T 아닌 tick 16(16 − 5 = 11) → 그 tick에서 닫힘",
+      "state": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2,
+        "pendingNotReady": 1
+      },
+      "tick": 16,
+      "status": "normal",
+      "expectedState": null,
+      "expectedClosed": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "closed": true,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2
+      }
+    },
+    {
+      "name": "증분: failed tick 16도 같음",
+      "state": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2,
+        "pendingNotReady": 1
+      },
+      "tick": 16,
+      "status": "failed",
+      "expectedState": null,
+      "expectedClosed": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "closed": true,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2
+      }
+    },
+    {
+      "name": "증분: T 16(틈 10) → 이어 붙이고 대기 not_ready를 더함",
+      "state": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2,
+        "pendingNotReady": 1
+      },
+      "tick": 16,
+      "status": "anomaly",
+      "expectedState": {
+        "firstTick": 1,
+        "lastAnomalyTick": 16,
+        "anomalyCount": 3,
+        "notReadyMinutes": 3,
+        "pendingNotReady": 0
+      },
+      "expectedClosed": null
+    },
+    {
+      "name": "증분: T 17(틈 11) → 앞 구간 닫고 새 구간",
+      "state": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2,
+        "pendingNotReady": 1
+      },
+      "tick": 17,
+      "status": "anomaly",
+      "expectedState": {
+        "firstTick": 17,
+        "lastAnomalyTick": 17,
+        "anomalyCount": 1,
+        "notReadyMinutes": 0,
+        "pendingNotReady": 0
+      },
+      "expectedClosed": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "closed": true,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2
+      }
+    },
+    {
+      "name": "증분: 활성 모델 버전 변경 → 열린 구간을 먼저 닫고 새 T부터 새 구간",
+      "state": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2,
+        "pendingNotReady": 1
+      },
+      "tick": 6,
+      "status": "anomaly",
+      "versionChanged": true,
+      "expectedState": {
+        "firstTick": 6,
+        "lastAnomalyTick": 6,
+        "anomalyCount": 1,
+        "notReadyMinutes": 0,
+        "pendingNotReady": 0
+      },
+      "expectedClosed": {
+        "firstTick": 1,
+        "lastAnomalyTick": 5,
+        "closed": true,
+        "anomalyCount": 2,
+        "notReadyMinutes": 2
+      }
+    }
+  ],
+  "evidence": [
+    {
+      "name": "판정 근거 features 형식: 원래 단위 6개 + z 6개, 숫자 반올림",
+      "values": {
+        "arrivals_w": 7.0,
+        "arrivals_5": 5.0,
+        "backlog_w": 0.123456,
+        "fail_rate_w": null,
+        "elapsed_p95_w": 750.0,
+        "elapsed_shift": 0.0
+      },
+      "z": [
+        1.5,
+        0.0,
+        -2.0,
+        0.0,
+        10.0,
+        0.0
+      ],
+      "expected": {
+        "recipe": "trend-features-v1",
+        "aggregationRuleVersion": "trend-aggregation-v1",
+        "values": {
+          "arrivals_w": 7.0,
+          "arrivals_5": 5.0,
+          "backlog_w": 0.1235,
+          "fail_rate_w": null,
+          "elapsed_p95_w": 750.0,
+          "elapsed_shift": 0.0,
+          "arrivals_w_z": 1.5,
+          "arrivals_5_z": 0.0,
+          "backlog_w_z": -2.0,
+          "fail_rate_w_z": 0.0,
+          "elapsed_p95_w_z": 10.0,
+          "elapsed_shift_z": 0.0
+        }
+      }
+    }
+  ]
+}

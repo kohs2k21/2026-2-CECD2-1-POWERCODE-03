@@ -22,7 +22,7 @@ type ParameterRule = {
 export type ModelFrame = 'row' | 'trend';
 export type MlMethod = {
   methodId: string; kind: 'ml'; displayName: string; status: string; methodVersion: string; frame: ModelFrame; resultCode: string;
-  executable: { process: boolean; window: boolean }; executableReason?: { process?: string; window?: string };
+  executable: { process: boolean; window: boolean; trend: boolean }; executableReason?: { process?: string; window?: string; trend?: string };
   parameterSchema: { additionalProperties?: boolean; required?: string[]; properties: Record<string, ParameterRule> };
   defaults: Record<string, unknown> | null; inputRequirements: Record<string, unknown>;
 };
@@ -66,6 +66,12 @@ export const mlMethod = (modelKey: unknown) =>
  */
 export const frameOfMethod = (method: Pick<MlMethod, 'frame'> | undefined): ModelFrame | null =>
   method && FRAMES.includes(method.frame) ? method.frame : null;
+/**
+ * 그 방법의 틀에서 서버가 학습·실행할 수 있는가(method-catalog.md 틀 절): 행 = `executable.process`, 시계열 = `executable.trend`.
+ * 워커 `MlMethod.trainable`과 같은 판단이다. 카탈로그에 없으면 false.
+ */
+export const executableInFrame = (method: Pick<MlMethod, 'frame' | 'executable'> | undefined): boolean =>
+  method?.frame === 'trend' ? method.executable.trend === true : method?.frame === 'row' && method.executable.process === true;
 /**
  * 응답에 덧붙이는 모델 이름표(analysis-ui.md `mlModels`, operations-ui.md `models[]`): 키 그대로 + 카탈로그 표시 이름·틀.
  * 카탈로그에 없는 키(옛 데이터 등)는 methodName·frame을 null로 둔다(지어내지 않음).

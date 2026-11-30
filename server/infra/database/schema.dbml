@@ -410,7 +410,7 @@ Table ml_config_versions {
 Table ml_config_models {
   config_version_id uuid [not null]
   model_key text [not null]
-  feature_set_id uuid [not null]
+  feature_set_id uuid [note: '034: NULL은 시계열 틀(training_settings.frame = trend)만 — CHECK ml_config_models_feature_set_frame_check']
   model_artifact_id uuid
   fit_artifact_id uuid
   adapter_spec jsonb [not null]
@@ -1301,7 +1301,7 @@ Ref: ml_feature_set_members.feature_version_id > ml_feature_versions.id
 Ref: ml_config_versions.base_version_id >? ml_config_versions.id
 Ref: ml_config_versions.source_id > ops_sources.id
 Ref: ml_config_models.config_version_id > ml_config_versions.id
-Ref: ml_config_models.feature_set_id > ml_feature_sets.id
+Ref: ml_config_models.feature_set_id >? ml_feature_sets.id
 Ref: ml_config_rules.config_version_id > ml_config_versions.id
 Ref: ml_config_rules.rule_version_id > ml_rule_versions.id
 Ref: run_jobs.input_config_version_id >? ml_config_versions.id

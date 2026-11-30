@@ -68,7 +68,8 @@ try {
   const catalog = JSON.parse(await readFile(path.join(backend, '../contracts/method-catalog.json'), 'utf8'));
   const capabilities = (await get('/api/jobs/capabilities')).body;
   assert.deepEqual(capabilities.methodCatalog, catalog);
-  assert.deepEqual(capabilities.models.map((model) => [model.key, model.supported]), [['iforest', true], ['minibatch_kmeans', false], ['eif', false]]);
+  assert.deepEqual(capabilities.models.map((model) => [model.key, model.supported]), [['iforest', true], ['minibatch_kmeans', false], ['eif', false], ['trend-iforest', true]],
+    'supported = executable of the method frame (row process, trend trend)');
   assert.deepEqual(capabilities.training, { excludedIntervals: true });
 
   // 거래량: ESB 시각 기준, 실행별 최신 revision, 시각 없음 분리, 상태별 건수, 빈 버킷 0

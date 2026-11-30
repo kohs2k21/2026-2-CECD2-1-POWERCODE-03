@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { METHOD_CATALOG, ML_METHODS, SOFT_RULE_FIELDS, mlMethod, modelKeyOf, parametersValid } from '../dist/ruleset/methodCatalog.js';
+import { METHOD_CATALOG, ML_METHODS, SOFT_RULE_FIELDS, executableInFrame, mlMethod, modelKeyOf, parametersValid } from '../dist/ruleset/methodCatalog.js';
 import { TRAINER_CAPABILITIES, TRAINING_EXCLUSION_SUPPORTED } from '../dist/routes/trainerContract.js';
 import { ConfigurationQueryError, parseConfigurationQuery, projectVersion } from '../dist/services/configurationReadModel.js';
 import { VolumeRangeError, parseVolumeFilter, readVolume } from '../dist/services/volumeReport.js';
@@ -22,12 +22,15 @@ test('the catalog is the generated contract file, not a copy in code', async () 
   assert.equal(TRAINER_CAPABILITIES.methodCatalog, METHOD_CATALOG);
   assert.equal(SOFT_RULE_FIELDS, METHOD_CATALOG.softRuleFields);
 });
-test('models[] derives from methods[] with supported = executable.process', () => {
+test('models[] derives from methods[] with supported = executable of its own frame (row process, trend trend)', () => {
   assert.deepEqual(TRAINER_CAPABILITIES.models, [
     { key: 'iforest', displayName: 'Isolation Forest', supported: true },
     { key: 'minibatch_kmeans', displayName: 'MiniBatch K-Means', supported: false },
     { key: 'eif', displayName: 'Extended Isolation Forest', supported: false },
+    { key: 'trend-iforest', displayName: 'Isolation Forest', supported: true },
   ]);
+  assert.deepEqual(ML_METHODS.map((method) => [modelKeyOf(method), method.frame, executableInFrame(method)]),
+    [['iforest', 'row', true], ['minibatch_kmeans', 'row', false], ['eif', 'trend', false], ['trend-iforest', 'trend', true]]);
   assert.deepEqual(ML_METHODS.map(modelKeyOf), TRAINER_CAPABILITIES.models.map((model) => model.key));
   assert.equal(mlMethod('ml:iforest'), undefined, 'modelKey has no prefix');
   assert.equal(mlMethod(42), undefined);
@@ -133,7 +136,7 @@ test('v1 rows project to the contract shape without rewriting them', () => {
   assert.equal(version.contentHashVersion, 1);
   assert.equal(version.modelKey, 'iforest');
   assert.deepEqual(version.createdFrom, { kind: 'train', trainJobId: '33333333-3333-4333-8333-333333333333', recommendationJobId: null });
-  assert.deepEqual(version.methods, [{ methodId: 'ml:iforest', kind: 'ml', enabled: true, status: 'supported', executable: { process: true, window: true }, executableReason: null }]);
+  assert.deepEqual(version.methods, [{ methodId: 'ml:iforest', kind: 'ml', enabled: true, status: 'supported', executable: { process: true, window: true, trend: false }, executableReason: null }]);
   assert.deepEqual(version.trainingSelection, { policyVersion: 'train-success-only-v1', selectedCount: 7,
     trainingPeriod: { from: '2026-10-01T00:00:00Z', until: '2026-11-01T00:00:00Z', timeBasis: 'persisted_at' }, excludedIntervalCount: 0 });
   assert.deepEqual(version.legacyRules, { statusRule: true, ruleVersionIds: ['r1'] });
@@ -185,7 +188,7 @@ test('v3 rows read the spec and recompute executable from the catalog', () => {
 test('a model outside the catalog is shown as not executable', () => {
   const version = projectVersion(row({ schemaVersion: 1 }, { modelKeys: ['removed_model'] }), new Map());
   assert.equal(version.executable, false);
-  assert.deepEqual(version.methods[0].executable, { process: false, window: false });
+  assert.deepEqual(version.methods[0].executable, { process: false, window: false, trend: false });
   assert.equal(version.methods[0].status, 'unknown');
 });
 test('application eligibility reports the first failed gate', () => {

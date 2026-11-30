@@ -27,6 +27,9 @@ CATALOG_VERSION = "method-catalog-v3"
 # 계약 예시·sourceRef 줄 번호의 근거 코드 ref(method-catalog.md "근거 코드 origin/dev 7f24e03").
 # 생성 JSON을 결정적으로(커밋본 == 재생성본) 두기 위해 실행 시점의 git ref를 읽지 않는다.
 CATALOG_SOURCE_REF = "7f24e03"
+# 7f24e03 뒤에 새로 생긴 서버 파일의 sourceRef 표지. 병합 전이라 근거 커밋 해시를 적을 수 없어 이름으로 둔다
+# (로컬 커밋 해시를 계약에 남기지 않음). 줄 번호는 그 파일의 현재 판 기준이다.
+TREND_SOURCE_REF = "trend-iforest-initial"
 CATALOG_PATH = Path(__file__).resolve().parents[2] / "contracts" / "method-catalog.json"
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "contracts" / "method-catalog.schema.json"
 
@@ -252,6 +255,15 @@ class MlMethod:
         return bool(self.executable.get("process")) and self.adapter is not None
 
     @property
+    def executable_trend(self) -> bool:
+        return bool(self.executable.get("trend")) and self.adapter is not None
+
+    @property
+    def trainable(self) -> bool:
+        """그 틀에서 서버가 학습·실행할 수 있는가. 행 = `executable.process`, 시계열 = `executable.trend`(어댑터 필수)."""
+        return self.executable_trend if self.frame == "trend" else self.executable_process
+
+    @property
     def frame(self) -> str:
         return frame_for_unit(self.input_requirements["unit"])
 
@@ -338,12 +350,27 @@ IFOREST_PARAMETER_SCHEMA = {
                    "thresholdPolicy": {"const": IFOREST_THRESHOLD_POLICY}},
 }
 
+# 시계열 IF(`ml:trend-iforest`). 파라미터는 IF와 같은 범위이고 판정선 정책만 다르다(최소 경로 계획 4.1).
+TREND_IFOREST_THRESHOLD_POLICY = "trend-calibration-q999-v1"
+TREND_IFOREST_DEFAULTS = {**IFOREST_DEFAULTS, "thresholdPolicy": TREND_IFOREST_THRESHOLD_POLICY}
+TREND_IFOREST_PARAMETER_SCHEMA = {
+    **IFOREST_PARAMETER_SCHEMA,
+    "properties": {**IFOREST_PARAMETER_SCHEMA["properties"], "thresholdPolicy": {"const": TREND_IFOREST_THRESHOLD_POLICY}},
+}
+# 창 변수 순서·창 규격(trend_aggregation 상수와 같음 — 시험이 대조). 레지스트리는 모듈 수준 import를 하지 않는다.
+TREND_FEATURE_NAMES = ("arrivals_w", "arrivals_5", "backlog_w", "fail_rate_w", "elapsed_p95_w", "elapsed_shift")
+# 화면이 읽는 시계열 학습 창 규격(method-catalog.md `inputRequirements.window`). 학습 요청 `windowSpec`은 lookbackMinutes만 고른다.
+TREND_WINDOW = {"aggregationKey": "source_adapter_process", "groupBy": ["source", "adapter_type", "process_id"],
+                "binMinutes": 1, "allowedLatenessSec": 120, "timezone": "Asia/Seoul",
+                "featureRecipe": "trend-features-v1", "aggregationRuleVersion": "trend-aggregation-v1",
+                "lookbackMinutes": [15, 30, 60], "defaultLookbackMinutes": 30}
+
 ML_METHODS: tuple[MlMethod, ...] = (
     MlMethod(
         "ml:iforest", "Isolation Forest", "supported", "process-iforest-v1",
         {"scope": "server", "path": "server/worker/model_adapters.py",
          "ref": "research/anomaly_detection/code/process_anomaly_pipeline/artifacts/process_if_v1.manifest.json"},
-        {"process": True, "window": True},
+        {"process": True, "window": True, "trend": False},
         {"library": "scikit-learn", "artifactFormat": "process-iforest-v1"},
         IFOREST_PARAMETER_SCHEMA, "verified", dict(IFOREST_DEFAULTS),
         "server/worker/methods/registry.py IFOREST_DEFAULTS (= 7f24e03 server/worker/model_adapters.py:121-127)",
@@ -355,7 +382,7 @@ ML_METHODS: tuple[MlMethod, ...] = (
     MlMethod(
         "ml:minibatch_kmeans", "MiniBatch K-Means", "research", "research-minibatch-kmeans-v8",
         {"scope": "research", "path": "research/anomaly_detection/code/analysis/minibatch_kmeans_common.py"},
-        {"process": False, "window": True}, {"library": "scikit-learn"},
+        {"process": False, "window": True, "trend": False}, {"library": "scikit-learn"},
         {"type": "object", "additionalProperties": False,
          "properties": {"k": {"type": "integer", "minimum": 2, "maximum": 64}, "batch_size": {"type": "integer", "minimum": 1},
                         "max_iter": {"type": "integer", "minimum": 1}, "n_init": {"type": "integer", "minimum": 1},
@@ -372,7 +399,7 @@ ML_METHODS: tuple[MlMethod, ...] = (
     MlMethod(
         "ml:eif", "Extended Isolation Forest", "research", "research-eif-long-term-trend",
         {"scope": "research", "path": "research/evaluation/long_term_trend/models.py"},
-        {"process": False, "window": False}, {"library": "research-bundle"},
+        {"process": False, "window": False, "trend": False}, {"library": "research-bundle"},
         {"type": "object", "additionalProperties": False,
          "properties": {"ntrees": {"type": "integer", "minimum": 1}, "sample_size": {"type": "integer", "minimum": 1},
                         "extension_level": {"const": "dimension-1"}}},
@@ -380,7 +407,21 @@ ML_METHODS: tuple[MlMethod, ...] = (
         "research/evaluation/if_feature_comparison/models.py:19",
         {"unit": "aggregated_window", "featureSet": "not_required"},
         _source_ref("research/evaluation/long_term_trend/models.py", "56-58"),
-        executable_reason={"process": "research_only", "window": "research_only"},
+        executable_reason={"process": "research_only", "window": "research_only", "trend": "research_only"},
+    ),
+    MlMethod(
+        "ml:trend-iforest", "Isolation Forest", "supported", "trend-iforest-v1",
+        {"scope": "server", "path": "server/worker/trend_model.py"},
+        {"process": False, "window": False, "trend": True},
+        {"library": "scikit-learn", "artifactFormat": "trend-iforest-v1"},
+        TREND_IFOREST_PARAMETER_SCHEMA, "verified", dict(TREND_IFOREST_DEFAULTS),
+        "server/worker/methods/registry.py TREND_IFOREST_DEFAULTS",
+        {"unit": "aggregated_window", "featureSet": "not_required", "numericOnly": True,
+         "fields": list(TREND_FEATURE_NAMES), "window": json.loads(json.dumps(TREND_WINDOW))},
+        {"path": "server/worker/trend_model.py", "lines": "30-158", "commit": TREND_SOURCE_REF},
+        adapter=MethodAdapter("trend_model", "prepare_trend_iforest", "train_trend_iforest", "score_trend_iforest"),
+        notes="시계열 틀(1분 칸·창 W분). 집계·창 변수는 server/worker/trend_aggregation.py(trend-aggregation-v1·trend-features-v1). "
+              "피처셋을 쓰지 않음(featureSetId null). 판정선 = 보정 tick 점수 0.999 분위수(추정값)",
     ),
 )
 ML_METHODS_BY_ID = {item.method_id: item for item in ML_METHODS}
@@ -397,7 +438,8 @@ def resolve_training_method(spec: Mapping[str, Any]) -> tuple[MlMethod, dict[str
 
     오류 코드(계약 trainer-service.md·model-version.md 변경 제안 절):
     - 카탈로그에 없는 키 → `unsupported_model`
-    - 등록됐지만 `executable.process=false`(어댑터 없음) → `method_not_executable:<methodId>`
+    - 등록됐지만 그 틀에서 실행 불가(행 `executable.process`, 시계열 `executable.trend`가 false이거나 어댑터 없음)
+      → `method_not_executable:<methodId>`
     - `parameters`가 schema 위반 → `method_parameters_invalid:<methodId>`
     `modelKey`·`parameters` 키 부재(현행 v1·v2 요청)는 정상: IF 기본값.
     """
@@ -405,7 +447,7 @@ def resolve_training_method(spec: Mapping[str, Any]) -> tuple[MlMethod, dict[str
     method = method_for_key(key) if isinstance(key, str) else None
     if method is None:
         raise ValueError("unsupported_model")
-    if not method.executable_process:
+    if not method.trainable:
         raise ValueError(f"method_not_executable:{method.method_id}")
     try:
         parameters = method.resolve_parameters(spec.get("parameters"))
@@ -419,11 +461,14 @@ def iforest_parameters(parameters: Mapping[str, Any] | None = None) -> dict[str,
     return ML_METHODS_BY_ID["ml:iforest"].resolve_parameters(parameters)
 
 
+def trend_iforest_parameters(parameters: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """`trend_model.train_trend_iforest`가 쓰는 확정 파라미터."""
+    return ML_METHODS_BY_ID["ml:trend-iforest"].resolve_parameters(parameters)
+
+
 def _executable_in_frame(item: Mapping[str, Any], frame: str) -> bool:
-    """그 틀에서 실행 가능한가. 행 = `executable.process`. 시계열은 서버 실행 경로(`executable.trend`)가 아직 없어 항상 거짓."""
-    if frame == "row":
-        return item.get("executable", {}).get("process") is True
-    return False
+    """그 틀에서 실행 가능한가. 행 = `executable.process`, 시계열 = `executable.trend`."""
+    return item.get("executable", {}).get("process" if frame == "row" else "trend") is True
 
 
 def _check_frame_entry(frame: str, entry: Mapping[str, Any], methods: Mapping[str, Mapping[str, Any]]) -> None:

@@ -31,6 +31,7 @@ import { collectorMetrics030 } from './erd-v03-collector-metrics.mjs';
 import { judgmentStore031 } from './erd-v03-judgment-store.mjs';
 import { feedbackCorrection032 } from './erd-v03-feedback-correction.mjs';
 import { emailAlerts033 } from './erd-v03-email-alerts.mjs';
+import { trendModel034 } from './erd-v03-trend-model.mjs';
 
 const toolRoot = process.argv[2];
 assert(toolRoot, 'Pass an isolated temporary workspace containing the test dependencies');
@@ -294,6 +295,7 @@ try {
   await judgmentStore031({ connection, check, failures, migrations, migrationNames, parity, insert });
   await feedbackCorrection032({ Client, port, connection, check, failures, migrations, migrationNames, rolesSql: rolesBefore033, parity, insert });
   await emailAlerts033({ Client, port, connection, check, failures, migrations, migrationNames, rolesSql, rolesBefore033, parity, insert });
+  await trendModel034({ connection, check, failures, migrations, migrationNames, parity, insert });
   assert.equal(failures.length,0,failures.join('; '));
   console.log(`PASS ${checkCount} integration checks; no project runtime or customer data used`);
   passed = true;

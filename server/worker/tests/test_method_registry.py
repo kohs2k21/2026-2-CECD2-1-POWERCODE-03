@@ -16,6 +16,8 @@ import jsonschema
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import derived_expression
 import model_adapters
+import trend_aggregation
+import trend_model
 from methods import registry
 
 REPO = Path(__file__).resolve().parents[3]
@@ -89,16 +91,31 @@ class CatalogGenerationTests(unittest.TestCase):
     def test_ml_methods_match_contract_and_executable_items_have_server_adapters(self):
         catalog = registry.build_catalog()
         methods = {item["methodId"]: item for item in catalog["methods"]}
-        self.assertEqual(list(methods), ["ml:iforest", "ml:minibatch_kmeans", "ml:eif"])
+        self.assertEqual(list(methods), ["ml:iforest", "ml:minibatch_kmeans", "ml:eif", "ml:trend-iforest"])
         iforest = methods["ml:iforest"]
         self.assertEqual(iforest["methodVersion"], "process-iforest-v1")
         self.assertEqual(iforest["defaults"], {"n_estimators": 128, "max_samples": 512, "contamination": "auto",
                                                "random_state": 42, "thresholdPolicy": "train-internal-p99-v1"})
-        self.assertEqual(iforest["executable"], {"process": True, "window": True})
+        self.assertEqual(iforest["executable"], {"process": True, "window": True, "trend": False})
         self.assertEqual(iforest["inputRequirements"]["minTrainRows"], 600)
         self.assertEqual(iforest["runtime"]["artifactFormat"], model_adapters.FORMAT_VERSION)
         self.assertEqual(methods["ml:minibatch_kmeans"]["executableReason"], {"process": "server_adapter_missing"})
-        self.assertEqual(methods["ml:eif"]["executable"], {"process": False, "window": False})
+        self.assertEqual(methods["ml:eif"]["executable"], {"process": False, "window": False, "trend": False})
+        trend = methods["ml:trend-iforest"]
+        self.assertEqual((trend["frame"], trend["status"], trend["methodVersion"], trend["resultCode"]),
+                         ("trend", "supported", "trend-iforest-v1", "ML_TREND_IFOREST"))
+        self.assertEqual(trend["executable"], {"process": False, "window": False, "trend": True})
+        self.assertEqual(trend["runtime"]["artifactFormat"], trend_model.FORMAT_VERSION)
+        self.assertEqual(trend["defaults"], {**registry.IFOREST_DEFAULTS, "thresholdPolicy": "trend-calibration-q999-v1"})
+        self.assertEqual(trend["defaults"]["thresholdPolicy"], trend_model.THRESHOLD_POLICY)
+        self.assertEqual(trend["inputRequirements"]["featureSet"], "not_required")
+        self.assertEqual(trend["inputRequirements"]["fields"], list(trend_aggregation.FEATURE_NAMES))
+        ta = trend_aggregation
+        self.assertEqual(trend["inputRequirements"]["window"], {
+            "aggregationKey": ta.AGGREGATION_KEY, "groupBy": ["source", "adapter_type", "process_id"],
+            "binMinutes": ta.BIN_MINUTES, "allowedLatenessSec": ta.ALLOWED_LATENESS_SEC, "timezone": ta.TIMEZONE,
+            "featureRecipe": ta.FEATURE_RECIPE, "aggregationRuleVersion": ta.AGGREGATION_RULE_VERSION,
+            "lookbackMinutes": list(ta.LOOKBACK_CHOICES), "defaultLookbackMinutes": ta.DEFAULT_LOOKBACK_MINUTES})
         for item in catalog["methods"]:
             # defaults는 자신의 parameterSchema(jsonschema·내장 검증기 모두)를 통과한다.
             jsonschema.Draft202012Validator(item["parameterSchema"]).validate(item["defaults"])
@@ -108,11 +125,21 @@ class CatalogGenerationTests(unittest.TestCase):
                     self.assertTrue((REPO / path).exists(), path)
             method = registry.ML_METHODS_BY_ID[item["methodId"]]
             self.assertEqual(method.executable_process, item["executable"]["process"])
+            self.assertEqual(method.executable_trend, item["executable"]["trend"])
+            # 실행 가능 표시는 그 틀의 키만 켠다(행 = process, 시계열 = trend). 켜진 항목은 서버 어댑터가 실제로 있다.
+            self.assertFalse(item["executable"]["trend"] and item["frame"] != "trend", item["methodId"])
+            self.assertFalse(item["executable"]["process"] and item["frame"] != "row", item["methodId"])
+            self.assertEqual(method.trainable, item["executable"]["process" if item["frame"] == "row" else "trend"])
             if item["executable"]["process"]:
                 self.assertEqual(item["uiTarget"]["scope"], "server")
                 self.assertIs(method.adapter._resolve(method.adapter.fit_name), model_adapters.train_iforest)
                 self.assertIs(method.adapter._resolve(method.adapter.prepare_name), model_adapters.prepare_iforest)
                 self.assertIs(method.adapter._resolve(method.adapter.score_name), model_adapters.score_iforest)
+            elif item["executable"]["trend"]:
+                self.assertEqual(item["uiTarget"]["scope"], "server")
+                self.assertIs(method.adapter._resolve(method.adapter.fit_name), trend_model.train_trend_iforest)
+                self.assertIs(method.adapter._resolve(method.adapter.prepare_name), trend_model.prepare_trend_iforest)
+                self.assertIs(method.adapter._resolve(method.adapter.score_name), trend_model.score_trend_iforest)
             else:
                 self.assertIsNone(method.adapter)
         for field in catalog["softRuleFields"]:
@@ -125,7 +152,7 @@ class CatalogGenerationTests(unittest.TestCase):
 
 # 한 methodId의 frame은 바꾸지 않는다(method-catalog.md 틀 절, 바꾸려면 새 methodId). 새 methodId는 여기에 더하고,
 # 있는 항목은 지우거나 값을 바꾸지 않는다(항목은 지우지 않고 deprecated로 둔다).
-PINNED_FRAMES = {"ml:iforest": "row", "ml:minibatch_kmeans": "row", "ml:eif": "trend"}
+PINNED_FRAMES = {"ml:iforest": "row", "ml:minibatch_kmeans": "row", "ml:eif": "trend", "ml:trend-iforest": "trend"}
 EVIDENCE = {"reportRef": "server/docs/example-report.md", "evaluationSet": "validation-set", "metric": "recall",
             "decidedAt": "2026-12-01T00:00:00+09:00"}
 
@@ -208,7 +235,8 @@ class FrameAndResultCodeTests(unittest.TestCase):
     def test_result_codes_follow_the_machine_rule_and_are_unique(self):
         codes = {item["methodId"]: item["resultCode"] for item in self.catalog["methods"]}
         self.assertEqual(codes, {method_id: contract_result_code(method_id) for method_id in codes})
-        self.assertEqual(codes, {"ml:iforest": "IF_ANOMALY", "ml:minibatch_kmeans": "ML_MINIBATCH_KMEANS", "ml:eif": "ML_EIF"})
+        self.assertEqual(codes, {"ml:iforest": "IF_ANOMALY", "ml:minibatch_kmeans": "ML_MINIBATCH_KMEANS", "ml:eif": "ML_EIF",
+                                 "ml:trend-iforest": "ML_TREND_IFOREST"})
         self.assertEqual(len(set(codes.values())), len(codes))
         self.assertEqual(registry.RESULT_CODE_EXCEPTIONS, {"ml:iforest": "IF_ANOMALY"}, "호환 예외는 하나뿐")
         self.assertEqual([method_id for method_id, code in codes.items() if not code.startswith("ML_")], ["ml:iforest"])
@@ -229,7 +257,7 @@ class FrameAndResultCodeTests(unittest.TestCase):
     def test_validator_rejects_frame_prefix_and_result_code_breaks(self):
         validator = jsonschema.Draft202012Validator(SCHEMA)
         for catalog in (self.catalog, self.with_method("ml:lof", "process_row"),
-                        self.with_method("ml:trend-iforest", "aggregated_window")):
+                        self.with_method("ml:trend-hgb-residual", "aggregated_window")):
             registry.validate_catalog(catalog)
             validator.validate(catalog)
         broken = copy.deepcopy(self.catalog)
@@ -240,7 +268,8 @@ class FrameAndResultCodeTests(unittest.TestCase):
         self.rejected(self.with_method("ml:trend-lof", "process_row"), "trend_prefix_mismatch:ml:trend-lof")
         self.assertFalse(validator.is_valid(self.with_method("ml:trend-lof", "process_row")))
         self.rejected(self.with_method("ml:lof", "aggregated_window"), "trend_prefix_mismatch:ml:lof")
-        for change in ({"status": "supported"}, {"executable": {"process": False, "window": True}}):
+        for change in ({"status": "supported"}, {"executable": {"process": False, "window": True, "trend": False}},
+                       {"executable": {"process": False, "window": False, "trend": True}}):
             legacy = copy.deepcopy(self.catalog)
             legacy["methods"][2].update(change)
             self.rejected(legacy, "trend_prefix_mismatch:ml:eif")
@@ -268,6 +297,10 @@ class FrameAndResultCodeTests(unittest.TestCase):
         self.rejected(self.recommend("trend", "ml:iforest"), "frame_recommendation_frame_mismatch:trend")
         self.rejected(self.recommend("row", "ml:minibatch_kmeans", {"k": 6}), "frame_recommendation_not_executable:row")
         self.rejected(self.recommend("trend", "ml:eif", {"ntrees": 128}), "frame_recommendation_not_executable:trend")
+        trend_valid = self.recommend("trend", "ml:trend-iforest", dict(registry.TREND_IFOREST_DEFAULTS))
+        registry.validate_catalog(trend_valid)
+        validator.validate(trend_valid)
+        self.rejected(self.recommend("trend", "ml:trend-iforest"), "frame_recommendation_parameters_invalid:trend")
         self.rejected(self.recommend("row", "ml:iforest", {"n_estimators": 8}), "frame_recommendation_parameters_invalid:row")
         self.rejected(self.recommend("row", "ml:iforest", evidence=None), "frame_recommendation_incomplete:row")
         self.assertFalse(validator.is_valid(self.recommend("row", "ml:iforest", evidence=None)))
@@ -335,6 +368,11 @@ class ParameterValidationTests(unittest.TestCase):
             registry.resolve_training_method({"parameters": {"n_estimators": 8}})
         with self.assertRaisesRegex(ValueError, "^method_parameters_invalid:ml:iforest$"):
             registry.resolve_training_method({"parameters": "n_estimators=8"})
+        # 시계열 방법은 executable.trend로 학습 가능(executable.process=false여도).
+        method, parameters = registry.resolve_training_method({"modelKey": "trend-iforest"})
+        self.assertEqual((method.method_id, method.frame, parameters), ("ml:trend-iforest", "trend", registry.TREND_IFOREST_DEFAULTS))
+        with self.assertRaisesRegex(ValueError, "^method_parameters_invalid:ml:trend-iforest$"):
+            registry.resolve_training_method({"modelKey": "trend-iforest", "parameters": {"thresholdPolicy": "train-internal-p99-v1"}})
 
     def test_runner_keeps_contract_error_codes_and_hides_arbitrary_text(self):
         from trainer.runner import _terminal_error_code

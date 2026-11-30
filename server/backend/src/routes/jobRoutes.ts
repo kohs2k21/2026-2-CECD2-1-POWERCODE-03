@@ -6,7 +6,7 @@ import { parseRuleDraft, parseRuleKey, InvalidRuleError, bindRecommendationEvide
 import { writeRule, RuleConflictError } from '../rules/ruleRepository.js';
 import { readCurrentSoftRules } from '../ruleset/ruleSetStore.js';
 import { TRAINER_CAPABILITIES, TRAINING_EXCLUSION_SUPPORTED, featureSetCapability } from './trainerContract.js';
-import { mlMethod, parametersValid } from '../ruleset/methodCatalog.js';
+import { executableInFrame, frameOfMethod, mlMethod, parametersValid } from '../ruleset/methodCatalog.js';
 import { excludedIntervalsProblem, parseExcludedIntervals } from '../ruleset/thresholdStats.js';
 import { parseSyntheticEvaluation, parseSyntheticRegistration, verifySyntheticBinding, staticSpecHash,
   SyntheticRequestError, type SyntheticEvaluation, type SyntheticBinding } from './syntheticEvaluationContract.js';
@@ -63,17 +63,41 @@ type JobInput = {
   parameters?: Record<string, unknown>;
   timeBasis?: string;
   excludedIntervals?: { from: string; until: string; reasonCode: string; note: string | null }[];
+  windowSpec?: WindowSpec;
   syntheticEvaluation?: SyntheticEvaluation;
   syntheticProfileBinding?: SyntheticBinding;
   target?: ProtocolExplanationTarget;
 } & Partial<Omit<ThresholdRequest, 'kind' | 'sourceId'> & ThresholdFixedInput>;
 
-/** 학습 모델·파라미터 접수 검증(trainer-service.md). 워커 `resolve_training_method`와 같은 카탈로그·같은 코드이고, 키 생략은 기본 IF다. */
+/**
+ * 학습 모델·파라미터 접수 검증(trainer-service.md). 워커 `resolve_training_method`와 같은 카탈로그·같은 코드이고, 키 생략은 기본 IF다.
+ * 실행 가능 여부는 그 방법의 틀 기준이다(행 = `executable.process`, 시계열 = `executable.trend`).
+ */
 function checkTrainingMethod(modelKey: unknown, parameters: unknown): void {
   const method = mlMethod(modelKey === undefined ? 'iforest' : modelKey);
   if (!method) throw new JobRequestError('unsupported_model', 422);
-  if (!method.executable.process) throw new JobRequestError(`method_not_executable:${method.methodId}`, 422);
+  if (!executableInFrame(method)) throw new JobRequestError(`method_not_executable:${method.methodId}`, 422);
   if (!parametersValid(method, parameters)) throw new JobRequestError(`method_parameters_invalid:${method.methodId}`, 422);
+}
+
+/**
+ * 시계열 학습 창 규격(model-version.md "시계열 모델" 절, 워커 `trainer/trend_training.py` resolve_window_spec와 같은 규칙).
+ * `lookbackMinutes`만 15·30·60(기본 30)에서 고르고 나머지 키는 고정값만 받는다. 위반은 400 `invalid_job_request`. 작업 입력에는 전체 규격을 싣는다.
+ * 값은 카탈로그 `ml:trend-iforest` `inputRequirements.window`와 같다(시험이 대조, 화면은 카탈로그를 읽는다).
+ */
+export type WindowSpec = { aggregationKey: string; binMinutes: number; allowedLatenessSec: number; featureRecipe: string; lookbackMinutes: number };
+const WINDOW_SPEC_FIXED = { aggregationKey: 'source_adapter_process', binMinutes: 1, allowedLatenessSec: 120, featureRecipe: 'trend-features-v1' } as const;
+export const WINDOW_LOOKBACK_MINUTES: readonly number[] = [15, 30, 60];
+export function parseWindowSpec(value: unknown): WindowSpec {
+  if (value === undefined || value === null) return { ...WINDOW_SPEC_FIXED, lookbackMinutes: 30 };
+  if (typeof value !== 'object' || Array.isArray(value)) throw new JobRequestError('invalid_job_request');
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => key !== 'lookbackMinutes' && !Object.hasOwn(WINDOW_SPEC_FIXED, key))) throw new JobRequestError('invalid_job_request');
+  if (Object.entries(WINDOW_SPEC_FIXED).some(([key, fixed]) => Object.hasOwn(record, key) && record[key] !== fixed)) throw new JobRequestError('invalid_job_request');
+  // 키가 있으면 정수 15·30·60만(null·실수·문자열 거절 — 워커 resolve_window_spec와 같음). 키가 없을 때만 기본 30.
+  const lookback = Object.hasOwn(record, 'lookbackMinutes') ? record.lookbackMinutes : 30;
+  if (!Number.isInteger(lookback) || !WINDOW_LOOKBACK_MINUTES.includes(lookback as number)) throw new JobRequestError('invalid_job_request');
+  return { ...WINDOW_SPEC_FIXED, lookbackMinutes: lookback as number };
 }
 
 /**
@@ -121,7 +145,7 @@ export function parseRequest(value: unknown, support: TrainingSupport = TRAINING
     throw new JobRequestError('invalid_job_request');
   }
   if (body.kind === 'recommend_thresholds') return parseThresholdRequest(body, body.sourceId);
-  const permitted = ['kind', 'sourceId', 'from', 'until', 'featureSetId', 'configVersionId', 'snapshotId', 'purpose', 'ruleVersionIds', 'decisionId', 'detectionPolicy', 'modelKey', 'parameters', 'timeBasis', 'excludedIntervals', 'syntheticEvaluation'];
+  const permitted = ['kind', 'sourceId', 'from', 'until', 'featureSetId', 'configVersionId', 'snapshotId', 'purpose', 'ruleVersionIds', 'decisionId', 'detectionPolicy', 'modelKey', 'parameters', 'timeBasis', 'excludedIntervals', 'windowSpec', 'syntheticEvaluation'];
   if (Object.keys(body).some((key) => !permitted.includes(key))) throw new JobRequestError('invalid_job_request');
   const input: JobInput = { kind: body.kind, sourceId: body.sourceId };
   if (body.kind === 'train' && uuid(body.snapshotId) && body.from === undefined && body.until === undefined) {
@@ -166,8 +190,19 @@ export function parseRequest(value: unknown, support: TrainingSupport = TRAINING
     }
     input.from = body.from;
     input.until = body.until;
-    if (!uuid(body.featureSetId)) throw new JobRequestError('feature_set_required');
-    input.featureSetId = body.featureSetId;
+    // 시계열 틀 모델(카탈로그 frame=trend)은 피처셋 없이 학습한다. 피처셋을 보내면 400, 행 모델의 windowSpec도 400.
+    const trend = body.kind === 'train' && frameOfMethod(mlMethod(body.modelKey)) === 'trend';
+    if (trend) {
+      // 실행할 수 없는 시계열 방법(ml:eif 등)·파라미터 위반은 지금처럼 422가 먼저다. 그 뒤 피처셋 키가 있으면 400.
+      if (body.featureSetId !== undefined) {
+        checkTrainingMethod(body.modelKey, body.parameters);
+        throw new JobRequestError('invalid_job_request');
+      }
+    } else {
+      if (body.windowSpec !== undefined) throw new JobRequestError('invalid_job_request');
+      if (!uuid(body.featureSetId)) throw new JobRequestError('feature_set_required');
+      input.featureSetId = body.featureSetId;
+    }
     if (body.kind === 'train' && MODEL_VERSION_TRAIN_KEYS.some((key) => body[key] !== undefined)) {
       // 모델 버전(v3) 학습(model-version.md 생성 경로 (A)): 종합 판정 정책은 운영 설정 전역 값이고 룰은 룰 세트가 판정 시점에 적용한다.
       if (body.detectionPolicy !== undefined) throw new JobRequestError('invalid_detection_policy');
@@ -178,6 +213,7 @@ export function parseRequest(value: unknown, support: TrainingSupport = TRAINING
       // `timeBasis=persisted_at`·`parameters: null`은 남기지 않으므로 modelKey를 항상 싣는다(생략은 기본 IF).
       input.modelKey = (body.modelKey ?? 'iforest') as string;
       if (body.parameters !== undefined && body.parameters !== null) input.parameters = body.parameters as Record<string, unknown>;
+      if (trend) input.windowSpec = parseWindowSpec(body.windowSpec);
     } else if (body.kind === 'train') {
       // v1 형식(v3 키 없음): v1·v2 구성 생성 경로. 정책은 지금처럼 필수다.
       const policy = body.detectionPolicy as JobInput['detectionPolicy'];
@@ -207,7 +243,7 @@ export function parseRequest(value: unknown, support: TrainingSupport = TRAINING
     }
   }
   if (body.kind !== 'train' && body.detectionPolicy !== undefined) throw new JobRequestError('invalid_job_request');
-  if (body.kind !== 'train' && ['modelKey', 'parameters', 'timeBasis', 'excludedIntervals'].some((key) => body[key] !== undefined)) throw new JobRequestError('invalid_job_request');
+  if (body.kind !== 'train' && ['modelKey', 'parameters', 'timeBasis', 'excludedIntervals', 'windowSpec'].some((key) => body[key] !== undefined)) throw new JobRequestError('invalid_job_request');
   if (body.kind !== 'explain' && body.decisionId !== undefined) throw new JobRequestError('invalid_job_request');
   if (body.kind !== 'evaluate' && body.syntheticEvaluation !== undefined) throw new JobRequestError('invalid_job_request');
   return input;
@@ -266,7 +302,7 @@ router.post('/', route(async (req, res) => {
         [input.snapshotId,input.sourceId,input.from,input.until]);
       if (!snapshot.rowCount) throw new JobRequestError('snapshot_conditions_mismatch',409);
     }
-    if (input.kind === 'train' && !preparedTrain) {
+    if (input.kind === 'train' && !preparedTrain && input.featureSetId) {
       const members = await client.query(`SELECT m.output_name AS name,m.output_position AS position,
         v.expression,v.requires_fit AS "requiresFit" FROM ml_feature_set_members m
         JOIN ml_feature_versions v ON v.id=m.feature_version_id

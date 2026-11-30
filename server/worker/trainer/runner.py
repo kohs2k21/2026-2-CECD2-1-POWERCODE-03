@@ -201,15 +201,17 @@ def _training_inputs(conn, snapshot_id, feature_set_id, exclusion=None, min_rows
 
 
 def _register_artifact(conn: Any, *, root: Path, path_value: Any, kind: str,
-                       snapshot_id: uuid.UUID, feature_set_id: uuid.UUID,
+                       snapshot_id: uuid.UUID, feature_set_id: uuid.UUID | None,
                        job_id: uuid.UUID, attempt_id: uuid.UUID,
                        runtime_version: str, format_version: str,
-                       fit_artifact_id: uuid.UUID | None = None) -> uuid.UUID:
+                       fit_artifact_id: uuid.UUID | None = None, suffix: str = ".joblib",
+                       loader: str = "trusted-joblib") -> uuid.UUID:
+    """산출물 1개 등록. 시계열 fit은 `.json`(loader `json`), 피처셋이 없어 `feature_set_id`가 NULL이다."""
     if not isinstance(path_value, str) or not path_value:
         raise ValueError("invalid_artifact_path")
     root = root.resolve(strict=True)
     path = Path(path_value).resolve(strict=True)
-    if not path.is_relative_to(root) or not path.is_file() or path.is_symlink() or path.suffix != ".joblib":
+    if not path.is_relative_to(root) or not path.is_file() or path.is_symlink() or path.suffix != suffix:
         raise ValueError("artifact_path_not_allowed")
     size = path.stat().st_size
     if size < 1 or size > 2 * 1024 * 1024 * 1024:
@@ -229,25 +231,25 @@ def _register_artifact(conn: Any, *, root: Path, path_value: Any, kind: str,
                        %s, %s, %s::jsonb, clock_timestamp())""",
             (artifact_id, kind, str(path.relative_to(root)), digest.hexdigest(), size,
              snapshot_id, feature_set_id, fit_artifact_id, job_id, attempt_id,
-             format_version, runtime_version, json.dumps({"trainSplit": "train", "loader": "trusted-joblib"})),
+             format_version, runtime_version, json.dumps({"trainSplit": "train", "loader": loader})),
         )
     return artifact_id
 
 
-def _promote_output(root: Path, output: Path, path_value: Any, kind: str) -> str:
-    """검증된 임시 파일을 영속 모델·fit 디렉터리에 원자적으로 옮긴다."""
+def _promote_output(root: Path, output: Path, path_value: Any, kind: str, suffix: str = ".joblib") -> str:
+    """검증된 임시 파일을 영속 모델·fit 디렉터리에 원자적으로 옮긴다(시계열 fit은 `.json`)."""
     if not isinstance(path_value, str):
         raise ValueError("invalid_artifact_path")
     source = Path(path_value)
     source_resolved = source.resolve(strict=True)
     if not source_resolved.is_relative_to(output.resolve(strict=True)) or not source.is_file() or \
-            source.is_symlink() or source.suffix != ".joblib":
+            source.is_symlink() or source.suffix != suffix:
         raise ValueError("artifact_path_not_allowed")
     destination_dir = (root / ("models" if kind == "model" else "fit")).resolve()
     if not destination_dir.is_relative_to(root.resolve(strict=True)):
         raise ValueError("artifact_path_not_allowed")
     destination_dir.mkdir(parents=True, exist_ok=True)
-    destination = destination_dir / f"{uuid.uuid4()}.joblib"
+    destination = destination_dir / f"{uuid.uuid4()}{suffix}"
     os.replace(source, destination)
     return str(destination)
 
@@ -283,6 +285,12 @@ def _execute(conn: Any, job: dict[str, Any], attempt_id: uuid.UUID,
         training_method, training_parameters = resolve_training_method(spec)
         if spec.get('detectionPolicy', {}).get('mode') == 'rule_only' and 'modelKey' in spec:
             raise ValueError('model_not_selected')
+        # 시계열 틀 요청 형식(피처셋 없음·windowSpec). 행 모델 요청의 windowSpec은 받지 않는다.
+        if training_method.frame == 'trend':
+            from trainer.trend_training import check_trend_request
+            check_trend_request(spec, model_version_request)
+        elif 'windowSpec' in spec:
+            raise ValueError('invalid_job_input')
         # 모델 버전 학습의 선정 정책 v2 조건(제외 구간). 형식이 틀리면 스냅샷을 만들기 전에 멈춘다.
         exclusion = check_training_scope(spec)
         if model_version_request:
@@ -381,6 +389,12 @@ def _execute(conn: Any, job: dict[str, Any], attempt_id: uuid.UUID,
                     failure_summary=completed)
             return {"_finalized": True}
         return completed
+    if kind == "train" and training_method.frame == "trend":
+        # 시계열 틀: 피처셋 없이 스냅샷 train 분할을 1분 칸으로 모아 학습한다(trainer/trend_training.py).
+        from trainer.trend_training import execute_train
+        return execute_train(conn, job, spec=spec, snapshot=snapshot, method=training_method, parameters=training_parameters,
+                             exclusion=exclusion, operational=operational, artifact_root=artifact_root, message=message,
+                             attempt_id=attempt_id, attempt_token=attempt_token, started=started, queue_wait=queue_wait)
     feature_set_id = uuid.UUID(spec["featureSetId"])
     if kind == "train" and spec.get("ruleVersionIds"):
         with conn.cursor() as cur:
@@ -493,7 +507,7 @@ def _execute(conn: Any, job: dict[str, Any], attempt_id: uuid.UUID,
                                      "trainingSelection": selection,
                                      "methodId": training_method.method_id,
                                      "methodVersion": training_method.method_version,
-                                     "parameters": training_parameters}
+                                     "parameters": training_parameters, "frame": training_method.frame}
                 if model_version_request:
                     training_settings.update(timeBasis=period["timeBasis"], trainingPeriod=period)
                 if exclusion is not None:
@@ -788,6 +802,17 @@ def _insert_evaluation(cur: Any, *, evaluation_id: uuid.UUID, job_id: uuid.UUID,
     )
 
 
+def _is_trend_version(conn: Any, config_id: uuid.UUID) -> bool:
+    """버전의 모델이 시계열 틀인가(카탈로그 frame, 행이 없거나 카탈로그에 없으면 행 경로가 기존 오류로 끝낸다)."""
+    from methods.registry import method_for_key
+    with conn.cursor() as cur:
+        cur.execute("SELECT array_agg(model_key) FROM ml_config_models WHERE config_version_id=%s", (config_id,))
+        row = cur.fetchone()
+    keys = row[0] if row is not None and isinstance(row[0], list) else []
+    method = method_for_key(keys[0]) if len(keys) == 1 else None
+    return method is not None and method.frame == "trend"
+
+
 def _evaluate(conn: Any, job: dict[str, Any], root: Path | None,
               message: ClaimedMessage, attempt_id: uuid.UUID,
               attempt_token: uuid.UUID) -> dict[str, Any]:
@@ -796,6 +821,11 @@ def _evaluate(conn: Any, job: dict[str, Any], root: Path | None,
     spec = job["input"]
     config_id = uuid.UUID(spec["configVersionId"])
     snapshot_id = uuid.UUID(spec["snapshotId"])
+    if _is_trend_version(conn, config_id):
+        if spec.get('syntheticEvaluation') is not None:
+            raise ValueError('synthetic_frame_unsupported:trend')
+        from trainer.trend_training import execute_evaluate
+        return execute_evaluate(conn, job, root, message, attempt_id, attempt_token)
     context, operational = _version_context(conn, config_id, uuid.UUID(spec["sourceId"]))
     rows = _snapshot_rows(conn, snapshot_id, spec["purpose"])
     conn.commit()

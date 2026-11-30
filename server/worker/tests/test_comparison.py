@@ -522,6 +522,11 @@ class CheckItemOrderTests(unittest.TestCase):
         self.assertEqual(self.check(source=uuid.UUID(SOURCE), keys=["eif"], spec=self.spec, overlap=True),
                          ("eif", "method_not_executable:ml:eif"))
 
+    def test_a_trend_version_ends_the_job_instead_of_failing_the_item(self):
+        # 시계열 버전 비교는 접수 거절 코드로 작업을 끝낸다(config-comparison-evaluation.md "두 틀 단위 비교" 절).
+        with self.assertRaisesRegex(ValueError, "^comparison_frame_unsupported:trend$"):
+            self.check(source=uuid.UUID(SOURCE), keys=["trend-iforest"], spec=self.spec)
+
     def test_overlap_is_reported_last(self):
         self.assertEqual(self.check(source=uuid.UUID(SOURCE), keys=["iforest"], spec=self.spec, overlap=True),
                          ("iforest", "training_evaluation_overlap"))

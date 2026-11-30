@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { frameOfMethod, mlMethod } from '../ruleset/methodCatalog.js';
 
 /**
  * 평가 세트(evaluation-set-v1)·모델 버전 비교(config-comparison-v1) API 쪽 구현(config-comparison-evaluation.md v1 구현 범위).
@@ -270,6 +271,8 @@ export async function enqueueComparison(pool: Pick<Pool, 'connect'>, request: Co
     if (candidates.length !== request.configVersionIds.length) throw new ComparisonError('config_not_found', 404);
     if (candidates.some((row) => row.sourceId !== request.sourceId)) throw new ComparisonError('config_source_mismatch');
     if (!candidates.every(comparable)) throw new ComparisonError('comparison_config_not_comparable');
+    // 시계열 버전 비교는 접수하지 않는다(config-comparison-evaluation.md "두 틀 단위 비교" 절). 기준선은 후보와 같은 modelKey라 같은 틀이다.
+    if (candidates.some((row) => frameOfMethod(mlMethod(row.modelKeys[0])) === 'trend')) throw new ComparisonError('comparison_frame_unsupported:trend');
     const modelKeys = [...new Set(candidates.map((row) => row.modelKeys[0]))];
     if (modelKeys.length !== 1) throw new ComparisonError('comparison_model_key_mixed');
     const modelKey = modelKeys[0];

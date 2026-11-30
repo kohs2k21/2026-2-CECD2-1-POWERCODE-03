@@ -298,7 +298,8 @@ const toStep3 = async (app) => {
   assert.deepEqual(parameterIssues(kmeans, { quantile: "0.5" }), [], "number type allows decimals");
   assert.equal(parameterIssues(kmeans, { k: "1.5" }).length, 1);
   assert.equal(modelKeyOf(selectedMethod(catalog.methods, "eif")), "iforest", "a method that cannot run is never the selection");
-  assert.equal(selectedMethod(catalog.methods.filter((method) => !method.executable.process), null), null);
+  // 학습 가능 = 그 틀의 실행 표시(행 executable.process, 시계열 executable.trend). 둘 다 꺼진 방법만 남기면 고를 것이 없다.
+  assert.equal(selectedMethod(catalog.methods.filter((method) => !method.executable.process && !method.executable.trend), null), null);
 
   // 준비 검사: 입력 변수 상한·지원 여부·제외 구간
   const { freshDraft, readinessIssues, jobBlocksRequest, draftFingerprint } = draftModule;
@@ -1910,13 +1911,15 @@ for (const [hasMore, expected] of [[true, true], [false, false]]) {
   assert.ok(!app.shown().includes("지금 학습할 수 없습니다"));
   await app.cleanup();
 
-  // 3단계 표는 그 틀의 알고리즘만: 시계열 방법을 실행 가능으로 바꾼 카탈로그에서도 행 단위 틀 표에는 나오지 않는다
-  const trendRunnable = { ...catalog, methods: catalog.methods.map((method) => (method.methodId === "ml:eif" ? { ...method, executable: { process: true, window: false } } : method)) };
-  routes = baseRoutes({ "GET /api/jobs/capabilities": () => json({ ...capabilities(), methodCatalog: trendRunnable }) });
+  // 시계열 학습 흐름이 준비되기 전(modelFrames.ts TREND_TRAIN_FLOW_READY = false): 카탈로그에 학습 가능한 시계열 방법(ml:trend-iforest,
+  // executable.trend)이 있어도 시계열 [새 학습]은 열리지 않고 글자는 그대로다. 행 단위 표에는 시계열 방법이 나오지 않는다.
+  assert.equal(catalog.methods.find((method) => method.methodId === "ml:trend-iforest")?.executable.trend, true, "the catalog has a runnable trend method");
+  routes = baseRoutes();
   const trend = await mount("/detection/models?frame=trend");
-  await wait(() => trend.input("period-from"), "a runnable trend method opens the steps");
-  const trendTrain = trend.renderer.root.findAll((node) => node.type === "a" && node.props["data-new-train"] === "trend")[0];
-  assert.equal(trendTrain.props.href, "/detection/models?frame=trend&step=1#models-train", "the trend frame head links to its training");
+  await wait(() => trend.shown().includes("시계열 모델은 지금 학습할 수 없습니다"), "trend training stays closed");
+  assert.equal(trend.renderer.root.findAll((node) => node.type === "a" && node.props["data-new-train"] === "trend").length, 0, "no trend training link");
+  assert.equal(trend.input("period-from"), undefined, "no steps while the trend flow is not ready");
+  assert.ok(!trend.shown().includes("Isolation Forest · supported"), "the runnable trend method is not listed as a reason");
   await trend.cleanup();
 }
 

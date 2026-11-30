@@ -70,7 +70,8 @@ def build_spec(*, config_id: Any, job_id: Any, source_id: Any, feature_set_id: A
                method: MlMethod, parameters: Mapping[str, Any], parameters_requested: bool,
                model_artifact_id: Any, fit_artifact_id: Any, selection: Mapping[str, Any],
                period: Mapping[str, str]) -> dict[str, Any]:
-    feature_set = str(feature_set_id)
+    # 시계열 틀(피처셋을 쓰지 않는 방법)은 featureSetId가 null이다(model-version.md 시계열 모델 절).
+    feature_set = None if feature_set_id is None else str(feature_set_id)
     return {
         "schemaVersion": SCHEMA_VERSION, "contractVersion": CONTRACT_VERSION,
         "contentHashVersion": CONTENT_HASH_VERSION, "sourceId": str(source_id), "baseVersionId": None,

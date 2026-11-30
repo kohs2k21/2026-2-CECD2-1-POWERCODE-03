@@ -1,0 +1,140 @@
+"""시계열 틀 모델(`ml:trend-iforest`) 학습·검증 평가를 실제 DB(034 적용)·실제 IF 학습으로 확인한다(model-version.md "시계열 모델" 절).
+
+작은 합성 PROCESS 행(키 3개 × 300분)을 넣고 큐로 `train` → `evaluate`를 돌린다. 자료가 작아 최소 tick 수만 시험 안에서 낮춘다
+(규칙·코드 경로는 그대로). 고객 입력 없음. 로컬 전용 새 QA 데이터베이스(`qa_*`)만 허용한다.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import sys
+import tempfile
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+import psycopg
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import trend_model
+from integration_model_version_v3 import finish, submit, succeeded
+from integration_research_pipeline import observe, source
+from trainer.model_version import content_hash
+
+KEYS = [("FILE", "TP1"), ("DB", "TP2"), ("SERVICE", "TP3")]
+MINUTES = 300
+KST = timezone(timedelta(hours=9))
+
+
+def seed(conn):
+    """키 3개 × 300분, 분마다 1~3건(결정적), 처리시간 0.8~1.2초, 저장 시각 = END + 5초(원천 시각 순)."""
+    sid = source(conn, "Trend model fixture")
+    start = (datetime.now(timezone.utc) - timedelta(hours=8)).replace(second=0, microsecond=0)
+    rng = random.Random(34)
+    index = 0
+    for minute in range(MINUTES):
+        for adapter, process in KEYS:
+            for _ in range(1 + (minute + len(process)) % 3):
+                begun = start + timedelta(minutes=minute, seconds=rng.randint(0, 55))
+                finished = begun + timedelta(milliseconds=rng.randint(800, 1200))
+                raw = {"adapter_type": adapter, "process_id": process, "status": "F" if rng.random() < 0.02 else "S",
+                       "start_time_raw": begun.astimezone(KST).replace(tzinfo=None).isoformat(timespec="milliseconds"),
+                       "end_time_raw": finished.astimezone(KST).replace(tzinfo=None).isoformat(timespec="milliseconds"),
+                       "total_count": "1", "success_count": "1", "error_count": "0"}
+                observe(conn, sid, f"trend-{sid}-{index}", raw, persisted=finished + timedelta(seconds=5))
+                index += 1
+    conn.commit()
+    until = start + timedelta(minutes=MINUTES + 2)
+    return {"kind": "train", "sourceId": str(sid), "modelKey": "trend-iforest",
+            "windowSpec": {"aggregationKey": "source_adapter_process", "binMinutes": 1, "allowedLatenessSec": 120,
+                           "featureRecipe": "trend-features-v1", "lookbackMinutes": 15},
+            "from": (start - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+            "until": until.isoformat().replace("+00:00", "Z")}, index
+
+
+def verify_insufficient(conn, spec):
+    """실제 최소 tick 수(fit 2,000·보정 1,000)에는 못 미친다 → 종료 실패, 건수 요약."""
+    status, code, summary = finish(conn, submit(conn, spec))
+    assert (status, code) == ("failed", "insufficient_trend_training_ticks"), (status, code)
+    ticks = summary["trendTicks"]
+    assert ticks["fitTicks"] < trend_model.MIN_FIT_TICKS and summary["methodId"] == "ml:trend-iforest", summary
+    assert summary["trainingSelection"]["policyVersion"] == "trend-window-ticks-v1"
+
+
+def verify_train(conn, spec, artifact_root, rows):
+    with patch.object(trend_model, "MIN_FIT_TICKS", 300), patch.object(trend_model, "MIN_CALIBRATION_TICKS", 50):
+        result = succeeded(conn, spec)
+    assert (result["frame"], result["featureSetId"]) == ("trend", None), result
+    assert result["window"]["lookbackMinutes"] == 15 and result["window"]["keyCount"] == 3, result["window"]
+    config_id = result["configVersionId"]
+    config, stored_hash = conn.execute("SELECT configuration_spec,content_hash FROM ml_config_versions WHERE id=%s", (config_id,)).fetchone()
+    model = conn.execute("""SELECT model_key,feature_set_id,model_artifact_id,fit_artifact_id,adapter_spec,training_settings,threshold_spec
+                              FROM ml_config_models WHERE config_version_id=%s""", (config_id,)).fetchall()
+    conn.commit()
+    assert config["schemaVersion"] == 3 and config["featureSetId"] is None and config["methods"][0]["featureSetId"] is None, config
+    assert config["methods"][0]["methodId"] == "ml:trend-iforest" and stored_hash == content_hash(config)
+    assert config["trainingSelection"]["populationCount"] < rows, "train split only"
+    assert len(model) == 1
+    key, feature_set, model_id, fit_id, adapter, settings, threshold = model[0]
+    assert (key, feature_set) == ("trend-iforest", None)
+    assert adapter == {"name": "sklearn-iforest-trend", "formatVersion": "trend-iforest-v1"}, adapter
+    assert settings["frame"] == "trend" and settings["windowSpec"]["lookbackMinutes"] == 15 and settings["windowSpec"]["allowedLatenessSec"] == 120
+    assert settings["featureRecipe"] == "trend-features-v1" and settings["aggregationRuleVersion"] == "trend-aggregation-v1"
+    assert threshold["direction"] == "higher_is_anomaly" and threshold["quantile"] == 0.999
+    artifacts = {row[0]: row[1:] for row in conn.execute(
+        """SELECT id,kind::text,relative_path,content_hash,feature_set_id,fit_artifact_id,metadata,format_version
+             FROM ml_artifacts WHERE id = ANY(%s)""", ([model_id, fit_id],)).fetchall()}
+    conn.commit()
+    fit_kind, fit_path, fit_hash, fit_set, _, fit_meta, fit_format = artifacts[fit_id]
+    model_kind, model_path, model_hash, model_set, model_fit, _, _ = artifacts[model_id]
+    assert (fit_kind, model_kind, fit_set, model_set, model_fit) == ("fit", "model", None, None, fit_id)
+    assert fit_path.endswith(".json") and model_path.endswith(".joblib") and fit_meta["loader"] == "json" and fit_format == "trend-iforest-v1"
+    for relative, digest in ((fit_path, fit_hash), (model_path, model_hash)):
+        assert hashlib.sha256((artifact_root / relative).read_bytes()).hexdigest() == digest, relative
+    fit = trend_model.read_fit(artifact_root / fit_path)
+    assert fit["sourceId"] == spec["sourceId"] and fit["lookbackMinutes"] == 15 and fit["timezone"] == "Asia/Seoul" and fit["timezoneAssumed"] is True
+    assert len(fit["keyReference"]) == 3 and fit["threshold"] == threshold
+    return result
+
+
+def verify_evaluate(conn, spec, version):
+    request = {"kind": "evaluate", "sourceId": spec["sourceId"], "snapshotId": version["snapshotId"],
+               "configVersionId": version["configVersionId"], "purpose": "validation"}
+    result = succeeded(conn, request, config=version["configVersionId"], snapshot=version["snapshotId"])
+    assert result["applicability"] == "valid" and result["scoredCount"] > 0 and result["unavailableCount"] == 0, result
+    row = conn.execute("""SELECT purpose::text,evaluation_spec_version,applicability,population_count,scored_count,unavailable_count,metrics,reason_codes
+                            FROM run_evaluations WHERE id=%s""", (result["evaluationId"],)).fetchone()
+    conn.commit()
+    purpose, metric_version, applicability, population, scored, unavailable, metrics, reasons = row
+    assert (purpose, metric_version, applicability) == ("validation", "trend-eval-v1", "valid")
+    assert population == scored + sum(metrics["notReady"].values()) and unavailable == 0 and scored == result["scoredCount"]
+    assert metrics["notReady"]["coverage_unknown"] > 0 and reasons == ["labels_unavailable"], (metrics, reasons)
+    # 적용 관문 조건 일부(activeModelSet.ts의 평가 조건 — purpose·applicability·scored·unavailable)를 이 평가가 만족한다.
+    gate = conn.execute("""SELECT count(*) FROM run_evaluations e WHERE e.config_version_id=%s AND e.purpose='validation'
+                             AND e.applicability='valid' AND e.scored_count>0 AND e.unavailable_count=0""", (version["configVersionId"],)).fetchone()[0]
+    conn.commit()
+    assert gate == 1
+
+
+def main():
+    dsn = os.environ["PIPELINE_TEST_DATABASE_URL"]
+    parsed = urlsplit(dsn)
+    assert parsed.hostname in {"localhost", "127.0.0.1"} and parsed.path.startswith("/qa_")
+    with tempfile.TemporaryDirectory(prefix="powercode-trend-model-") as directory:
+        artifact_root = Path(directory).resolve()
+        os.environ.update(DATABASE_URL=dsn, ARTIFACT_ROOT=str(artifact_root))
+        with psycopg.connect(dsn) as conn:
+            spec, rows = seed(conn)
+            verify_insufficient(conn, spec)
+            version = verify_train(conn, spec, artifact_root, rows)
+            verify_evaluate(conn, spec, version)
+    print("trend model integration passed: train (NULL feature set, .json fit, trend settings), insufficient ticks, key-tick validation evaluation")
+
+
+if __name__ == "__main__":
+    main()

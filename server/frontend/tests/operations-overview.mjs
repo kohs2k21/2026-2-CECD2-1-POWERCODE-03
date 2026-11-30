@@ -151,7 +151,16 @@ assert.deepEqual(parseStoredLayout({ version: 3, items: [{ i: "bogus", x: 0, y: 
   assert.deepEqual(nextView([0, 30], 30, 45, 30, 43), [2, 45], "a pending widen applies its span at the end");
   assert.deepEqual(nextView([10, 20], 30, 45, 30, null), [25, 35], "a zoomed view keeps the same days when older days are prepended");
   assert.deepEqual(nextView([0, 30], 30, 3, 30, null), [0, 3], "shrinking data resets to the default view");
-  const { TREND_WIDE, widenDays } = await import("../src/features/operations/components/OverviewWidgets.tsx");
+  const { TREND_WIDE, widenDays, rangeUntilText } = await import("../src/features/operations/components/OverviewWidgets.tsx");
+  // 수집 구간 합계 끝 표기: 마지막 칸 시작 + 1시간, 선택 첫 칸과 날짜가 다르면 끝에도 월/일(자정을 넘는 구간·24칸 전체).
+  {
+    const two = (n) => String(n).padStart(2, "0");
+    const local = (y, m, d, h) => new Date(y, m - 1, d, h).toISOString();
+    assert.equal(rangeUntilText(local(2026, 11, 30, 9), local(2026, 11, 30, 12)), "13:00", "same day → time only");
+    assert.equal(rangeUntilText(local(2026, 11, 30, 22), local(2026, 12, 1, 0)), "12/01 01:00", "crossing midnight shows the date");
+    assert.equal(rangeUntilText(local(2026, 11, 30, 2), local(2026, 12, 1, 1)), "12/01 02:00", "24 cells → next day");
+    assert.equal(rangeUntilText(local(2026, 11, 30, 22), local(2026, 11, 30, 23)), `12/01 ${two(0)}:00`, "the last cell ending at midnight is the next day");
+  }
   assert.deepEqual(TREND_WIDE, { initial: 30, min: 7, max: 90 });
   assert.deepEqual([widenDays(30), widenDays(45), widenDays(68), widenDays(90)], [45, 68, 90, 90], "widening loads 1.5x more days up to the API limit");
 }
@@ -262,7 +271,10 @@ globalThis.fetch = async (url, options) => {
   }
   const body = bodies[parsed.pathname];
   if (!body) return new Response(JSON.stringify({ code: "not_found" }), { status: 404 });
-  return new Response(JSON.stringify(typeof body === "function" ? body(parsed, options) : body), { headers: { "Content-Type": "application/json" } });
+  const value = typeof body === "function" ? body(parsed, options) : body;
+  // 경로 함수가 { __status }를 돌려주면 그 상태 코드로 실패를 재현한다(예: 판정 추이 넓히기 실패).
+  if (value?.__status) return new Response(JSON.stringify({ code: value.code ?? "not_found" }), { status: value.__status });
+  return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
 };
 bodies = { "/api/operations/collection": collectionBody };
 const controller = new AbortController();
@@ -509,12 +521,43 @@ await act(async () => view.renderer.unmount());
 // 시계열 집계가 있는 서버(method-status 항목 frame:"trend"): 운영 설정과 같은 trendMethodBadge — 판정 실패 30% → 점검 필요.
 const methodBody = bodies["/api/operations/method-status"];
 bodies["/api/operations/method-status"] = { ...methodBody, methods: [...methodBody.methods,
-  { methodId: "ml:trend-iforest", category: "ml", frame: "trend", modelVersionId: "t", enabledSince: "2026-11-01T00:00:00Z", runs: 720, succeeded: 504, notReady: 0, failed: 216, anomalous: 9, timeouts: 0, causes: [], lastRunAt: "2026-11-03T00:59:00Z", elapsedP95Ms: null }] };
+  // 미판정(notReady) 30%·판정 실패 0.4%: 행 기준(methodBadge)이면 점검 필요, 시계열 기준(trendMethodBadge — 판정 실패만)이면 정상.
+  { methodId: "ml:trend-iforest", category: "ml", frame: "trend", modelVersionId: "t", enabledSince: "2026-11-01T00:00:00Z", runs: 720, succeeded: 501, notReady: 216, failed: 3, anomalous: 9, timeouts: 0, causes: [], lastRunAt: "2026-11-03T00:59:00Z", elapsedP95Ms: null }] };
 view = await renderAs("user", "/operations");
-await wait(() => view.renderer.root.findAll((node) => node.props?.["aria-label"] === "시계열 모델 · Isolation Forest 점검 필요").length > 0, "trend model status follows trendMethodBadge");
-assert(view.text().includes("점검 필요"), "legend counts the trend model under 점검 필요");
+await wait(() => view.renderer.root.findAll((node) => node.props?.["aria-label"] === "시계열 모델 · Isolation Forest 정상").length > 0, "trend model status follows trendMethodBadge (failure ratio only)");
+assert.equal(view.renderer.root.findAll((node) => node.props?.["aria-label"] === "시계열 모델 · Isolation Forest 점검 필요").length, 0, "the row rule (undecided ratio) is not applied to trend");
 bodies["/api/operations/method-status"] = methodBody;
 await act(async () => view.renderer.unmount());
 bodies["/api/operations/overview"] = overviewBody;
+
+// 판정 추이 한 줄판 넓히기 실패: 30일 그래프를 그대로 두고(오류 화면으로 바뀌지 않음) 실패 한 줄이 남는다. 막대는 SVG 속성으로만(인라인 style 없음).
+{
+  const trendDays = (parsed) => {
+    const days = Number(parsed.searchParams.get("days") ?? 3);
+    if (days > 30) return { __status: 404 };
+    return { timezone: "Asia/Seoul", items: Array.from({ length: days }, (_, i) => ({ day: `2026-10-${String(i + 1).padStart(2, "0")}`, decisionCount: 100 + i, anomalySignalRatio: 0.03, unavailableRatio: 0.01 })) };
+  };
+  const trendBody = bodies["/api/operations/decision-trend"];
+  bodies["/api/operations/decision-trend"] = trendDays;
+  // 관리자 계정은 저장된 배치가 없어 기본 배치(판정 추이 한 줄)를 쓴다.
+  view = await renderAs("admin", "/operations");
+  const chart = () => view.renderer.root.findAll((node) => typeof node.type === "string" && node.props?.["data-trend-chart"] === "")[0];
+  const bars = () => view.renderer.root.findAll((node) => node.type === "rect" && node.props?.["data-bar"]).length;
+  await wait(() => chart() && bars() === 30, "30-day trend chart");
+  const styled = view.renderer.root.findAll((node) => node.type === "rect" && node.props.style && Object.keys(node.props.style).length > 0);
+  assert.equal(styled.length, 0, "chart and bar rects carry no inline style (attrY/height are attributes)");
+  assert.equal(typeof view.renderer.root.findAll((node) => node.type === "rect" && node.props?.["data-bar"])[0].props.y, "number", "bar position is the y attribute");
+  await act(async () => chart().props.onKeyDown({ key: "-", preventDefault() {} }));
+  await wait(() => seen.includes("/api/operations/decision-trend?days=45"), "widen requests 45 days");
+  await wait(() => view.text().includes("판정 추이 미연결"), "widen failure line shown");
+  for (let i = 0; i < 20; i++) await tick();
+  assert(view.text().includes("판정 추이 미연결"), "the failure line stays");
+  assert.equal(bars(), 30, "the 30-day graph stays");
+  assert(!view.text().includes("다시 시도") || view.renderer.root.findAll((node) => node.props?.["data-trend-chart"] === "").length > 0, "no error screen in place of the chart");
+  await act(async () => chart().props.onDoubleClick());
+  await wait(() => !view.text().includes("판정 추이 미연결"), "back to the default view clears the failure line");
+  await act(async () => view.renderer.unmount());
+  bodies["/api/operations/decision-trend"] = trendBody;
+}
 
 console.log("operations overview QA passed: gap-free grid (order + size, wrap packing, gaps, v1/v2 read, v3 save), connection state, wiggle angle, zoom limits, trend period widening, method status widget, legends, server layout save/load failure, strict parsers, unavailable reads, user vs admin, edit save/cancel with draft");

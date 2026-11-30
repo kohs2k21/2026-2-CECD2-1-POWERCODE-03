@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import { Link, useNavigate } from "react-router-dom";
 import { IconActivity, IconAlertTriangle, IconChartBar, IconDatabaseImport, IconHelpCircle, IconRoute, IconServer, IconShieldCheck, IconStack2 } from "@tabler/icons-react";
@@ -269,21 +269,27 @@ const TrendWidget = ({ size }: { size: WidgetSize }) => {
   const wide = size === FULL;
   const [days, setDays] = useState<number>(TREND_WIDE.initial);
   const query = useTrendQuery(true, wide ? days : 3);
-  // 넓히기 조회가 실패하면 마지막으로 받은 기간으로 돌아가 그 그래프를 그대로 두고, 실패만 한 줄로 알린다.
+  // 넓히기 조회가 실패하면 마지막으로 받은 기간으로 돌아가 그 그래프를 그대로 두고(오류 화면으로 바꾸지 않음), 실패를 한 줄로 알린다.
+  // 실패 줄은 다음 넓히기 시도·더 긴 기간 성공·기본 구간으로 돌아갈 때 지운다(같은 기간을 다시 받은 성공으로는 지우지 않는다).
   const [loaded, setLoaded] = useState<number>(TREND_WIDE.initial);
   const [widenError, setWidenError] = useState<unknown>(null);
+  const lastGood = useRef<TrendView | undefined>(undefined);
+  if (wide && query.isSuccess && !query.isPlaceholderData && query.data) lastGood.current = query.data;
   useEffect(() => {
-    if (!wide || !query.isSuccess || query.isPlaceholderData) return;
+    if (!wide || !query.isSuccess || query.isPlaceholderData || days === loaded) return;
     setLoaded(days);
     setWidenError(null);
-  }, [wide, days, query.isSuccess, query.isPlaceholderData]);
+  }, [wide, days, loaded, query.isSuccess, query.isPlaceholderData]);
   useEffect(() => {
     if (!wide || !query.isError || days === loaded) return;
     setWidenError(query.error);
     setDays(loaded);
   }, [wide, days, loaded, query.isError, query.error]);
+  // 넓히기 실패 동안에도 직전 그래프를 그린다(QueryState가 오류 화면으로 바꾸지 않게 — 그래프가 내려갔다 다시 자라지 않는다).
+  const fallback = wide && days !== loaded && query.isError ? lastGood.current : undefined;
+  const shown = fallback ? { ...query, data: fallback, isError: false } : query;
   return (
-    <QueryState query={query} what="판정 추이">
+    <QueryState query={shown} what="판정 추이">
       {(trend) => {
         const last = trend.items.at(-1);
         if (!last) return <TrendTable items={trend.items} />;
@@ -320,6 +326,8 @@ const TrendWidget = ({ size }: { size: WidgetSize }) => {
                 min={TREND_WIDE.min}
                 ratioLabel="이상 신호"
                 ratioText={(value) => percentText(value)}
+                canWiden={days < TREND_WIDE.max}
+                onReset={() => setWidenError(null)}
                 onWiden={() => {
                   if (days >= TREND_WIDE.max || query.isFetching) return false;
                   setWidenError(null);
@@ -443,6 +451,8 @@ const ActiveWidget = ({ size }: { size: WidgetSize }) => {
           ),
         );
         const cells = [...ruleCells, ...modelCells];
+        // 걸러 보던 상태의 칸이 없어지면(예: 첫 실행 대기가 끝남) 걸러 보기를 푼다 — 모든 칸이 흐리게 남지 않게.
+        const shownOnly = only && cells.some((cell) => cell.tone === only) ? only : null;
         const p95 = ruleMethods.reduce<number | null>((value, method) => (method.elapsedP95Ms === null ? value : Math.max(value ?? 0, method.elapsedP95Ms)), null);
         const open = admin ? () => navigate(paths.detectionOperations) : undefined;
         return (
@@ -460,18 +470,18 @@ const ActiveWidget = ({ size }: { size: WidgetSize }) => {
             <StatusShare cells={cells} />
             <div className={cn("grid gap-2", size !== 1 && "grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3")}>
               {size !== 1 && <span className="text-xs text-muted-foreground">규칙</span>}
-              <StatusCells cells={ruleCells} label="규칙 작동 상태" only={only} onOpen={open} />
+              <StatusCells cells={ruleCells} label="규칙 작동 상태" only={shownOnly} onOpen={open} />
               {modelCells.length > 0 && (
                 <>
                   {size !== 1 && <span className="text-xs text-muted-foreground">{ML_TERM}</span>}
-                  <StatusCells cells={modelCells} label={`${ML_TERM} 작동 상태`} only={only} onOpen={open} />
+                  <StatusCells cells={modelCells} label={`${ML_TERM} 작동 상태`} only={shownOnly} onOpen={open} />
                 </>
               )}
             </div>
             <Legend
               label="작동 상태 범례 · 누르면 걸러 보기"
-              active={only}
-              onToggle={(key) => setOnly((current) => (current === key ? null : (key as StatusTone)))}
+              active={shownOnly}
+              onToggle={(key) => setOnly(shownOnly === key ? null : (key as StatusTone))}
               items={toneNames
                 .filter(([tone]) => (tone !== "secondary" && tone !== "unknown") || cells.some((cell) => cell.tone === tone))
                 .map(([tone, name]) => ({
@@ -558,11 +568,16 @@ const sourceIdOf = (source: SourceState) => (source.status === "ready" ? source.
  * 수집 요약: 시간별 트랜잭션 양(hourly, 24시간) 그래프(초록)가 주인공. 올리면 그 시간·건수, 휠로 구간 확대·축소, 끌어서 구간 선택하면 그 구간 합계.
  * 위 한 줄: 입력 모드 배지 · PROCESS 누적(작게) · 수집 탭.
  */
-/** 시간 칸의 끝 표기: 시작 + 1시간. 시작과 같은 날이면 시:분, 날이 바뀌면 월/일 시:분(stampText). */
-const untilText = (hourStart: string) => {
-  const end = new Date(Date.parse(hourStart) + 3_600_000);
-  const sameDay = new Date(hourStart).getDate() === end.getDate();
-  return sameDay ? stampText(end.toISOString()).slice(6) : stampText(end.toISOString());
+/**
+ * 구간 합계의 끝 표기: 마지막 칸 시작 + 1시간(그 칸까지 더하므로). 선택의 첫 칸과 같은 날이면 시:분, 날이 다르면 월/일 시:분.
+ * 예: 11/30 22:00 칸 ~ 12/01 00:00 칸 → "11/30 22:00 ~ 12/01 01:00", 24칸 전체 → "11/30 02:00 ~ 12/01 02:00".
+ */
+export const rangeUntilText = (firstStart: string, lastStart: string) => {
+  const end = new Date(Date.parse(lastStart) + 3_600_000);
+  const first = new Date(firstStart);
+  const sameDay = first.getFullYear() === end.getFullYear() && first.getMonth() === end.getMonth() && first.getDate() === end.getDate();
+  const text = stampText(end.toISOString());
+  return sameDay ? text.slice(6) : text;
 };
 const CollectWidget = ({ size, source, collectHref, editing }: { size: WidgetSize; source: SourceState; collectHref: string; editing: boolean }) => {
   const query = useCollectionQuery(sourceIdOf(source));
@@ -607,14 +622,10 @@ const CollectWidget = ({ size, source, collectHref, editing }: { size: WidgetSiz
                 selectable={!editing}
                 sumLabel={(from, to, sum) => (
                   <span>
-                    {from.title} ~ {to.until} · <strong className="tabular-nums">{numberText(sum)}건</strong>
+                    {from.title} ~ {rangeUntilText(from.key, to.key)} · <strong className="tabular-nums">{numberText(sum)}건</strong>
                   </span>
                 )}
-                points={data.hourly.map((item) => ({
-                  key: item.hourStart, tick: hourLabel(item.hourStart), title: stampText(item.hourStart),
-                  // 칸 끝 = 시작 + 1시간(시간별 칸). 같은 날이면 시:분만.
-                  until: untilText(item.hourStart), value: item.count,
-                }))}
+                points={data.hourly.map((item) => ({ key: item.hourStart, tick: hourLabel(item.hourStart), title: stampText(item.hourStart), value: item.count }))}
               />
             ) : (
               <p className="text-xs text-muted-foreground">PROCESS 누적 {process?.storedCount == null ? DASH : numberText(process.storedCount)}</p>

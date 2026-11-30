@@ -2,7 +2,8 @@
  * 운영 현황 개요 위젯 시각 부품(사용자 11/30 B안 · 12/01 피드백). 그리는 값은 모두 개요·관련 API 응답에서 온 값만 받는다(값이 없으면 기존 `—`/`측정 불가`).
  * - 그래프·그림이 주인공, 현재 값은 작은 한 줄(ValueLine). 색으로 뜻을 전하는 그림은 범례(Legend)를 단다.
  * - 마우스 올림·키보드 초점으로 값 읽기(Tip · 그래프 툴팁), 시간·날짜 그래프는 휠 확대·축소(useZoomWindow, ui.md "그래프 조작").
- * - 위치·크기는 SVG 속성(백분율·viewBox 단위)과 클래스로만 그린다(인라인 style 없음). 움직임은 Motion(동작 줄이기면 처음부터 최종 모습).
+ * - 위치·크기는 SVG 속성(백분율·viewBox 단위)과 클래스로만 그린다(인라인 style 없음). Motion으로 움직이는 SVG 위치는 attrX·attrY로 준다
+ *   (motion.rect의 x·y는 transform 인라인 style이 되므로 쓰지 않는다). 움직임은 Motion(동작 줄이기면 처음부터 최종 모습).
  */
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { motion, useReducedMotion } from "motion/react";
@@ -175,15 +176,15 @@ export const Bars = ({ items, label, className, fill, onOpen }: { items: BarItem
         const current = index === items.length - 1;
         return (
           <Tip key={item.key} tip={item.tip} label={item.tipLabel} onClick={onOpen} className="grid h-full min-w-0 grid-rows-[minmax(0,1fr)_auto] items-end gap-1">
-            {/* 막대 높이는 SVG 속성(y·height, viewBox 단위)으로 — 인라인 style 없음. 자라기는 Motion이 속성을 움직인다. */}
+            {/* 막대 높이는 SVG 속성(y·height, viewBox 단위)으로 — 인라인 style 없음. Motion에는 attrY로 줘야 y 속성으로 나간다(y는 transform이 됨). */}
             <div className="relative h-full min-h-0">
             <svg viewBox="0 0 10 100" preserveAspectRatio="none" className="absolute inset-0 size-full overflow-visible" aria-hidden="true">
               <motion.rect
                 x={0}
                 width={10}
                 className={cn("transition-opacity hover:opacity-80", current ? fill.current : fill.past)}
-                initial={reduce ? false : { y: 100, height: 0 }}
-                animate={{ y: 100 - Math.max(3, (item.value / max) * 100), height: Math.max(3, (item.value / max) * 100) }}
+                initial={reduce ? false : { attrY: 100, height: 0 }}
+                animate={{ attrY: 100 - Math.max(3, (item.value / max) * 100), height: Math.max(3, (item.value / max) * 100) }}
                 transition={{ ...DRAW, delay: reduce ? 0 : index * 0.05 }}
               />
             </svg>
@@ -334,8 +335,8 @@ const ChartTip = ({ left, children }: { left: boolean; children: ReactNode }) =>
   </div>
 );
 
-/** title = 칸 시작 표기, until = 칸 끝 표기(구간 합계는 시작 칸의 title ~ 끝 칸의 until — 더한 칸과 표기 범위가 같다). */
-export type SeriesPoint = { key: string; tick: string; title: string; until: string; value: number };
+/** key = 칸 시작 시각(ISO), title = 칸 시작 표기. 구간 합계 표기의 끝은 부르는 쪽(sumLabel)이 첫 칸과 견줘 정한다. */
+export type SeriesPoint = { key: string; tick: string; title: string; value: number };
 /**
  * 시간별 면적 그래프(수집 요약): 올리면 세로 안내선·점 + 그 시간·값, 휠 확대·축소(useZoomWindow), 끌어서 구간 선택(합계 표시, Esc·한 번 누르기로 해제).
  * 키보드: 초점 뒤 ←→ · +/− · 0.
@@ -350,6 +351,7 @@ export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, 
   const control = useZoomWindow(n, { min: 4 });
   const { from: a, to: b } = control;
   const [hover, setHover] = useState<number | null>(null);
+  const pointerFocus = useRef(false);
   const [drag, setDrag] = useState<{ start: number; end: number; active: boolean } | null>(null);
   // 구간을 바꾸면(확대·이동) 선택을 지운다 — 선택 띠가 보이는 구간 밖에 그려지지 않게.
   useEffect(() => setDrag(null), [a, b]);
@@ -382,6 +384,7 @@ export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, 
         data-series-chart=""
         data-view={`${a}-${b}`}
         onPointerDown={(event: PointerEvent<HTMLDivElement>) => {
+          pointerFocus.current = true;
           if (event.button !== 0) return;
           const index = indexAt(event.clientX);
           // 편집 중(카드 끌기)에는 구간 선택을 하지 않는다.
@@ -395,9 +398,13 @@ export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, 
         onPointerUp={() => setDrag((current) => (current && current.start !== current.end ? { ...current, active: false } : null))}
         onPointerLeave={() => {
           setHover(null);
+          if (pointerFocus.current && document.activeElement === box.current) box.current?.blur();
           setDrag((current) => (current?.active ? (current.start !== current.end ? { ...current, active: false } : null) : current));
         }}
-        onBlur={() => setHover(null)}
+        onBlur={() => {
+          setHover(null);
+          pointerFocus.current = false;
+        }}
         onDoubleClick={() => {
           control.reset();
           setDrag(null);
@@ -406,7 +413,7 @@ export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, 
           if (event.key === "Escape") return setDrag(null);
           keyAction(event, control, hover, setHover, n);
         }}
-        className="relative min-h-16 cursor-crosshair touch-none rounded-sm outline-none select-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        className="relative min-h-16 cursor-crosshair touch-none rounded-sm outline-none select-none focus:ring-2 focus:ring-ring/50"
       >
         <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 size-full overflow-visible" aria-hidden="true">
           {/* 그려지기: 늘어나는 잘라내기 사각형(화면 기준 선 굵기와 pathLength를 함께 쓰면 선이 끊겨 보여서). */}
@@ -446,8 +453,9 @@ export type TrendPoint = { key: string; tick: string; value: number; ratio: numb
  * 날짜별 막대 + 비율 작은 선 그래프(판정 추이 한 줄판): 위 = 날짜별 판정 수 막대(과거 옅게·오늘 진하게), 아래 = 이상 신호 비율 선(자기 눈금, 최대값 표시).
  * 막대 위 값은 올렸을 때만(툴팁), 눈금은 6개 이하로 간추린다. 휠 확대·축소(useZoomWindow), 불러온 범위보다 넓히면 onWiden으로 더 불러온다.
  */
-export const TrendChart = ({ points, label, initial, min, onWiden, ratioLabel, ratioText, className }: {
-  points: TrendPoint[]; label: string; initial: number; min: number; onWiden?: () => boolean; ratioLabel: string; ratioText: (value: number) => string; className?: string;
+export const TrendChart = ({ points, label, initial, min, onWiden, canWiden = false, onReset, ratioLabel, ratioText, className }: {
+  points: TrendPoint[]; label: string; initial: number; min: number; onWiden?: () => boolean; canWiden?: boolean; onReset?: () => void;
+  ratioLabel: string; ratioText: (value: number) => string; className?: string;
 }) => {
   const reduce = Boolean(useReducedMotion());
   const box = useRef<HTMLDivElement>(null);
@@ -455,6 +463,7 @@ export const TrendChart = ({ points, label, initial, min, onWiden, ratioLabel, r
   const control = useZoomWindow(n, { min, initial, onWiden });
   const { from: a, to: b } = control;
   const [hover, setHover] = useState<number | null>(null);
+  const pointerFocus = useRef(false);
   const shown = points.slice(a, b);
   const span = Math.max(1, shown.length);
   const max = Math.max(1, ...shown.map((p) => p.value));
@@ -481,15 +490,29 @@ export const TrendChart = ({ points, label, initial, min, onWiden, ratioLabel, r
         tabIndex={0}
         role="group"
         aria-label={`${label} · ←→ 날짜, +/− 기간 줄이기·늘리기, 0 기본 기간`}
-        title={onWiden ? "누른 뒤 휠로 넓히면 더 불러옵니다" : undefined}
         data-trend-chart=""
         data-view={`${a}-${b}`}
+        onPointerDown={() => (pointerFocus.current = true)}
         onPointerMove={(event: PointerEvent<HTMLDivElement>) => setHover(indexAt(event.clientX))}
-        onPointerLeave={() => setHover(null)}
-        onBlur={() => setHover(null)}
-        onDoubleClick={control.reset}
-        onKeyDown={(event) => keyAction(event, control, hover, setHover, n)}
-        className="relative grid min-h-28 grid-rows-[minmax(0,1fr)_2.75rem] gap-1 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        onPointerLeave={() => {
+          setHover(null);
+          // 마우스로 눌러 준 초점(넓히기 가능 상태)은 포인터가 떠나면 푼다 — 그 뒤 페이지를 내리는 휠이 조회를 일으키지 않게.
+          if (pointerFocus.current && document.activeElement === box.current) box.current?.blur();
+        }}
+        onBlur={() => {
+          setHover(null);
+          pointerFocus.current = false;
+        }}
+        onDoubleClick={() => {
+          control.reset();
+          onReset?.();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "0") onReset?.();
+          keyAction(event, control, hover, setHover, n);
+        }}
+        // 초점(누르거나 Tab) = 휠로 더 불러올 수 있는 상태: 마우스로 눌러도 테두리를 보인다.
+        className="relative grid min-h-28 grid-rows-[minmax(0,1fr)_2.75rem] gap-1 rounded-sm outline-none focus:ring-2 focus:ring-ring/50"
       >
         <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="size-full overflow-visible" aria-hidden="true">
           {shown.map((p, i) => {
@@ -501,8 +524,8 @@ export const TrendChart = ({ points, label, initial, min, onWiden, ratioLabel, r
                 data-bar={p.key}
                 x={(i / span) * 100 + gap / 2}
                 width={Math.max(0.3, slot - gap)}
-                initial={reduce ? false : { y: 100, height: 0 }}
-                animate={{ y: 100 - height, height }}
+                initial={reduce ? false : { attrY: 100, height: 0 }}
+                animate={{ attrY: 100 - height, height }}
                 transition={{ ...DRAW, delay: reduce ? 0 : Math.min(0.4, i * 0.015) }}
                 className={cn(index === n - 1 ? "fill-link" : hover === index ? "fill-link/60" : "fill-link/25")}
               />
@@ -522,7 +545,13 @@ export const TrendChart = ({ points, label, initial, min, onWiden, ratioLabel, r
             <line x1={`${xOf(hover!)}%`} x2={`${xOf(hover!)}%`} y1="0" y2="100%" className="stroke-border" />
           </svg>
         )}
-        {focus && <ChartTip left={xOf(hover!) > 50}>{focus.tip}</ChartTip>}
+        {focus && (
+          <ChartTip left={xOf(hover!) > 50}>
+            {focus.tip}
+            {/* 더 불러올 수 있고 아직 초점이 없을 때만 조작 안내(제목 풍선 대신 — 값 툴팁과 겹치지 않게). 90일을 다 받으면 없음. */}
+            {canWiden && document.activeElement !== box.current && <span className="mt-0.5 border-t pt-0.5 text-muted-foreground">누른 뒤 휠로 넓히면 더 불러옵니다</span>}
+          </ChartTip>
+        )}
       </div>
       <Ticks indexes={tickIndexes(a, b, 6)} xOf={xOf} label={(index) => points[index]?.tick ?? ""} />
       <span className="sr-only" aria-live="polite">{focus ? focus.tipLabel : ""}</span>
@@ -558,7 +587,7 @@ export const StatusCells = ({ cells, label, only, onOpen }: { cells: StatusCell[
     ))}
   </div>
 );
-/** 상태별 비율 막대(한 줄): 칸 수 비율을 SVG 사각형으로(정상·주의·점검 필요·대기 순). */
+/** 상태별 비율 막대(한 줄): 칸 수 비율을 SVG 사각형으로, 왼쪽부터 정상 · 주의 · 점검 필요 · 적용됨 · 첫 실행 대기 · 상태 — 순. */
 export const StatusShare = ({ cells }: { cells: StatusCell[] }) => {
   const order: StatusTone[] = ["success", "warning", "critical", "secondary", "unknown"];
   const fills: Record<StatusTone, string> = { success: "fill-success", warning: "fill-warning", critical: "fill-destructive", secondary: "fill-subtle/50", unknown: "fill-muted" };

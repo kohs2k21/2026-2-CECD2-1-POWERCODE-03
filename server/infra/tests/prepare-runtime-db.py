@@ -11,6 +11,7 @@ later=('027_explain_protocol.sql','028_job_notifications.sql','029_feedback_outc
        '031_judgment_store_measurement.sql','032_feedback_correction.sql','033_email_alerts.sql',
        '034_trend_model_feature_set_optional.sql')
 later+=('035_trend_decisions.sql',)  # 035(시계열 판정)는 034와 의존 없음, 다른 줄과 겹치지 않게 따로 둔다
+later+=('036_trend_decision_time_index.sql',)  # 036(시계열 판정 시각 색인)은 035 뒤, 다른 줄과 겹치지 않게 따로 둔다
 files=('001_postgres_queues.sql','002_core_erd.sql','003_erd_v03_enums.sql','004_erd_v03_contracts.sql',
        '003_rule_versions_immutable.sql','004_feature_pipeline.sql','005_research_runtime.sql',
        '006_service_transition.sql','007_api_collection_metrics.sql','008_demo_replay.sql','009_switchable_inputs.sql',

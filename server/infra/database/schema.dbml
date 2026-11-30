@@ -1652,7 +1652,7 @@ Table run_trend_episodes {
     (source_id, adapter_type, process_id, opened_at) [name: 'run_trend_episodes_key_idx', note: 'opened_at DESC; 키별 목록']
     (source_id, adapter_type, process_id) [unique, name: 'run_trend_episodes_open_idx', note: 'partial: WHERE status = open']
   }
-  Note: '035. 시계열 이상 구간(목록 1행 = 구간 1개 = 알림 1건). status open|closed(closed ⇔ closed_at 있음), 키당 열린 구간 최대 1. opened_at = INSERT 트랜잭션 clock_timestamp()(알림 시각). method_id ml:trend-<algo>, lookback_minutes 1~60, anomalous_ticks ≥ 1, max_score 유한. GENERATED ALWAYS identity(SSE trend 순번), Detector가 advisory lock(81744,0) 아래에서 써 id 순서 = 커밋 순서.'
+  Note: '035. 시계열 이상 구간(목록 1행 = 구간 1개 = 알림 1건). status open|closed(closed ⇔ closed_at 있음), 키당 열린 구간 최대 1. opened_at = INSERT 트랜잭션 clock_timestamp()(알림 시각). method_id ml:<key>(틀 접두는 강제하지 않음 — frame_mismatch 행·ml:eif), lookback_minutes 1~60, anomalous_ticks ≥ 1, max_score 유한. GENERATED ALWAYS identity(SSE trend 순번), Detector가 advisory lock(81744,0) 아래에서 써 id 순서 = 커밋 순서.'
 }
 
 Table run_trend_decisions {

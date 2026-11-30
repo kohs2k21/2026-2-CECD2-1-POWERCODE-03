@@ -1,5 +1,5 @@
 Created: 2026-10-12T02:06:03+09:00
-Updated: 2026-11-30T17:24:23+09:00
+Updated: 2026-11-30T17:46:37+09:00
 Author: contracts_page_reviewer
 Status: current
 
@@ -377,7 +377,7 @@ SELECT r.rolname,
 - 직렬화: Detector가 tick 쓰기 트랜잭션을 `pg_try_advisory_xact_lock(81744, 0)` 아래에서 함(못 잡으면 그 회차 건너뜀) → 구간 id 순서 = 커밋 순서. 이 migration은 잡지 않음
 - 권한: `powercode_detector` 판정 표 SELECT·INSERT, 구간 표 SELECT·INSERT·UPDATE, 두 identity 시퀀스 USAGE. `powercode_api` 두 표 SELECT, 읽음 표 SELECT·INSERT·UPDATE·DELETE. 두 열은 022 표 단위 GRANT가 그대로 덮음. Collector·Trainer·LLM 권한 없음
 - **배포 순서: migration 035 → 역할 스크립트 재적용 → Detector·API**. 이전 Detector·API는 새 표·열을 읽지 않아 먼저 적용해도 안전. 이 열을 모르는 이전 API의 설정 upsert는 `include_trend` 저장값을 건드리지 않음
-- 시험(2026-11-30, 1회): 버리는 PostgreSQL 17.11 컨테이너(네트워크 없음·tmpfs)에서 001~033 + 035(36개)·역할 스크립트 적용, 실제 역할(SET ROLE)로 Detector 구간 열기·갱신·닫기와 판정 5종(이상·정상·`not_ready`·`frame_mismatch`·`failure`) INSERT, 같은 tick `ON CONFLICT DO NOTHING` 첫 결과 유지, API 읽기·설정/경계 열·읽음 upsert·정리 DELETE, 거절 34건(CHECK 22·UNIQUE 2·FK 1·권한 9 — 사유·코드 NULL, 분 경계, frame·방법 id, W 121, 무한·NaN 점수, evidence 크기·형식, 열린 구간 중복, 런타임 역할 UPDATE·DELETE·다른 역할 접근), 역할 5개 권한·시퀀스 USAGE 일치, 새 표 트리거 0, 열·FK가 DBML과 같음, 035 재실행 42P07 거절. `erd-v03.mjs` 전용 시나리오는 아직 없음(판정 작업 구현과 함께 추가)
+- 시험(2026-11-30, 1회): 버리는 PostgreSQL 17.11 컨테이너(네트워크 없음·tmpfs)에서 001~033 + 035(36개)·역할 스크립트 적용, 실제 역할(SET ROLE)로 Detector 구간 열기·갱신·닫기와 판정 5종(이상·정상·`not_ready`·`frame_mismatch`·`failure`) INSERT, 같은 tick `ON CONFLICT DO NOTHING` 첫 결과 유지, API 읽기·설정/경계 열·읽음 upsert·정리 DELETE, 거절 34건(CHECK 22·UNIQUE 2·FK 1·권한 9 — 사유·코드 NULL, 분 경계, frame·방법 id, W 상한 초과, 무한·NaN 점수, evidence 크기·형식, 열린 구간 중복, 런타임 역할 UPDATE·DELETE·다른 역할 접근), 역할 5개 권한·시퀀스 USAGE 일치, 새 표 트리거 0, 열·FK가 DBML과 같음, 035 재실행 42P07 거절. W 상한을 60으로 내린 뒤 다시 1회: 두 표 `lookback_minutes` 60 통과·61 거절, W=60·피처 64개 최악 evidence `octet_length(evidence::text)` = 12,057바이트로 저장 통과, 한 트랜잭션에서 구간 닫기(`clock_timestamp()`) 뒤 같은 키 새 구간 열기 통과. `erd-v03.mjs` 전용 시나리오는 아직 없음(판정 작업 구현과 함께 추가)
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 뒤에 035 한 줄, `erd-v03.mjs`에 `rolesBefore035`(035 블록을 뺀 역할 스크립트)을 두고 033 시점에 역할 스크립트를 다시 적용하는 `emailAlerts033`에 넘김(`rolesBefore030`·`rolesBefore033`은 035 블록도 함께 뺌)
 
 ## 큐와 소유권

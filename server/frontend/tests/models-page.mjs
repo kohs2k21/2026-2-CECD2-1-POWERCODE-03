@@ -354,8 +354,8 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   assert.ok(row.indexOf(V1.slice(0, 8), row.indexOf("생성")) < row.indexOf(V2.slice(0, 8), row.indexOf("생성")), "the operating version comes first");
   assert.ok(!shown.includes(V3.slice(0, 8)), "rule-only configurations are not model versions");
   assert.ok(trend.includes("현재 운영: 없음"), "an empty trend slot says so");
-  assert.ok(trend.includes("알고리즘 1개 · 학습 가능 0개 · Extended Isolation Forest(연구 중)"));
-  assert.ok(trend.includes("새 학습 불가 · Extended Isolation Forest research_only"), "catalog reason code as is");
+  assert.ok(trend.includes("알고리즘 2개 · 학습 가능 1개 · Extended Isolation Forest(연구 중), Isolation Forest"), "trend algorithms from the catalog (ml:trend-iforest executable.trend)");
+  assert.ok(!trend.includes("새 학습 불가"), "a trainable trend algorithm leaves no blocked line");
   assert.ok(trend.includes("시계열 모델의 학습된 버전이 없습니다."));
   assert.ok(!trend.includes(V1.slice(0, 8)) && !trend.includes(V2.slice(0, 8)));
   assert.ok(shown.includes("운영 중") && shown.includes("지원 · supported") && shown.includes("평가 완료") && shown.includes("연구 중 · research") && shown.includes("평가 전"));
@@ -375,8 +375,8 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   assert.equal(rowTrain.props.href, "/detection/models?frame=row&step=1#models-train", "same hash move as the TOC item");
   assert.ok(!app.renderer.root.findAll((node) => node.props.id === "models-unknown").length, "no unknown-frame group without such versions");
   assert.equal(app.renderer.root.findAll((node) => node.type === "button" && text(node.children) === "더 보기").length, 0, "no more button on the last page");
-  const trendTrain = app.renderer.root.findAll((node) => node.type === "button" && node.props["data-new-train"] === "trend")[0];
-  assert.equal(trendTrain.props.disabled, true, "no trainable trend algorithm");
+  const trendTrain = app.renderer.root.findAll((node) => node.type === "a" && node.props["data-new-train"] === "trend")[0];
+  assert.equal(trendTrain.props.href, "/detection/models?frame=trend&step=1#models-train", "the trend frame opens its own training");
   assert.ok(!shown.includes("전체 버전"), "the version tabs are replaced by the frame heads");
   assert.ok(app.renderer.root.findAll((node) => node.type === "h2" && text(node.children) === "새 학습").length === 1, "the training area sits on the same screen");
   // 버전 행 → 상세: 뒤로가기가 그 틀 구역으로 돌아온다
@@ -1893,9 +1893,10 @@ for (const [hasMore, expected] of [[true, true], [false, false]]) {
   await app.cleanup();
 }
 
-// 틀별 새 학습(models-ui.md 틀 절): 시계열 틀은 학습할 수 있는 알고리즘이 없으면 단계 대신 카탈로그 사유를 그대로, 행 단위 틀로 바꾸는 링크
+// 틀별 새 학습(models-ui.md 틀 절): 시계열 틀에 학습할 수 있는 알고리즘이 없으면(서버 시계열 어댑터가 꺼진 카탈로그) 단계 대신 카탈로그 사유를 그대로, 행 단위 틀로 바꾸는 링크
+const closedTrendCatalog = { ...catalog, methods: catalog.methods.map((method) => (method.methodId === "ml:trend-iforest" ? { ...method, executable: { ...method.executable, trend: false } } : method)) };
 {
-  routes = baseRoutes();
+  routes = baseRoutes({ "GET /api/jobs/capabilities": () => json({ ...capabilities(), methodCatalog: closedTrendCatalog }) });
   const app = await mount("/detection/models?frame=trend&step=2");
   await wait(() => app.shown().includes("시계열 모델은 지금 학습할 수 없습니다"), "trend training blocked");
   const blocked = app.renderer.root.findAll((node) => node.props["data-train-blocked"] === "trend" && typeof node.type === "string")[0];
@@ -1910,17 +1911,99 @@ for (const [hasMore, expected] of [[true, true], [false, false]]) {
   await wait(() => app.input("period-from"), "row frame steps");
   assert.ok(!app.shown().includes("지금 학습할 수 없습니다"));
   await app.cleanup();
+}
 
-  // 시계열 학습 흐름이 준비되기 전(modelFrames.ts TREND_TRAIN_FLOW_READY = false): 카탈로그에 학습 가능한 시계열 방법(ml:trend-iforest,
-  // executable.trend)이 있어도 시계열 [새 학습]은 열리지 않고 글자는 그대로다. 행 단위 표에는 시계열 방법이 나오지 않는다.
-  assert.equal(catalog.methods.find((method) => method.methodId === "ml:trend-iforest")?.executable.trend, true, "the catalog has a runnable trend method");
-  routes = baseRoutes();
-  const trend = await mount("/detection/models?frame=trend");
-  await wait(() => trend.shown().includes("시계열 모델은 지금 학습할 수 없습니다"), "trend training stays closed");
-  assert.equal(trend.renderer.root.findAll((node) => node.type === "a" && node.props["data-new-train"] === "trend").length, 0, "no trend training link");
-  assert.equal(trend.input("period-from"), undefined, "no steps while the trend flow is not ready");
-  assert.ok(!trend.shown().includes("Isolation Forest · supported"), "the runnable trend method is not listed as a reason");
-  await trend.cleanup();
+// 시계열 새 학습(models-ui.md 시계열 학습, model-version.md "시계열 모델" 절): 기간 → 살펴볼 시간 길이 → 확인·요청.
+// 허용 시간 길이·기본값·정해진 값은 방법 목록 ml:trend-iforest inputRequirements.window, 요청 = featureSetId 없이 windowSpec{lookbackMinutes}.
+{
+  const { trendWindowOf, lookbackOf } = await import("../src/features/trend/trendModel.ts");
+  const trendMethod = catalog.methods.find((method) => method.methodId === "ml:trend-iforest");
+  const window = trendWindowOf(trendMethod);
+  assert.deepEqual(window.lookbackMinutes, trendMethod.inputRequirements.window.lookbackMinutes, "allowed lengths come from the catalog");
+  assert.equal(lookbackOf(window, null), trendMethod.inputRequirements.window.defaultLookbackMinutes, "no choice = catalog default");
+  assert.equal(lookbackOf(window, 7), trendMethod.inputRequirements.window.defaultLookbackMinutes, "a value outside the list falls back to the default");
+  assert.equal(trendWindowOf({ inputRequirements: { window: { ...trendMethod.inputRequirements.window, lookbackMinutes: [] } } }), null, "an incomplete window spec is not guessed");
+  const row = draftModule.trainRequest({ sourceId: SOURCE, draft: { ...draftModule.freshDraft(), period: { ...draftModule.freshDraft().period, query: [0, 1440] }, featureSetId: SET_OK }, method: catalog.methods[0], timeBasis: "persisted_at" });
+  assert.ok(!("windowSpec" in row) && row.featureSetId === SET_OK, "the row request is unchanged");
+  assert.equal(draftModule.draftFingerprint(draftModule.freshDraft()), JSON.stringify(["", "", null, [], null, null, {}]), "an untouched draft keeps the row fingerprint");
+
+  const held = heldPost();
+  const app = await mount("/detection/models?frame=trend&step=1");
+  await queryPeriod(app);
+  assert.ok(app.shown().includes("1. 기간") && app.shown().includes("2. 살펴볼 시간 길이") && app.shown().includes("3. 확인·요청"), "trend steps");
+  await app.go("다음 · 살펴볼 시간 길이");
+  await wait(() => app.shown().includes("정해진 값"), "lookback step");
+  const fixed = text(app.renderer.root.findAll((node) => node.props["data-trend-fixed"] !== undefined && typeof node.type === "string")[0].children);
+  assert.ok(fixed.includes(`묶는 기준원본 · 어댑터 유형 · 프로세스`) && fixed.includes(`칸 크기${window.binMinutes}분`) && fixed.includes(`늦게 온 기록 기다림${window.allowedLatenessSec}초`), fixed);
+  assert.ok(fixed.includes(trendMethod.inputRequirements.fields.join(", ")), "observed values are the catalog fields");
+  const radios = app.renderer.root.findAll((node) => node.type === "button" && node.props.role === "radio").map((node) => node.props.value);
+  assert.deepEqual(radios, window.lookbackMinutes.map(String), "one option per allowed length");
+  assert.ok(app.shown().includes(`${window.defaultLookbackMinutes}분기본`), "the default carries a badge");
+  assert.equal(app.input("period-from"), undefined);
+  assert.ok(!app.shown().includes("입력 변수 세트"), "no feature set step");
+  await act(async () => app.renderer.root.findByProps({ "aria-label": "살펴볼 시간 길이", "data-slot": "radio-group" }).props.onValueChange("60"));
+  await app.go("다음 · 확인·요청");
+  await wait(() => app.shown().includes("기본값 그대로"), "confirm step");
+  assert.ok(app.shown().includes("Isolation Forest · ml:trend-iforest") && app.shown().includes("살펴볼 시간 60분"), "readiness line");
+  await startPost(app, held);
+  const post = calls("POST", "/api/jobs").at(-1).body;
+  assert.equal(post.modelKey, "trend-iforest");
+  assert.deepEqual(post.windowSpec, { lookbackMinutes: 60 });
+  assert.ok(!("featureSetId" in post) && !("parameters" in post), "no feature set and no parameters (catalog defaults)");
+  held.release();
+  await wait(() => app.shown().includes("학습 작업"), "job accepted");
+  await app.cleanup();
+
+  // 서버 거절은 지금 오류 표시 그대로(코드)
+  routes = baseRoutes({ "POST /api/jobs": () => json({ code: "invalid_job_request" }, 400) });
+  const refused = await mount("/detection/models?frame=trend&step=1");
+  await queryPeriod(refused);
+  await refused.go("다음 · 살펴볼 시간 길이");
+  await wait(() => refused.link("다음 · 확인·요청"), "lookback step");
+  await refused.go("다음 · 확인·요청");
+  await wait(() => refused.button("학습 요청"), "confirm");
+  await refused.click("학습 요청");
+  await wait(() => refused.shown().includes("학습 요청 실패 · invalid_job_request"), "refusal code");
+  assert.deepEqual(calls("POST", "/api/jobs").at(-1).body.windowSpec, { lookbackMinutes: window.defaultLookbackMinutes }, "untouched choice sends the catalog default");
+  await refused.cleanup();
+}
+
+// 시계열 버전(model-version.md "시계열 모델" 절 버전 응답): 목록 칸 = 살펴볼 시간·대상 수, 상세 = 살펴볼 시간 창·학습 평가, 비교 평가 막음
+{
+  const T1 = "7a1c2e3d-4b5f-4a60-9c71-8d2e3f4a5b61";
+  const trendVersion = version(T1, {
+    modelKey: "trend-iforest", frame: "trend", featureSetId: null, schemaVersion: 3, displayName: "V1",
+    methods: [{ methodId: "ml:trend-iforest", kind: "ml", enabled: true, status: "supported", executable: { process: false, window: false, trend: true }, executableReason: null }],
+    modelSummary: { featureCount: 6, parameters: { n_estimators: 128 }, thresholdValue: "0.58", window: { lookbackMinutes: 30, binMinutes: 1, keyCount: 12 } },
+    latestEvaluation: { evaluationId: "a1a1a1a1-2222-4222-8222-222222222222", applicability: "valid", completedAt: "2026-11-28T09:40:00Z", populationCount: 120960, scoredCount: 118432, unavailableCount: 0 },
+    latestComparison: { comparisonJobId: null, evaluationSetId: null, status: "skipped", completedAt: null, auto: true, reason: "comparison_frame_unsupported:trend", recommendation: null },
+    applicationEligibility: { eligible: true, evaluationId: "a1a1a1a1-2222-4222-8222-222222222222", reason: null },
+  });
+  const trendDetail = { ...trendVersion, methods: [{ ...trendVersion.methods[0], methodVersion: "trend-iforest-v1", parameters: { n_estimators: 128 }, artifacts: {} }],
+    models: [{ modelKey: "trend-iforest", featureSetId: null, modelArtifactId: "m-2", fitArtifactId: "f-2", adapterSpec: {}, thresholdSpec: { value: "0.58" }, trainingSettings: {} }], configurationSpec: { schemaVersion: 3 } };
+  routes = baseRoutes({
+    "GET /api/configurations": (target) => json(page(target.searchParams.get("active") === "true" ? [active] : [trendVersion, active])),
+    [`GET /api/configurations/${T1}`]: () => json(trendDetail),
+  });
+  const list = await mount();
+  await wait(() => list.shown().includes(T1.slice(0, 8)), "trend version listed");
+  const trendSection = text(list.renderer.root.findAll((node) => node.type === "div" && node.props.id === "models-trend" && node.props["data-slot"] === "section-card")[0].children);
+  assert.ok(trendSection.includes("살펴볼 시간") && trendSection.includes("대상 수") && trendSection.includes("30분") && trendSection.includes("12개"), trendSection);
+  assert.ok(!trendSection.includes("입력 변수") && !trendSection.includes("학습 파라미터"), "row-only columns are not in the trend table");
+  const rowSection = text(list.renderer.root.findAll((node) => node.type === "div" && node.props.id === "models-row" && node.props["data-slot"] === "section-card")[0].children);
+  assert.ok(rowSection.includes("입력 변수") && !rowSection.includes(T1.slice(0, 8)), "the row table is unchanged");
+  await list.cleanup();
+
+  const page2 = await mount(`/detection/models/${T1}`);
+  await wait(() => page2.shown().includes("살펴볼 시간 창"), "trend detail");
+  const shown = page2.shown();
+  assert.ok(shown.includes("판정한 분 수118,432분") && shown.includes("대상 분 수120,960분") && shown.includes("판정 실패 수0분"), "evaluation counts from latestEvaluation");
+  assert.ok(shown.includes("칸 크기1분") && shown.includes("12개"));
+  assert.ok(shown.includes("시계열 버전은 비교 평가를 하지 않습니다") && !shown.includes("평가 이력") && !shown.includes("입력 변수"), "compare blocked, no history card");
+  const compare = page2.renderer.root.findAll((node) => node.type === "button" && text(node.children) === "+ 새 비교 평가")[0];
+  assert.equal(compare.props.disabled, true);
+  assert.equal(compare.props.title, "comparison_frame_unsupported:trend", "reason code as tooltip");
+  await page2.cleanup();
 }
 
 console.log("models page QA passed: frame sections, versions, detail, three training steps per frame, job progress, refusals, catalog values");

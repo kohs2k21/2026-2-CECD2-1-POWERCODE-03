@@ -221,6 +221,9 @@ export const OperationsOverview = ({ state, rules, fields, methods, frames, onRe
                 <TableBody>
                   {slots.map(({ frame, models: inSlot }) => (inSlot.length ? inSlot.map((model) => {
                     const stat = statOf(`ml:${model.modelKey}`, model.configVersionId);
+                    // 시계열 모델은 PROCESS 판정 방법이 아니라 방법별 집계(행 판정 시도에서 셈)에 실행이 잡히지 않는다 — 실행 0을 "점검 필요"로 보이지 않게
+                    // 상태·집계 칸을 비운다(—). 시계열 판정 집계(대상 × 분, 판정 실패만 기준)는 시계열 판정 조회와 함께 붙인다(operations-ui.md).
+                    const shownStat = frame === "trend" || model.frame === "trend" ? undefined : stat;
                     return (
                       <TableRow key={model.configVersionId} data-method={`ml:${model.modelKey}`} data-frame={frame ?? "unknown"}>
                         <TableHead scope="row" className="h-auto font-normal">
@@ -233,7 +236,7 @@ export const OperationsOverview = ({ state, rules, fields, methods, frames, onRe
                           name={<Link className="text-link underline-offset-2 hover:underline" to={paths.detectionModel(model.configVersionId)} state={{ returnTo: sectionReturnTo(location, detectionSections.operationsStatus) }}>{versionLabel({ id: model.configVersionId, displayName: model.displayName })}</Link>}
                           note={`적용 ${stampText(stat?.enabledSince)}`}
                         />
-                        <StatCells method={stat} report={report} now={now} />
+                        <StatCells method={shownStat} report={report} now={now} />
                         <TableCell><Button size="sm" variant="outline" onClick={() => onRetire(model)}>운영에서 제외</Button></TableCell>
                       </TableRow>
                     );

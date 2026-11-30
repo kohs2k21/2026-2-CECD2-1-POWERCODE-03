@@ -21,11 +21,16 @@ import { ModelStep } from "./ModelStep";
 import { DAY_MINUTES, minuteDay } from "./period";
 import { PeriodStep } from "./PeriodStep";
 import { frameName, frameNotes, frameText, frameTrainable, methodsOfFrame, notTrainableReason } from "./modelFrames";
-import { draftFingerprint, freshDraft, jobBlocksRequest, modelKeyOf, readTrainDraft, readinessIssues, selectedMethod, trainRequest, writeTrainDraft, type PeriodDraft, type TrainDraft } from "./trainDraft";
+import { draftFingerprint, freshDraft, jobBlocksRequest, modelKeyOf, readTrainDraft, readinessIssues, selectedMethod, trainRequest, trendReadinessIssues, trendTrainRequest, writeTrainDraft, type PeriodDraft, type TrainDraft } from "./trainDraft";
+import { LookbackStep, TrendConfirm } from "@/features/trend/TrendTrainSteps";
+import { trendText } from "@/features/trend/trendLabels";
+import { lookbackOf, trendWindowOf } from "@/features/trend/trendModel";
 import { VERSIONS_QUERY, useCapabilities, useTrainJob } from "./useModels";
 import { detectionSections, sectionReturnTo } from "../detectionToc";
 
 const STEPS = ["기간", "입력 변수", "모델·파라미터"];
+/** 시계열 틀(models-ui.md 시계열 학습): 기간 → 살펴볼 시간 길이 → 확인·요청. 입력 변수·모델 파라미터 단계가 없다. */
+const TREND_STEPS = [...trendText.trendSteps];
 
 const JOB_LABELS: Record<PipelineJob["status"], string> = { queued: "대기", running: "실행 중", succeeded: "완료", failed: "실패" };
 const JOB_BADGES = { queued: "info", running: "info", succeeded: "success", failed: "critical" } as const;
@@ -93,8 +98,12 @@ export const TrainArea = () => {
   const method = selectedMethod(methods, draft.modelKey);
   const featureSet = featureSets.data?.items.find((item) => item.id === draft.featureSetId) ?? null;
   const exclusionSupported = capabilities.data?.training?.excludedIntervals === true;
-  const issues = readinessIssues({ draft, method, featureSet, exclusionSupported });
-  const maxStep = !draft.period.query ? 1 : !draft.featureSetId ? 2 : 3;
+  const trend = frame === "trend";
+  // 시계열 창 규격(허용 시간 길이·기본값·정해진 값)은 방법 목록에서만 읽는다. 없으면 시계열 단계를 열지 않는다.
+  const trendWindow = trend ? trendWindowOf(method) : null;
+  const issues = trend ? trendReadinessIssues({ draft, method, exclusionSupported }) : readinessIssues({ draft, method, featureSet, exclusionSupported });
+  // 시계열은 2단계(살펴볼 시간 길이)에 기본값이 있어 기간만 정하면 3단계까지 갈 수 있다.
+  const maxStep = !draft.period.query ? 1 : trend ? 3 : !draft.featureSetId ? 2 : 3;
   const shownStep = Math.min(step, maxStep);
 
   // 앞 단계가 끝나지 않은 주소는 가까운 유효 단계로 정규화한다.
@@ -143,7 +152,9 @@ export const TrainArea = () => {
   };
   const request = async () => {
     if (!method || !capabilities.data || !user) return;
-    const body = trainRequest({ sourceId, draft, method, timeBasis: capabilities.data.snapshot.timeBasis });
+    const body = trend
+      ? trendTrainRequest({ sourceId, draft, method, window: trendWindow!, timeBasis: capabilities.data.snapshot.timeBasis })
+      : trainRequest({ sourceId, draft, method, timeBasis: capabilities.data.snapshot.timeBasis });
     // 같은 내용은 같은 키다: 응답을 놓친 화면이 다시 눌러도 서버가 같은 작업을 돌려준다(trainer-service.md). 새 키는 그 키의 작업이 실패 확정일 때만.
     // 초안의 작업이 그 키로 접수한 작업일 때만 판단한다. 주소에만 있는 옛 작업의 실패는 이 요청의 키와 무관하다.
     const failed = job.data?.status === "failed" && Boolean(draft.jobId) && draft.jobKey === draft.requestKey;
@@ -171,7 +182,7 @@ export const TrainArea = () => {
     }
   };
 
-  const ready = capabilities.data && sources.data && sourceId && trainable;
+  const ready = capabilities.data && sources.data && sourceId && trainable && (!trend || trendWindow);
   return (
     <div ref={area}>
       <SectionCard id={detectionSections.modelsTrain.id} title={detectionSections.modelsTrain.label}>
@@ -192,7 +203,8 @@ export const TrainArea = () => {
             </AlertDescription>
           </Alert>
         )}
-        {(!capabilities.data || trainable) && <StepLinks steps={STEPS} step={shownStep} maxStep={maxStep} hrefFor={hrefFor} />}
+        {capabilities.data && trend && trainable && !trendWindow && <Alert role="status" data-train-blocked="window"><AlertDescription>{trendText.windowUnavailable}</AlertDescription></Alert>}
+        {(!capabilities.data || trainable) && <StepLinks steps={trend ? TREND_STEPS : STEPS} step={shownStep} maxStep={maxStep} hrefFor={hrefFor} />}
         {(capabilities.isPending || sources.isPending) && <LoadingState>학습 조건 조회 중…</LoadingState>}
         {capabilities.isError && <ErrorState title={`방법 카탈로그 조회 실패 · ${errorCode(capabilities.error)}`} onRetry={() => void capabilities.refetch()} retryLabel="다시 조회" />}
         {sources.isError && <ErrorState title={`출처 조회 실패 · ${errorCode(sources.error)}`} onRetry={() => void sources.refetch()} retryLabel="다시 조회" />}
@@ -201,11 +213,37 @@ export const TrainArea = () => {
           <>
             <PeriodStep period={draft.period} update={updatePeriod} sourceId={sourceId} timeBasis={capabilities.data!.snapshot.timeBasis} exclusionSupported={exclusionSupported} />
             <div className="flex justify-end">
-              {draft.period.query ? <Button asChild><Link to={hrefFor(2)}>다음 · 입력 변수</Link></Button> : <Button disabled>다음 · 입력 변수</Button>}
+              {draft.period.query ? <Button asChild><Link to={hrefFor(2)}>{trend ? trendText.nextLookback : "다음 · 입력 변수"}</Link></Button> : <Button disabled>{trend ? trendText.nextLookback : "다음 · 입력 변수"}</Button>}
             </div>
           </>
         )}
-        {ready && shownStep === 2 && (
+        {ready && trend && trendWindow && method && shownStep === 2 && (
+          <>
+            <LookbackStep method={method} window={trendWindow} value={draft.lookbackMinutes} onChange={(lookbackMinutes) => writeTrainDraft((current) => ({ ...current, lookbackMinutes }))} />
+            <div className="flex justify-between">
+              <Button asChild variant="outline"><Link to={hrefFor(1)}>이전</Link></Button>
+              <Button asChild><Link to={hrefFor(3)}>{trendText.nextConfirm}</Link></Button>
+            </div>
+          </>
+        )}
+        {ready && trend && trendWindow && shownStep === 3 && method && (
+          <>
+            <TrendConfirm method={method} window={trendWindow} lookback={lookbackOf(trendWindow, draft.lookbackMinutes)} periodText={periodLabel(draft.period)} />
+            <div className="grid gap-1">
+              <h3 className="text-sm font-medium">준비 검사</h3>
+              <ul className="grid gap-1 text-sm">
+                {issues.map((issue) => <li key={issue} className="text-warning-text">확인 필요 · {issue}</li>)}
+                {issues.length === 0 && <li>{trendText.readyLine(periodLabel(draft.period), lookbackOf(trendWindow, draft.lookbackMinutes), method.displayName)}</li>}
+              </ul>
+            </div>
+            {draft.requestError && <Alert variant="destructive" data-train-error><AlertDescription>학습 요청 실패 · {draft.requestError}</AlertDescription></Alert>}
+            <div className="flex justify-between">
+              <Button asChild variant="outline"><Link to={hrefFor(2)}>이전</Link></Button>
+              <Button disabled={issues.length > 0 || requesting || requestBlocked} onClick={() => void request()}>학습 요청</Button>
+            </div>
+          </>
+        )}
+        {ready && !trend && shownStep === 2 && (
           <>
             <FeatureStep
               sourceId={sourceId}
@@ -220,7 +258,7 @@ export const TrainArea = () => {
             </div>
           </>
         )}
-        {ready && shownStep === 3 && (
+        {ready && !trend && shownStep === 3 && (
           <>
             <ModelStep
               methods={methods}

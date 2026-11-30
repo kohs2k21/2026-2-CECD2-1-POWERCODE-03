@@ -16,12 +16,13 @@ export type CatalogMethod = {
   displayName: string;
   status: string;
   methodVersion: string;
-  executable: { process: boolean; window: boolean };
-  executableReason?: { process?: string; window?: string };
+  /** `trend`: 시계열 틀 학습 가능(method-catalog.md — 행 단위는 `process`). */
+  executable: { process: boolean; window: boolean; trend?: boolean };
+  executableReason?: { process?: string; window?: string; trend?: string };
   parameterSchema: { required?: string[]; properties: Record<string, ParameterRule> };
   parameterSchemaStatus: string;
   defaults: Record<string, unknown> | null;
-  inputRequirements: { unit?: string; featureSet?: string; maxFeatures?: number; minTrainRows?: number; numericOnly?: boolean };
+  inputRequirements: { unit?: string; featureSet?: string; maxFeatures?: number; minTrainRows?: number; numericOnly?: boolean; fields?: unknown; window?: unknown };
   /** 틀(method-catalog v3 — `row`|`trend`). 없으면 화면은 틀 미확인으로 둔다. */
   frame?: string;
   resultCode?: string;
@@ -74,8 +75,15 @@ export type ModelVersion = {
     excludedIntervalCount: number;
   };
   /** 모델 없는 구성은 null. 안의 값도 저장 기록이 없으면 null이다. */
-  modelSummary: { featureCount: number | null; parameters: Record<string, unknown> | null; thresholdValue: string | null } | null;
-  latestEvaluation: { evaluationId: string; applicability: string; completedAt: string } | null;
+  modelSummary: { featureCount: number | null; parameters: Record<string, unknown> | null; thresholdValue: string | null; window?: unknown } | null;
+  /** 버전 틀(model-version.md "시계열 모델" 절 버전 응답 `frame`, 모델 없는 구성은 null). 화면의 틀 판단은 카탈로그(frameOfModelKey)다. */
+  frame?: string | null;
+  /** 피처셋(시계열 버전은 null). */
+  featureSetId?: string | null;
+  /** 수치는 그 평가의 대상·판정·실패 수(시계열은 key-tick 수 — 학습 평가 화면용). 예전 응답에는 없다. */
+  latestEvaluation: { evaluationId: string; applicability: string; completedAt: string; populationCount?: number | null; scoredCount?: number | null; unavailableCount?: number | null } | null;
+  /** 최근 비교(시계열 버전은 `status: "skipped"`, `reason: "comparison_frame_unsupported:trend"`). */
+  latestComparison?: { status?: string | null; reason?: string | null } | null;
   /** 운영 적용 gate(model-version.md 조회 절): 적격 평가 1건 또는 사유. */
   applicationEligibility?: { eligible: boolean; evaluationId: string | null; reason: string | null };
 };
@@ -84,7 +92,7 @@ export type ModelVersionDetail = ModelVersion & {
   methods: (VersionMethod & { methodVersion?: string | null; parameters: Record<string, unknown> | null; artifacts?: { modelArtifactId?: string | null; fitArtifactId?: string | null } })[];
   models: {
     modelKey: string;
-    featureSetId: string;
+    featureSetId: string | null;
     modelArtifactId: string | null;
     fitArtifactId: string | null;
     trainingSettings: { featureNames?: string[]; excludedIntervals?: ExcludedInterval[]; thresholdPolicy?: string };

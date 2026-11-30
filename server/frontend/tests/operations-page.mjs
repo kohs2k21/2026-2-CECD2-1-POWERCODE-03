@@ -220,10 +220,10 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   assert.ok(app.row("soft:total_count-2").includes("적용됨 · 첫 실행 대기"));
   assert.equal(app.row("hard:count-conservation"), "", "rules that are off are not listed");
   assert.ok(app.row("ml:iforest").includes("4d2f7c10 · V4") && app.row("ml:iforest").includes("기한 초과 1"));
-  // 틀 2자리 표(operations-ui.md): 자리 · 모델 열, 운영 중인 행 단위 모델 + 비어 있는 시계열 자리(카탈로그 사유 그대로). 교체 규칙은 그대로라고 표 설명에 적는다.
+  // 틀 2자리 표(operations-ui.md): 자리 · 모델 열, 운영 중인 행 단위 모델 + 비어 있는 시계열 자리(학습할 수 있는 알고리즘이 있으면 사유 없음). 교체 규칙은 그대로라고 표 설명에 적는다.
   assert.ok(app.row("ml:iforest").startsWith("행 단위 모델Isolation Forest4d2f7c10 · V4"), app.row("ml:iforest"));
   const emptySlot = app.renderer.root.findAll((node) => node.type === "tr" && node.props["data-empty-slot"] === "trend")[0];
-  assert.equal(text(emptySlot.children), "시계열 모델없음운영 중인 시계열 모델이 없습니다 · 학습할 수 있는 알고리즘 없음(Extended Isolation Forest research_only)");
+  assert.equal(text(emptySlot.children), "시계열 모델없음운영 중인 시계열 모델이 없습니다", "ml:trend-iforest is trainable (executable.trend) so no reason is added");
   assert.ok(app.renderer.root.findAll((node) => node.type === "th").some((node) => text(node.children) === "자리 · 모델"));
   assert.ok(app.shown().includes("틀마다 1개 운영 · 같은 틀이면 교체, 빈 틀이면 추가"));
   assert.ok(!app.shown().includes("모델 종류마다 운영 버전 1개"));
@@ -548,4 +548,83 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   await broken.cleanup();
 }
 
-console.log("operations page tests passed: status badges, overview, retire, restore, replace 3 steps, stale, production block");
+// 9) 시계열 모델(model-version.md "시계열 모델" 절): 운영 모델 표의 시계열 줄은 방법별 집계(행 판정 시도에서 셈)에 실행이 없어 상태·집계 칸을 비운다(—, "점검 필요" 아님).
+// 모델 교체: 2단계 = 학습 평가 확인(비교 평가 없음), 요청 = apply {evaluationId, expectedRevision}(추천 수락 없음). 적용 관문 사유는 지금처럼 그대로.
+{
+  const T1 = "7a1c2e3d-4b5f-4a60-9c71-8d2e3f4a5b61", T2 = "8b2d3f4e-5c60-4b71-8d82-9e3f4a5b6c72";
+  const EVAL_T = "a1a1a1a1-2222-4222-8222-222222222222";
+  const trendVersion = (id, overrides = {}) => version(id, {
+    modelKey: "trend-iforest", frame: "trend", featureSetId: null, schemaVersion: 3, displayName: id === T1 ? "V1" : "실험 1",
+    methods: [{ methodId: "ml:trend-iforest", enabled: true, status: "supported", executable: { process: false, window: false, trend: true }, executableReason: null }],
+    modelSummary: { featureCount: 6, parameters: { n_estimators: 128 }, thresholdValue: "0.58", window: { lookbackMinutes: 30, binMinutes: 1, keyCount: 12 } },
+    latestEvaluation: { evaluationId: EVAL_T, applicability: "valid", completedAt: "2026-11-28T09:40:00Z", populationCount: 120960, scoredCount: 118432, unavailableCount: 0 },
+    latestComparison: { status: "skipped", reason: "comparison_frame_unsupported:trend" },
+    applicationEligibility: { eligible: true, evaluationId: EVAL_T, reason: null }, ...overrides,
+  });
+  const trendVersions = [...versions, trendVersion(T1), trendVersion(T2, { latestEvaluation: null, applicationEligibility: { eligible: false, evaluationId: null, reason: "no_eligible_evaluation" } })];
+  const trendModel = { configVersionId: T1, modelKey: "trend-iforest", frame: "trend", displayName: "V1", activatedAtRevision: 8 };
+
+  // 운영 모델 표: 시계열 줄은 실행 0이어도 "점검 필요"가 아니다
+  operational = { ...freshState(), activeModelSet: { ...freshState().activeModelSet, revision: 8, models: [model, trendModel] } };
+  routes = baseRoutes({
+    "GET /api/configurations": () => json({ items: trendVersions, pagination: { limit: 50, hasMore: false, nextCursor: null } }),
+    "GET /api/operations/method-status": (target) => {
+      const base = report(target.searchParams.get("period"));
+      return json({ ...base, methods: [...base.methods, stat({ methodId: "ml:trend-iforest", category: "ml", modelVersionId: T1, runs: 0, succeeded: 0, enabledSince: iso(300), lastRunAt: null, elapsedP95Ms: null })] });
+    },
+  });
+  let app = await mount("/detection/operations");
+  await wait(() => app.row("ml:trend-iforest").includes("시계열 모델"), "trend slot row");
+  const trendRow = app.row("ml:trend-iforest");
+  assert.ok(trendRow.startsWith("시계열 모델Isolation Forest7a1c2e3d · V1"), trendRow);
+  assert.ok(!trendRow.includes("점검 필요") && !trendRow.includes("첫 실행 대기"), "no warning from a count that does not see trend decisions");
+  assert.ok(trendRow.includes("—") && trendRow.includes("운영에서 제외"), trendRow);
+  assert.ok(app.row("ml:iforest").includes("기한 초과 1") || app.row("ml:iforest").includes("주의"), "the row model keeps its status");
+  await app.cleanup();
+
+  // 교체: 빈 시계열 자리에 추가 운영
+  operational = freshState();
+  let body;
+  routes = baseRoutes({
+    "GET /api/configurations": () => json({ items: trendVersions, pagination: { limit: 50, hasMore: false, nextCursor: null } }),
+    [`POST /api/configurations/${T1}/applications`]: (_target, options) => {
+      body = JSON.parse(options.body);
+      return json({ revision: 8, previousRevision: 7, models: [model, trendModel], changes: [{ type: "activated", configVersionId: T1, modelKey: "trend-iforest" }], changedAt: iso(0), appliesFrom: "next_decision" });
+    },
+  });
+  app = await mount("/detection/operations/replace");
+  await wait(() => app.renderer.root.findAll((node) => node.type === "tr" && node.props["data-version"] === T1).length === 1, "trend version row");
+  const rowOf = (id) => app.renderer.root.findAll((node) => node.type === "tr" && node.props["data-version"] === id)[0];
+  assert.ok(text(rowOf(T1).children).includes("시계열 모델") && text(rowOf(T1).children).includes("추가 운영"));
+  assert.equal(rowOf(T2).props.title, "no_eligible_evaluation", "gate reason as before (row tooltip)");
+  await act(async () => app.renderer.root.findByType(RadioGroup).props.onValueChange(T1));
+  assert.ok(app.shown().includes("2. 학습 평가 확인"), "step 2 is renamed for a trend target");
+  await app.go("다음 · 학습 평가 확인");
+  await wait(() => app.shown().includes("판정한 분 수"), "trend review");
+  const review = app.shown();
+  assert.ok(review.includes("118,432분") && review.includes("판정 실패 수0분") && review.includes("30분") && review.includes("12개"), review);
+  assert.ok(review.includes("같은 틀의 운영 모델 없음(추가 운영)") && !review.includes("혼동행렬"), "no comparison evidence");
+  await app.go("다음 · 승인·요청");
+  await wait(() => app.shown().includes("학습 평가 a1a1a1a1"), "step 3 evidence");
+  assert.ok(app.shown().includes("학습 평가 결과를 확인했고 운영 적용을 승인합니다"));
+  await act(async () => app.renderer.root.findAllByType(Checkbox).find((node) => node.props.id === "replace-approve").props.onCheckedChange(true));
+  await app.click("모델 교체");
+  await wait(() => body, "apply sent");
+  assert.deepEqual(body, { operation: "apply", evaluationId: EVAL_T, expectedRevision: 7 }, "apply without accepted recommendation");
+  await app.cleanup();
+
+  // 적용 관문 거절(창 지연 허용 불일치)은 서버 코드 그대로
+  routes = baseRoutes({
+    "GET /api/configurations": () => json({ items: trendVersions, pagination: { limit: 50, hasMore: false, nextCursor: null } }),
+    [`POST /api/configurations/${T1}/applications`]: () => json({ code: "window_lateness_mismatch:ml:trend-iforest" }, 422),
+  });
+  app = await mount("/detection/operations/replace?step=3", { state: { targetVersionId: T1 } });
+  await wait(() => app.shown().includes("학습 평가 a1a1a1a1"), "step 3 directly");
+  await act(async () => app.renderer.root.findAllByType(Checkbox).find((node) => node.props.id === "replace-approve").props.onCheckedChange(true));
+  await app.click("모델 교체");
+  await wait(() => app.shown().includes("window_lateness_mismatch"), "gate refusal code shown");
+  assert.equal(app.router.state.location.pathname, "/detection/operations/replace", "stays on the replace page");
+  await app.cleanup();
+}
+
+console.log("operations page tests passed: status badges, overview, retire, restore, replace 3 steps, stale, production block, trend slot and trend apply");

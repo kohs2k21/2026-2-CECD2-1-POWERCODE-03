@@ -13,6 +13,8 @@ import { fullText } from "./period";
 import { modelKeyOf } from "./trainDraft";
 import { useCapabilities, useVersions } from "./useModels";
 import { detectionSections, frameSectionIds, sectionReturnTo } from "../detectionToc";
+import { versionWindowOf } from "@/features/trend/trendModel";
+import { trendText } from "@/features/trend/trendLabels";
 import { frameName, frameNotes, frameOfModelKey, frameText, frameTrainable, methodTrainable, methodsOfFrame, notTrainableReason, type ModelFrame } from "./modelFrames";
 
 export const TIME_BASIS_LABELS = { esb_occurred_at: "ESB 발생 시각 기준", persisted_at: "저장 시각 기준" } as const;
@@ -45,7 +47,12 @@ export const thresholdSummary = (value: string | null | undefined) => {
 const EvaluationBadge = ({ evaluation }: { evaluation: ModelVersion["latestEvaluation"] }) =>
   evaluation ? <Badge variant="success">평가 완료 · {stampText(evaluation.completedAt)}</Badge> : <Badge>평가 전</Badge>;
 
-const VersionRow = ({ version, methods, returnTo }: { version: ModelVersion; methods: CatalogMethod[] | undefined; returnTo: string }) => (
+/** 시계열 틀: 입력 변수·학습 파라미터 칸 대신 살펴볼 시간·대상 수(버전 응답 `modelSummary.window`, model-version.md "시계열 모델" 절). */
+const COLUMNS = ["버전", "모델", "상태", "운영", "입력 변수", "학습 파라미터", "판정선", "최근 평가", "생성"];
+const TREND_COLUMNS = ["버전", "모델", "상태", "운영", trendText.lookbackColumn, trendText.keyCountColumn, "판정선", "최근 평가", "생성"];
+const VersionRow = ({ version, methods, returnTo, trend = false }: { version: ModelVersion; methods: CatalogMethod[] | undefined; returnTo: string; trend?: boolean }) => {
+  const window = trend ? versionWindowOf(version) : null;
+  return (
   <TableRow className={cn(!version.executable && "text-muted-foreground")}>
     <TableCell>
       <Link className="text-link underline-offset-2 hover:underline" to={paths.detectionModel(version.id)} state={{ returnTo }}>{versionLabel(version)}</Link>
@@ -53,13 +60,23 @@ const VersionRow = ({ version, methods, returnTo }: { version: ModelVersion; met
     <TableCell>{methodName(methods, version.modelKey)}</TableCell>
     <TableCell><MethodStatus status={version.methods[0]?.status ?? DASH} /></TableCell>
     <TableCell><ActiveBadge active={version.active} /></TableCell>
+    {trend ? (
+      <>
+        <TableCell>{window?.lookbackMinutes == null ? MISSING : trendText.lookbackOption(window.lookbackMinutes)}</TableCell>
+        <TableCell>{window?.keyCount == null ? MISSING : trendText.keyCountValue(window.keyCount)}</TableCell>
+      </>
+    ) : (
+      <>
     <TableCell>{version.modelSummary?.featureCount == null ? MISSING : `${numberText(version.modelSummary.featureCount)}개`}</TableCell>
     <TableCell className="whitespace-normal">{parameterSummary(methods?.find((method) => modelKeyOf(method) === version.modelKey), version.modelSummary?.parameters)}</TableCell>
+      </>
+    )}
     <TableCell>{thresholdSummary(version.modelSummary?.thresholdValue)}</TableCell>
     <TableCell><EvaluationBadge evaluation={version.latestEvaluation} /></TableCell>
     <TableCell>{stampText(version.createdAt)}</TableCell>
   </TableRow>
-);
+  );
+};
 
 /**
  * 틀 구역(models-ui.md 틀 절): 틀마다 머리(현재 운영 · 알고리즘 수 · [새 학습]) + 그 틀의 버전 목록(자체 스크롤).
@@ -135,10 +152,10 @@ export const FrameVersionsSection = ({ frame, versions }: { frame: ModelFrame | 
         <div className="max-h-80 overflow-auto" tabIndex={0} aria-label={`${section.label} 버전 목록`}>
           <Table>
             <TableHeader>
-              <TableRow>{["버전", "모델", "상태", "운영", "입력 변수", "학습 파라미터", "판정선", "최근 평가", "생성"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow>
+              <TableRow>{(frame === "trend" ? TREND_COLUMNS : COLUMNS).map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow>
             </TableHeader>
             <TableBody>
-              {rows.map((version) => <VersionRow key={version.id} version={version} methods={catalog} returnTo={sectionReturnTo(location, section)} />)}
+              {rows.map((version) => <VersionRow key={version.id} version={version} methods={catalog} returnTo={sectionReturnTo(location, section)} trend={frame === "trend"} />)}
             </TableBody>
           </Table>
         </div>

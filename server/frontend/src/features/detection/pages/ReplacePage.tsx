@@ -23,6 +23,8 @@ import type { CatalogMethod, ModelVersion } from "@/features/detection/models/mo
 import { activeSlotOf, frameName, frameOfModelKey, frameText } from "@/features/detection/models/modelFrames";
 import { modelKeyOf } from "@/features/detection/models/trainDraft";
 import { useCapabilities, useVersions } from "@/features/detection/models/useModels";
+import { versionWindowOf } from "@/features/trend/trendModel";
+import { trendText } from "@/features/trend/trendLabels";
 import { errorCode } from "@/features/detection/rules/ruleDraft";
 import { DASH, msText, numberText, stampText } from "@/features/operations/format";
 import { useUrlStep } from "@/hooks/useUrlState";
@@ -111,13 +113,47 @@ const Evidence = ({ detail, ids, base, versions, methods }: { detail: Comparison
   );
 };
 
-const Approve = ({ disabled, onRequest, back }: { disabled: boolean; onRequest: () => void; back: ReactNode }) => {
+/** 학습 평가 수치(버전 응답 `latestEvaluation`의 key-tick 수). 없으면 —. */
+const minutesOf = (value: number | null | undefined) => (typeof value === "number" ? trendText.minutesValue(value) : DASH);
+/**
+ * 모델 교체 2단계(시계열): 비교 평가 대신 학습 평가 확인. 같은 자리의 운영 모델이 있으면 나란히(바뀐 칸 강조), 비어 있으면 선택 버전만.
+ * 비교 지표(재현율·혼동행렬)는 없다 — 비교 평가를 서버가 받지 않기 때문.
+ */
+const TrendReview = ({ ids, base, versions, methods }: { ids: string[]; base: string | null; versions: ModelVersion[]; methods: CatalogMethod[] | undefined }) => {
+  const version = (id: string) => versions.find((item) => item.id === id);
+  const head = ids.map((id) => `${id === base ? "현재" : "선택"} ${label(id, versions)}`);
+  const rows: [string, (id: string) => ReactNode][] = [
+    ["모델", (id) => methodName(methods, version(id)?.modelKey ?? null)],
+    ["생성", (id) => stampText(version(id)?.createdAt)],
+    ["학습 기간", (id) => periodText(version(id)?.trainingSelection.trainingPeriod ?? null)],
+    [trendText.windowLookback, (id) => { const w = version(id) ? versionWindowOf(version(id)!) : null; return w?.lookbackMinutes == null ? DASH : trendText.lookbackOption(w.lookbackMinutes); }],
+    [trendText.keyCountColumn, (id) => { const w = version(id) ? versionWindowOf(version(id)!) : null; return w?.keyCount == null ? DASH : trendText.keyCountValue(w.keyCount); }],
+    ["판정선", (id) => thresholdSummary(version(id)?.modelSummary?.thresholdValue)],
+    [trendText.evalScored, (id) => minutesOf(version(id)?.latestEvaluation?.scoredCount)],
+    [trendText.evalUnavailable, (id) => minutesOf(version(id)?.latestEvaluation?.unavailableCount)],
+  ];
+  return (
+    <div className="grid gap-4" data-trend-review>
+      <p className="text-sm">{trendText.replaceTrendNote}{base ? "" : " · 같은 틀의 운영 모델 없음(추가 운영)"}</p>
+      <div className="overflow-x-auto">
+        <Table aria-label={trendText.replaceTrendReview}>
+          <TableHeader><TableRow><TableHead>항목</TableHead>{head.map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+          <TableBody>
+            {rows.map(([rowLabel, read]) => <TableRow key={rowLabel}><TableCell>{rowLabel}</TableCell><Changed values={ids.map(read)} /></TableRow>)}
+          </TableBody>
+        </Table>
+      </div>
+    </div>
+  );
+};
+
+const Approve = ({ disabled, onRequest, back, approveText = "모델 차이와 평가 결과를 확인했고 교체를 승인합니다" }: { disabled: boolean; onRequest: () => void; back: ReactNode; approveText?: string }) => {
   const [checked, setChecked] = useState(false);
   return (
     <>
       <div className="flex items-start gap-2">
         <Checkbox id="replace-approve" checked={checked} onCheckedChange={(value) => setChecked(value === true)} />
-        <Label htmlFor="replace-approve">모델 차이와 평가 결과를 확인했고 교체를 승인합니다</Label>
+        <Label htmlFor="replace-approve">{approveText}</Label>
       </div>
       <p className="text-sm">실패하면 기존 모델을 유지합니다.</p>
       <div className="flex justify-between gap-2" data-actions>
@@ -173,12 +209,16 @@ export const ReplacePage = () => {
   };
   const targetUsable = target !== null && eligible(target) && frameOfModelKey(methods, target.modelKey) !== null;
   const base = target ? (slotOf(target)?.configVersionId ?? null) : null;
-  const evidence = targetUsable ? evidenceFor(comparisons.data, base, target!.id) : null;
-  const accepted = draft.accepted && draft.accepted.targetVersionId === draft.target ? draft.accepted : null;
+  // 시계열 버전은 비교 평가가 없다(서버가 접수에서 거절, model-version.md "시계열 모델" 절). 2단계 = 학습 평가 확인.
+  const trendTarget = targetUsable && frameOfModelKey(methods, target!.modelKey) === "trend";
+  const steps = trendTarget ? [STEPS[0], trendText.replaceTrendReview, STEPS[2]] : STEPS;
+  const evidence = targetUsable && !trendTarget ? evidenceFor(comparisons.data, base, target!.id) : null;
+  // 시계열 버전은 비교 추천이 없어 추천 수락을 싣지 않는다(apply·replace만).
+  const accepted = !trendTarget && draft.accepted && draft.accepted.targetVersionId === draft.target ? draft.accepted : null;
   const acceptedRec = accepted ? comparisons.data?.flatMap((detail) => detail.replacementRecommendations ?? []).find((rec) => rec.comparisonJobId === accepted.comparisonJobId && rec.modelKey === accepted.modelKey) : undefined;
   const acceptedRun = accepted ? comparisons.data?.find((detail) => detail.jobId === accepted.comparisonJobId) : undefined;
   const evaluationId = accepted ? (acceptedRec?.targetEvaluationId ?? null) : (target?.applicationEligibility?.evaluationId ?? null);
-  const maxStep = !targetUsable ? 1 : evidence ? 3 : 2;
+  const maxStep = !targetUsable ? 1 : evidence || trendTarget ? 3 : 2;
   const ready = !state.isPending && !versions.first.isPending && !comparisons.isPending;
 
   // 앞 단계가 끝나지 않은 단계 주소는 가까운 유효 단계로(navigation.md). 조회가 끝난 뒤에만 판단한다.
@@ -221,7 +261,7 @@ export const ReplacePage = () => {
   return (
     <div className="grid gap-6">
       <ScreenTitle>모델 교체</ScreenTitle>
-      <StepLinks steps={STEPS} step={step} maxStep={maxStep} hrefFor={hrefFor} />
+      <StepLinks steps={steps} step={step} maxStep={maxStep} hrefFor={hrefFor} />
       {accepted && <Alert role="status"><AlertDescription>모델 교체 추천 수락 · {(acceptedRun?.comparisonId ?? accepted.comparisonJobId).slice(0, 8)} 추천 {label(accepted.targetVersionId, items)}</AlertDescription></Alert>}
       {stale && (
         <Alert variant="destructive" role="alert" data-banner="stale">
@@ -266,12 +306,21 @@ export const ReplacePage = () => {
           )}
           {versions.cursor && <div><Button size="sm" variant="outline" disabled={versions.loading} onClick={() => void versions.loadMore()}>더 보기</Button></div>}
           <div className="flex justify-end">
-            {targetUsable ? <Button asChild><Link to={hrefFor(2)}>다음 · 비교 확인</Link></Button> : <Button disabled>다음 · 비교 확인</Button>}
+            {targetUsable ? <Button asChild><Link to={hrefFor(2)}>{trendTarget ? `다음 · ${trendText.replaceTrendReview}` : "다음 · 비교 확인"}</Link></Button> : <Button disabled>다음 · 비교 확인</Button>}
           </div>
         </SectionCard>
       )}
 
-      {step === 2 && (
+      {step === 2 && trendTarget && target && (
+        <SectionCard title={trendText.replaceTrendReview}>
+          <TrendReview ids={base ? [base, target.id] : [target.id]} base={base} versions={items} methods={methods} />
+          <div className="flex justify-between">
+            <Button asChild variant="outline"><Link to={hrefFor(1)}>이전</Link></Button>
+            <Button asChild><Link to={hrefFor(3)}>다음 · 승인·요청</Link></Button>
+          </div>
+        </SectionCard>
+      )}
+      {step === 2 && !trendTarget && (
         <SectionCard title="비교 확인">
           {!targetUsable && <p className="text-sm">버전을 먼저 선택해 주세요. <Link className="text-link underline-offset-2 hover:underline" to={hrefFor(1)}>버전 선택</Link></p>}
           {targetUsable && comparisons.isPending && <LoadingState>비교 결과 조회 중…</LoadingState>}
@@ -296,13 +345,13 @@ export const ReplacePage = () => {
         </SectionCard>
       )}
 
-      {step === 3 && target && evidence && (
+      {step === 3 && target && (evidence || trendTarget) && (
         <SectionCard title="승인·요청">
           <DescriptionList
             items={[
               { label: "현재 운영 모델", value: base ? label(base, items, active) : "없음 · 추가 운영" },
               { label: "교체할 버전", value: versionLabel(target) },
-              { label: "평가 근거", value: `${comparisonKey(evidence).slice(0, 8)} · ${ruleConditionText(evidence.ruleSet?.revision)}` },
+              { label: "평가 근거", value: evidence ? `${comparisonKey(evidence).slice(0, 8)} · ${ruleConditionText(evidence.ruleSet?.revision)}` : evaluationId ? trendText.replaceTrendEvidenceValue(evaluationId) : DASH },
               { label: "추천 수락", value: accepted ? `${(acceptedRun?.comparisonId ?? accepted.comparisonJobId).slice(0, 8)} 추천 ${label(accepted.targetVersionId, items)}` : "없음 · 직접 선택" },
               { label: "룰", value: state.data ? `바뀌지 않음 · 운영 룰 버전 ${state.data.ruleSet.revision}` : DASH },
               // 교체 버튼 근처에 평가 근거의 평가 제외 행을 보인다(예전 결과는 줄 없음).
@@ -311,7 +360,8 @@ export const ReplacePage = () => {
           />
           {!evaluationId && <p className="text-sm text-destructive-text">운영 적용 평가 없음 · {target.applicationEligibility?.reason ?? DASH}</p>}
           <Approve key={`${target.id}:${accepted?.comparisonJobId ?? ""}`} disabled={busy || !evaluationId || !state.data} onRequest={() => void submit()}
-            back={<Button asChild variant="outline"><Link to={hrefFor(2)}>이전</Link></Button>} />
+            back={<Button asChild variant="outline"><Link to={hrefFor(2)}>이전</Link></Button>}
+            approveText={trendTarget ? trendText.replaceTrendApprove : undefined} />
         </SectionCard>
       )}
     </div>

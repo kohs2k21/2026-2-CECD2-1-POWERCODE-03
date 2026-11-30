@@ -5,6 +5,7 @@ import type { CatalogMethod, ParameterRule, TimeBasis } from "./modelsApi";
 import { useDraftStore } from "@/stores/draftStore";
 import { methodTrainable } from "./modelFrames";
 import { toUtc, type Range } from "./period";
+import { lookbackOf, trendTrainBody, type TrendWindowRequirement } from "@/features/trend/trendModel";
 
 /** 새 학습 초안과 방법 카탈로그 기준 파라미터 표시·검사. 최종 판단은 서버·워커가 같은 카탈로그로 다시 한다. */
 export type PeriodDraft = {
@@ -21,6 +22,8 @@ export type TrainDraft = {
   period: PeriodDraft;
   featureSetId: string | null;
   modelKey: string | null;
+  /** 시계열 틀의 살펴볼 시간 길이(분). null = 방법 목록 기본값. 행 단위 학습은 쓰지 않는다. */
+  lookbackMinutes: number | null;
   /** 모델별 입력칸 값(문자열 그대로). */
   params: Record<string, Record<string, string>>;
   /** 이 초안으로 접수한 작업. 작업 성공 전까지 초안과 함께 보관해 나갔다 와도 이어 본다. */
@@ -40,6 +43,7 @@ export const freshDraft = (): TrainDraft => ({
   period: { fromDate: "", toDate: "", query: null, view: null, excluded: [], pending: null },
   featureSetId: null,
   modelKey: null,
+  lookbackMinutes: null,
   params: {},
   jobId: null,
   jobKey: null,
@@ -49,8 +53,8 @@ export const freshDraft = (): TrainDraft => ({
   requestError: null,
 });
 /** 사용자가 입력한 내용(표시 범위·접수 기록 제외). */
-export const draftFingerprint = ({ period, featureSetId, modelKey, params }: TrainDraft) =>
-  JSON.stringify([period.fromDate, period.toDate, period.query, period.excluded, featureSetId, modelKey, params]);
+export const draftFingerprint = ({ period, featureSetId, modelKey, params, lookbackMinutes }: TrainDraft) =>
+  JSON.stringify([period.fromDate, period.toDate, period.query, period.excluded, featureSetId, modelKey, params, ...(lookbackMinutes === null || lookbackMinutes === undefined ? [] : [lookbackMinutes])]);
 
 /**
  * 초안의 유일한 저장소는 `draftStore`다. 화면 인스턴스가 값을 따로 들고 있으면 응답을 받은 옛 인스턴스와 복귀한 화면이 어긋난다.
@@ -75,8 +79,8 @@ export const jobBlocksRequest = (jobId: string | null, job: { data?: PipelineJob
   if (job.isError) return !(job.error instanceof HttpError && (job.error.status === 404 || job.error.status === 400));
   return true;
 };
-export const draftDirty = ({ period, featureSetId, modelKey, params }: TrainDraft) =>
-  Boolean(period.fromDate || period.toDate || period.query || featureSetId || modelKey || Object.keys(params).length);
+export const draftDirty = ({ period, featureSetId, modelKey, params, lookbackMinutes }: TrainDraft) =>
+  Boolean(period.fromDate || period.toDate || period.query || featureSetId || modelKey || lookbackMinutes || Object.keys(params).length);
 
 export const modelKeyOf = (method: Pick<CatalogMethod, "methodId">) => method.methodId.slice(method.methodId.indexOf(":") + 1);
 /** 실행 가능한 첫 모델이 기본 선택이다. 선택값이 실행 불가가 되면 쓰지 않는다. */
@@ -163,6 +167,27 @@ export const trainRequest = ({ sourceId, draft, method, timeBasis }: { sourceId:
     ...(timeBasis === "persisted_at" ? {} : { timeBasis }),
     ...(draft.period.excluded.length ? { excludedIntervals: draft.period.excluded.map(([start, end]) => ({ from: toUtc(start), until: toUtc(end) })) } : {}),
   };
+};
+
+/**
+ * 시계열 틀 학습 요청(model-version.md "시계열 모델" 절): 입력 변수(`featureSetId`) 없이 본문 최상위 `windowSpec{lookbackMinutes}`.
+ * 파라미터는 방법 목록 기본값을 읽기 전용으로 보이므로 보내지 않는다(서버가 기본값으로 채운다). 기간·시각 기준·제외 구간은 행 단위와 같다.
+ */
+export const trendTrainRequest = ({ sourceId, draft, method, window, timeBasis }: { sourceId: string; draft: TrainDraft; method: CatalogMethod; window: TrendWindowRequirement; timeBasis: TimeBasis }) => {
+  const [from, until] = draft.period.query!;
+  return trendTrainBody({
+    sourceId, from: toUtc(from), until: toUtc(until), modelKey: modelKeyOf(method), lookbackMinutes: lookbackOf(window, draft.lookbackMinutes),
+    timeBasis: timeBasis === "persisted_at" ? undefined : timeBasis,
+    excludedIntervals: draft.period.excluded.map(([start, end]) => ({ from: toUtc(start), until: toUtc(end) })),
+  });
+};
+/** 시계열 틀 준비 검사: 기간·제외 구간·실행 가능한 모델만(입력 변수 없음). */
+export const trendReadinessIssues = ({ draft, method, exclusionSupported }: { draft: TrainDraft; method: CatalogMethod | null; exclusionSupported: boolean }) => {
+  const issues: string[] = [];
+  if (!draft.period.query) issues.push("학습 기간 조회 필요");
+  if (draft.period.excluded.length > 0 && !exclusionSupported) issues.push(`제외 구간: ${EXCLUSION_UNSUPPORTED}`);
+  if (!method) issues.push("실행 가능한 모델 없음");
+  return issues;
 };
 
 /** 준비 검사(와이어프레임): 요청을 막는 항목. */

@@ -54,12 +54,6 @@ export const frameOfMethod = (method: Pick<CatalogMethod, "frame"> | undefined |
  * 교체/추가 판단과 복원 미리보기가 쓴다. 표의 자리 묶음 표시는 카탈로그 틀(frameOfModelKey)이다(정상 데이터에서는 둘이 같다).
  */
 export const activeSlotOf = (model: { frame?: string | null }) => model.frame ?? "row";
-/**
- * 시계열 틀 학습 흐름이 화면에 준비됐는가. 지금 학습 흐름(기간·피처셋·모델)은 행 단위 전용이라 시계열 [새 학습]을 열면 `featureSetId`를 보내
- * 서버가 400으로 거절한다. false인 동안 학습 가능한 시계열 방법(카탈로그 `executable.trend`)은 틀 방법 목록에서 빼서 시계열 구역 글자를 지금과
- * 같게 두고 [새 학습]을 열지 않는다. 시계열 학습 흐름을 만드는 변경(WebUI)이 이 상수를 지운다.
- */
-export const TREND_TRAIN_FLOW_READY = false as boolean;
 type FrameExecutable = Pick<CatalogMethod, "frame"> & { executable: CatalogMethod["executable"] & { trend?: boolean } };
 /**
  * 학습할 수 있는(서버에서 실행 가능한) 방법인가 — 화면의 유일한 판단(구역 `학습 가능 m개`·[새 학습]·3단계 선택 가능·기본 선택이 모두 이것을 쓴다).
@@ -67,17 +61,16 @@ type FrameExecutable = Pick<CatalogMethod, "frame"> & { executable: CatalogMetho
  */
 export const methodTrainable = (method: FrameExecutable) =>
   frameOfMethod(method) === "trend" ? method.executable.trend === true : method.executable.process;
-const closedTrendMethod = (method: CatalogMethod) => !TREND_TRAIN_FLOW_READY && frameOfMethod(method) === "trend" && methodTrainable(method);
-/** 그 틀의 방법 목록. 시계열 학습 흐름이 준비되기 전(TREND_TRAIN_FLOW_READY)에는 학습 가능한 시계열 방법을 빼고 돌려준다. */
+/** 그 틀의 방법 목록(카탈로그 `frame`). */
 export const methodsOfFrame = (methods: CatalogMethod[] | undefined, frame: ModelFrame) =>
-  (methods ?? []).filter((method) => frameOfMethod(method) === frame && !closedTrendMethod(method));
+  (methods ?? []).filter((method) => frameOfMethod(method) === frame);
 const keyOf = (method: Pick<CatalogMethod, "methodId">) => method.methodId.slice(method.methodId.indexOf(":") + 1);
 export const frameOfModelKey = (methods: CatalogMethod[] | undefined, modelKey: string | null | undefined) =>
   modelKey ? frameOfMethod(methods?.find((method) => keyOf(method) === modelKey)) : null;
-/** 학습할 수 있는 알고리즘이 있는 틀인가. 시계열 학습 흐름이 준비되기 전에는 시계열 방법을 세지 않는다. */
-export const frameTrainable = (methods: CatalogMethod[]) => methods.some((method) => methodTrainable(method) && !closedTrendMethod(method));
-/** 학습 불가 사유: 카탈로그 `executableReason` 코드 그대로(없으면 상태). */
-export const notTrainableReason = (method: CatalogMethod) => method.executableReason?.process ?? method.status;
+/** 학습할 수 있는 알고리즘이 있는 틀인가. */
+export const frameTrainable = (methods: CatalogMethod[]) => methods.some(methodTrainable);
+/** 학습 불가 사유: 카탈로그 `executableReason` 코드 그대로(시계열 방법은 `trend` 키가 있으면 그것, 없으면 `process`, 그것도 없으면 상태). */
+export const notTrainableReason = (method: CatalogMethod) => (frameOfMethod(method) === "trend" ? method.executableReason?.trend : undefined) ?? method.executableReason?.process ?? method.status;
 /** 모델 이름표 `행 단위 모델 · Isolation Forest`(틀 이름 · 알고리즘 표시 이름). 틀이나 이름을 모르면 null(호출부가 지금 표시를 유지). */
 export const modelLabelText = (frame: ModelFrame | null | undefined, methodName: string | null | undefined, frames?: CatalogFrames | null) =>
   frame && methodName ? `${frameName(frame, frames)} · ${methodName}` : null;

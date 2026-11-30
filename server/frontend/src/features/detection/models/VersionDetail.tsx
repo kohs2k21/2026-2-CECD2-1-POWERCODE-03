@@ -18,6 +18,10 @@ import { fullText } from "./period";
 import { parameterLabel } from "./trainDraft";
 import { useCapabilities, useTrainJob } from "./useModels";
 import { ActiveBadge, MethodStatus, methodName, periodText, versionLabel } from "./VersionList";
+import { frameOfModelKey } from "./modelFrames";
+import { comparisonBlockedReason, trendWindowOf, versionWindowOf } from "@/features/trend/trendModel";
+import { trendText } from "@/features/trend/trendLabels";
+import { TrendFixedValues } from "@/features/trend/TrendTrainSteps";
 
 const Mono = ({ children }: { children: string }) => <span className="font-mono text-xs break-all">{children}</span>;
 
@@ -97,8 +101,11 @@ const ReplaceAction = ({ version }: { version: ModelVersionDetail }) => {
  * 와이어프레임 '+ 새 비교 평가': 평가 결과 새 비교 평가 1단계로 가며 이 버전을 비교 모델로 미리 고른다. 모델 교체 화면과 같은 state `compareVersionId`를
  * 새 비교 평가 영역이 받아 비교 평가 초안(compareDraft.ts `writeCompareDraft`)에 넣는다. 비교 모델로 고를 수 있는 버전(실행 가능·운영 중 아님)일 때만 누를 수 있다.
  */
-const CompareAction = ({ version }: { version: ModelVersionDetail }) =>
-  version.executable && !version.active
+const CompareAction = ({ version, blocked }: { version: ModelVersionDetail; blocked: string | null }) =>
+  // 시계열 버전은 비교 평가를 서버가 접수하지 않는다(`latestComparison.reason = comparison_frame_unsupported:trend`) — 버튼을 막고 이유를 옆에 적는다(코드는 툴팁).
+  blocked
+    ? <span className="flex items-center gap-2" data-compare-blocked={blocked}><Button size="sm" variant="outline" disabled title={blocked}>+ 새 비교 평가</Button><span className="text-xs text-muted-foreground" title={blocked}>{trendText.compareBlocked}</span></span>
+    : version.executable && !version.active
     ? <Button asChild size="sm" variant="outline"><Link to={`${paths.detectionEvaluations}?step=1`} state={{ compareVersionId: version.id }}>+ 새 비교 평가</Link></Button>
     : <Button size="sm" variant="outline" disabled>+ 새 비교 평가</Button>;
 
@@ -113,6 +120,12 @@ const VersionBody = ({ version }: { version: ModelVersionDetail }) => {
   const selection = version.trainingSelection;
   const excluded = model?.trainingSettings?.excludedIntervals ?? [];
   const features = model?.trainingSettings?.featureNames ?? [];
+  const trend = frameOfModelKey(capabilities.data?.methodCatalog.methods, version.modelKey) === "trend";
+  const window = trend ? versionWindowOf(version) : null;
+  // 정해진 값(묶는 기준·늦게 온 기록 기다림)은 방법 목록의 창 규격.
+  const catalogWindow = trend ? trendWindowOf(capabilities.data?.methodCatalog.methods.find((item) => item.methodId === method?.methodId)) : null;
+  const evaluation = version.latestEvaluation;
+  const minutes = (value: number | null | undefined) => (typeof value === "number" ? trendText.minutesValue(value) : DASH);
   const hash = (key: "modelHash" | "fitHash") => {
     if (job.isError) return `조회 실패 · ${errorCode(job.error)}`;
     const value = manifest?.[key];
@@ -120,7 +133,7 @@ const VersionBody = ({ version }: { version: ModelVersionDetail }) => {
   };
   return (
     <>
-      <SectionCard title={`버전 ${versionLabel(version)}`} action={version.modelKey ? <><ReplaceAction version={version} /><CompareAction version={version} /></> : undefined}>
+      <SectionCard title={`버전 ${versionLabel(version)}`} action={version.modelKey ? <><ReplaceAction version={version} /><CompareAction version={version} blocked={trend ? (comparisonBlockedReason(version) ?? "comparison_frame_unsupported:trend") : comparisonBlockedReason(version)} /></> : undefined}>
         <DescriptionList
           items={[
             { label: "모델", value: `${methodName(capabilities.data?.methodCatalog.methods, version.modelKey)}${method ? ` · ${method.methodId}` : ""}` },
@@ -149,9 +162,37 @@ const VersionBody = ({ version }: { version: ModelVersionDetail }) => {
           </ul>
         )}
       </SectionCard>
+      {trend ? (
+        <>
+          {/* 시계열 버전은 입력 변수 대신 살펴볼 시간 창(버전 응답 modelSummary.window)과 학습 평가(latestEvaluation의 대상·판정·실패 key-tick 수). */}
+          <SectionCard title={trendText.windowCard} headingLevel={3}>
+            <DescriptionList
+              items={[
+                { label: trendText.windowLookback, value: window?.lookbackMinutes == null ? DASH : trendText.lookbackOption(window.lookbackMinutes) },
+                { label: trendText.windowBin, value: window?.binMinutes == null ? DASH : trendText.lookbackOption(window.binMinutes) },
+                { label: trendText.windowKeys, value: window?.keyCount == null ? DASH : trendText.keyCountValue(window.keyCount) },
+              ]}
+            />
+            {catalogWindow && <TrendFixedValues window={catalogWindow} />}
+          </SectionCard>
+          <SectionCard title={trendText.evalCard} description={trendText.evalNote} headingLevel={3}>
+            {evaluation ? (
+              <DescriptionList
+                items={[
+                  { label: trendText.evalPopulation, value: minutes(evaluation.populationCount) },
+                  { label: trendText.evalScored, value: minutes(evaluation.scoredCount) },
+                  { label: trendText.evalUnavailable, value: minutes(evaluation.unavailableCount) },
+                  { label: "운영 적용", value: version.applicationEligibility?.eligible ? "가능" : (version.applicationEligibility?.reason ?? DASH) },
+                ]}
+              />
+            ) : <p className="text-sm text-muted-foreground">{trendText.evalNone}</p>}
+          </SectionCard>
+        </>
+      ) : (
       <SectionCard title={`입력 변수 ${features.length}개`} headingLevel={3}>
         {features.length > 0 ? <p className="text-sm break-words">{features.join(", ")}</p> : <p className="text-sm text-muted-foreground">입력 변수 기록이 없습니다.</p>}
       </SectionCard>
+      )}
       <ParametersCard parameters={method?.parameters ?? null} />
       <SectionCard title="산출물" headingLevel={3}>
         <DescriptionList
@@ -165,7 +206,7 @@ const VersionBody = ({ version }: { version: ModelVersionDetail }) => {
           ]}
         />
       </SectionCard>
-      <EvaluationHistoryCard versionId={version.id} />
+      {!trend && <EvaluationHistoryCard versionId={version.id} />}
     </>
   );
 };

@@ -17,17 +17,72 @@ function route(handler: (req: AuthenticatedRequest, res: Response) => Promise<vo
   };
 }
 
+/**
+ * 시계열 구간 이벤트 읽기(연결마다 하나): 연결 시점의 최대 구간 id 다음부터 id 순으로 읽는다(Detector가 advisory lock(81744,0) 아래에서 써서 id 순서 = 커밋 순서,
+ * trend-decision.md 12절). 방어로 최근 60초 안에 열린 구간을 함께 다시 읽되, 이미 보낸 id는 SQL에서 빼고 읽는다(번호는 앞인데 늦게 보인 행만 새로 나온다 —
+ * 겹친 행이 쪽 상한을 채워 새 행이 밀리는 일 없음). 판정 이벤트(0.25초)와 달리 1초에 한 번만 읽는다(구간은 분 단위로 열린다).
+ * 색인: id 조건 = PK 범위, opened_at 조건 = run_trend_episodes_recent_idx(opened_at DESC, id DESC) 범위(now()는 문장 안에서 고정이라 색인 조건이 된다).
+ * 보낸 id 기억: 겹쳐 읽기 범위(본 가장 늦은 opened_at − 120초)보다 오래된 것은 지우고, 그래도 TREND_EVENT_SENT_MAX를 넘으면 오래된 것부터 지운다.
+ */
+const TREND_EVENT_OVERLAP_SEC = 60;
+const TREND_EVENT_PAGE = 100;
+const TREND_EVENT_INTERVAL_MS = 1_000;
+const TREND_EVENT_SENT_MAX = 5_000;
+export async function trendEventReader(db: { query: (sql: string, values?: unknown[]) => Promise<{ rows: any[] }> } = getDatabasePool(),
+  clock: () => number = Date.now) {
+  const { rows: [{ top }] } = await db.query('SELECT coalesce(max(id),0)::text AS top FROM run_trend_episodes');
+  let after = BigInt(top);
+  let lastReadAt = -Infinity;
+  /** 보낸 id → opened_at(epoch ms). Map은 넣은 순서를 지킨다. */
+  const sent = new Map<string, number>();
+  let latestOpenedAt = -Infinity;
+  return async () => {
+    const now = clock();
+    if (now - lastReadAt < TREND_EVENT_INTERVAL_MS) return [];
+    lastReadAt = now;
+    const { rows } = await db.query(`SELECT t.id::text AS "episodeId",t.source_id AS "sourceId",t.adapter_type AS "adapterType",t.process_id AS "processId",
+        to_char(t.opened_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "openedAt"
+      FROM run_trend_episodes t
+      WHERE (t.id>$1::bigint OR t.opened_at>=now()-make_interval(secs=>$2::integer)) AND NOT (t.id=ANY($3::bigint[]))
+      ORDER BY t.id LIMIT ${TREND_EVENT_PAGE}`, [after.toString(), TREND_EVENT_OVERLAP_SEC, [...sent.keys()]]);
+    for (const row of rows) {
+      const openedAt = Date.parse(row.openedAt);
+      sent.set(row.episodeId, openedAt);
+      if (openedAt > latestOpenedAt) latestOpenedAt = openedAt;
+      if (BigInt(row.episodeId) > after) after = BigInt(row.episodeId);
+    }
+    for (const [id, openedAt] of sent) if (openedAt < latestOpenedAt - 2 * TREND_EVENT_OVERLAP_SEC * 1000) sent.delete(id);
+    for (const id of sent.keys()) {
+      if (sent.size <= TREND_EVENT_SENT_MAX) break;
+      sent.delete(id);
+    }
+    return rows.map((row) => ({ event: 'trend', data: { episodeId: row.episodeId, sourceId: row.sourceId, adapterType: row.adapterType,
+      processId: row.processId, openedAt: row.openedAt } }));
+  };
+}
+
+/** `include` 질의: 없음 = 둘 다 끔, `interims`·`trend`를 쉼표로(각 1번, 빈 칸·다른 값·여러 번 준 질의는 null = 400 invalid_event_include). */
+export function parseEventInclude(include: unknown): { interims: boolean; trend: boolean } | null {
+  if (include === undefined) return { interims: false, trend: false };
+  if (typeof include !== 'string') return null;
+  const parts = include.split(',');
+  if (parts.some((part) => part !== 'interims' && part !== 'trend') || new Set(parts).size !== parts.length) return null;
+  return { interims: parts.includes('interims'), trend: parts.includes('trend') };
+}
+
 router.get('/events', route(async (req, res) => {
   const cursor = req.headers['last-event-id'] ?? req.query.after ?? '0';
   if (typeof cursor !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(cursor) || BigInt(cursor) > 9223372036854775807n) {
     res.status(400).json({code:'invalid_event_cursor'});return;
   }
   // include=interims: 중간 판정 기록 이벤트(012 event_kind first_anomaly·evidence_added·superseded·no_final)도 `event: interim`으로 보낸다.
-  // 없으면 기존과 같이 최종 판정 이벤트(`event: decision`)만 보낸다(기존 소비자 호환). 커서는 두 경우 모두 run_decision_events 순번 하나.
-  const include = req.query.include;
-  if (include !== undefined && include !== 'interims') { res.status(400).json({code:'invalid_event_include'});return; }
-  const interims = include === 'interims';
-  // 0.25초 주기로 읽고, 한 번에 LIMIT(pageSize)건이 꽉 차면 같은 주기 안에서 커서를 이어 다시 읽는다(주기당 상한 있음).
+  // include=trend(또는 interims,trend): 새 시계열 이상 구간(035)을 `event: trend`로 보낸다(id 줄 없음, trend-decision.md 12절).
+  // 없으면 기존과 같이 최종 판정 이벤트(`event: decision`)만 보낸다(기존 소비자 호환). 커서는 어느 경우든 run_decision_events 순번 하나.
+  const include = parseEventInclude(req.query.include);
+  if (!include) { res.status(400).json({code:'invalid_event_include'});return; }
+  const interims = include.interims;
+  const trend = include.trend ? await trendEventReader() : undefined;
+  // 판정 이벤트는 0.25초 주기로 읽고, 한 번에 LIMIT(pageSize)건이 꽉 차면 같은 주기 안에서 커서를 이어 다시 읽는다(주기당 상한 있음).
   await streamDecisionEvents(res, {
     after: cursor,
     pageSize: DECISION_STREAM_PAGE_SIZE,
@@ -38,6 +93,7 @@ router.get('/events', route(async (req, res) => {
       return !!user && user.userType === req.user!.userType && user.email === req.user!.email;
     },
     eventName: (event) => event.eventKind === 'final' ? 'decision' : 'interim',
+    readExtra: trend,
     readEvents: async (after) => {
       const result = await getDatabasePool().query(`SELECT e.id::text AS "eventId",e.event_kind AS "eventKind",d.id,d.status,
           d.config_version_id AS "configVersionId",d.rule_status AS "ruleStatus",d.ml_status AS "mlStatus",

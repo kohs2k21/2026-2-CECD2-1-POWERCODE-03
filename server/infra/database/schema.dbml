@@ -1631,6 +1631,7 @@ Table ops_email_deliveries {
 }
 
 // 035_trend_decisions. Trend (time-series frame) decisions, contracts/trend-decision.md. Detector writes, API reads; trend notification read marks API only.
+// 036_trend_decision_time_index adds run_trend_decisions_model_decided_idx (index only).
 Table run_trend_episodes {
   id bigint [pk, increment]
   source_id uuid [not null]
@@ -1680,6 +1681,7 @@ Table run_trend_decisions {
   indexes {
     (source_id, adapter_type, process_id, tick_at) [unique, name: 'run_trend_decisions_key']
     (episode_id) [name: 'run_trend_decisions_episode_idx', note: 'partial: WHERE episode_id IS NOT NULL']
+    (model_version_id, decided_at) [name: 'run_trend_decisions_model_decided_idx', note: '036; API 운영 상태 집계(모델 버전 + 최근 1시간·24시간)']
   }
   Note: '035. 키 × 1분 tick 판정 1행, 창 [tick_at − lookback_minutes분, tick_at). frame trend, status succeeded|not_ready|failed. not_ready cause coverage_unknown|new_key|insufficient_history|insufficient_traffic, failed cause frame_mismatch|failure(+ failure_code artifact_invalid|invalid_score|exception). anomalous·score·threshold·direction은 succeeded만, code(카탈로그 resultCode)·episode_id는 이상 tick만. evidence 객체 16KB 이하. 런타임 역할은 INSERT만(과거 판정 불변).'
 }

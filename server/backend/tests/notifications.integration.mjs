@@ -156,7 +156,7 @@ try {
   };
   const list = (query = 'view=all&limit=50', token = user) => ok('GET', `/api/notifications?${query}`, token);
   /** 목록(전체 보기, 한 쪽에 다 들어가는 크기)의 종류별 미확인 수 — 배지 unreadByType과 비교한다. */
-  const unreadTypes = (body) => Object.fromEntries(['decision', 'incident', 'protocol', 'job'].map((type) => [type, body.items.filter((item) => item.unread && item.type === type).length]));
+  const unreadTypes = (body) => Object.fromEntries(['decision', 'incident', 'protocol', 'job', 'trend'].map((type) => [type, body.items.filter((item) => item.unread && item.type === type).length]));
   const byKey = (body) => Object.fromEntries(body.items.map((item) => [item.key, item]));
 
   // 3) 인증·형식 오류.
@@ -204,7 +204,7 @@ try {
 
   // 4) 설정: 기본값 → 저장 → 다시 읽기, 계정 분리.
   const defaults = await ok('GET', '/api/me/settings');
-  assert.deepEqual(defaults, { notifications: { decisionBasis: 'interim', minRiskLevel: 'info', includeUnrated: true, windowDays: 7, includeJobs: true, isDefault: true, updatedAt: null },
+  assert.deepEqual(defaults, { notifications: { decisionBasis: 'interim', minRiskLevel: 'info', includeUnrated: true, windowDays: 7, includeJobs: true, includeTrend: true, isDefault: true, updatedAt: null },
     widgetLayout: { layout: null, updatedAt: null } });
   const layout = { version: 2, items: [{ i: 'flow', x: 0, y: 0, w: 2, h: 3 }, { i: 'storage', x: 2, y: 0, w: 2, h: 2 }] };
   const savedLayout = await ok('PUT', '/api/me/settings', admin, { widgetLayout: layout });
@@ -230,10 +230,10 @@ try {
   assert.equal(all.total, 6);
   assert.equal(all.unreadCount, 6);
   const typed = await ok('GET', '/api/notifications/unread-count');
-  assert.deepEqual([typed.unreadCount, typed.unreadByType], [6, { decision: 5, incident: 1, protocol: 0, job: 0 }], 'badge per-type counts: 5 unbundled decisions + 1 incident flow');
+  assert.deepEqual([typed.unreadCount, typed.unreadByType], [6, { decision: 5, incident: 1, protocol: 0, job: 0, trend: 0 }], 'badge per-type counts: 5 unbundled decisions + 1 incident flow');
   assert.equal(all.readThrough, '0');
   assert.deepEqual([all.window.truncated, all.window.truncatedBy, all.window.days, all.window.fromSeq], [false, null, 7, '1']);
-  assert.deepEqual(all.settings, { decisionBasis: 'interim', minRiskLevel: 'info', includeUnrated: true, windowDays: 7, includeJobs: true });
+  assert.deepEqual(all.settings, { decisionBasis: 'interim', minRiskLevel: 'info', includeUnrated: true, windowDays: 7, includeJobs: true, includeTrend: true });
   assert.equal(all.latestJobAt, null, 'no job notifications for a user account');
   const raisedEvents = await interimSeqs(J.raised.id);
   const raised = items[`job:${J.raised.id}`];
@@ -279,7 +279,7 @@ try {
   assert.equal((await pool.query('SELECT read_seq::text AS n FROM ops_user_notification_reads WHERE item_key=$1', [raised.key])).rows[0].n, raised.seq,
     'item read sequence is capped at the item notification sequence');
   assert.deepEqual([one.unreadCount, one.readThrough], [5, '0']);
-  assert.deepEqual(one.unreadByType, { decision: 4, incident: 1, protocol: 0, job: 0 }, 'read response carries per-type counts');
+  assert.deepEqual(one.unreadByType, { decision: 4, incident: 1, protocol: 0, job: 0, trend: 0 }, 'read response carries per-type counts');
   const unreadView = await list('view=unread&limit=50');
   assert.equal(unreadView.items.some((item) => item.key === raised.key), false);
   assert.equal(unreadView.total, 5);
@@ -287,7 +287,7 @@ try {
   assert.equal((await ok('GET', '/api/notifications/unread-count', admin)).unreadCount, 6, 'read state is per account');
   const allRead = await ok('POST', '/api/notifications/read', user, { through: all.latestSeq });
   assert.deepEqual([allRead.unreadCount, allRead.readThrough], [0, all.latestSeq]);
-  assert.deepEqual(allRead.unreadByType, { decision: 0, incident: 0, protocol: 0, job: 0 });
+  assert.deepEqual(allRead.unreadByType, { decision: 0, incident: 0, protocol: 0, job: 0, trend: 0 });
   assert.equal(Number((await pool.query('SELECT count(*) AS n FROM ops_user_notification_reads')).rows[0].n), 0, 'read marks at or below the cursor are pruned');
   const back = await ok('POST', '/api/notifications/read', user, { through: '1' });
   assert.equal(back.readThrough, all.latestSeq, 'read cursor never moves back');
@@ -543,7 +543,7 @@ try {
 
   // 14) 작업 알림(028, contracts/notifications.md "작업 알림" 절): v03 training 큐 train·compare가 succeeded·failed로 끝난 것만, 관리자 ∧ includeJobs,
   //     기간 = 종료 시각, 읽음 = 종료 시각 기준(모두 읽음은 latestJobAt을 jobsThrough로). 합성 작업 행(시험 전용 값).
-  const jobSettings = (over = {}) => ({ decisionBasis: 'interim', minRiskLevel: 'info', includeUnrated: true, windowDays: 7, includeJobs: true, ...over });
+  const jobSettings = (over = {}) => ({ decisionBasis: 'interim', minRiskLevel: 'info', includeUnrated: true, windowDays: 7, includeJobs: true, includeTrend: true, ...over });
   await ok('PUT', '/api/me/settings', admin, { notifications: jobSettings() });
   const adminActor = adminId;
   const jobRow = async (kind, { status, errorCode = null, summary = null, version = null, finishedAgo = null }) => {

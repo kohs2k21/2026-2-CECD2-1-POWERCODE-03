@@ -13,6 +13,7 @@ import {
   addFeedback, changeWorkflow, editFeedback, listFeedback, markRead, type FeedbackKind, type FeedbackOutcome, type WorkflowState,
 } from '../services/analysisWorkflow.js';
 import { registerIncidentRoutes } from './incidentRoutes.js';
+import { registerTrendRoutes } from './trendRoutes.js';
 
 /**
  * 이상 분석 API(analysis-ui.md).
@@ -200,6 +201,8 @@ export function createAnalysisRouter(database: () => Pool = getDatabasePool, use
 
   // 사건 보기(층 C, contracts/incidents-ui.md): 읽기만, 같은 인증·오류 처리.
   registerIncidentRoutes(router, database);
+  // 시계열 이상 구간·판정 상세의 같은 시간 구간 결과(contracts/trend-decision.md): 읽기만, 같은 인증·오류 처리.
+  registerTrendRoutes(router, database);
 
   router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (error instanceof AnalysisRequestError) { res.status(error.status).json({ code: error.code }); return; }

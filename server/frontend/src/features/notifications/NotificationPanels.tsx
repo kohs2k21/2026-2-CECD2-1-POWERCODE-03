@@ -13,8 +13,9 @@ import { useKeepProtocolAlert, useMarkNotificationsRead, useNotificationPage, us
 import { ConfirmDialog } from "@/features/detection/rules/RuleDialogs";
 import { NotificationConnectionStatus } from "./NotificationLiveFeedback";
 
-/** 항목 상세 주소: 판정 → 이상 분석 판정 상세(판정 ID 또는 최종 전 작업 ID), 사건 → 사건 상세(흐름 첫 사건 ID), 프로토콜 → 최근 판정 상세, 작업 → 작업 상세. */
+/** 항목 상세 주소: 판정 → 이상 분석 판정 상세(판정 ID 또는 최종 전 작업 ID), 사건 → 사건 상세(흐름 첫 사건 ID), 프로토콜 → 최근 판정 상세, 작업 → 작업 상세, 시계열 → 구간 상세. */
 export const notificationHref = (item: NotificationItem) =>
+  item.type === "trend" ? paths.analysisTrend(item.trend.episodeId) :
   item.type === "decision" ? paths.analysisDecision(item.decision.detailId)
     : item.type === "incident" ? paths.analysisIncident(item.incident.id)
       : item.type === "job" ? paths.detectionJob(item.job.id) : paths.analysisDecision(item.protocol.decisionId);

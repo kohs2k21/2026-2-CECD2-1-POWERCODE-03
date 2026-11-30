@@ -113,7 +113,12 @@ const Evidence = ({ detail, ids, base, versions, methods }: { detail: Comparison
   );
 };
 
-/** 학습 평가 수치(버전 응답 `latestEvaluation`의 key-tick 수). 없으면 —. */
+/**
+ * 학습 평가 수치(버전 응답 `latestEvaluation`의 key-tick 수). 요청에 쓰는 평가(`applicationEligibility.evaluationId`)와 같은 평가일 때만 보이고,
+ * 다르면(더 뒤의 다른 평가가 있음) 그 평가의 수치를 응답에서 얻을 수 없어 —로 둔다.
+ */
+const gateEvaluation = (version: ModelVersion | undefined) =>
+  version?.latestEvaluation && version.latestEvaluation.evaluationId === version.applicationEligibility?.evaluationId ? version.latestEvaluation : null;
 const minutesOf = (value: number | null | undefined) => (typeof value === "number" ? trendText.minutesValue(value) : DASH);
 /**
  * 모델 교체 2단계(시계열): 비교 평가 대신 학습 평가 확인. 같은 자리의 운영 모델이 있으면 나란히(바뀐 칸 강조), 비어 있으면 선택 버전만.
@@ -129,8 +134,8 @@ const TrendReview = ({ ids, base, versions, methods }: { ids: string[]; base: st
     [trendText.windowLookback, (id) => { const w = version(id) ? versionWindowOf(version(id)!) : null; return w?.lookbackMinutes == null ? DASH : trendText.lookbackOption(w.lookbackMinutes); }],
     [trendText.keyCountColumn, (id) => { const w = version(id) ? versionWindowOf(version(id)!) : null; return w?.keyCount == null ? DASH : trendText.keyCountValue(w.keyCount); }],
     ["판정선", (id) => thresholdSummary(version(id)?.modelSummary?.thresholdValue)],
-    [trendText.evalScored, (id) => minutesOf(version(id)?.latestEvaluation?.scoredCount)],
-    [trendText.evalUnavailable, (id) => minutesOf(version(id)?.latestEvaluation?.unavailableCount)],
+    [trendText.evalScored, (id) => minutesOf(gateEvaluation(version(id))?.scoredCount)],
+    [trendText.evalUnavailable, (id) => minutesOf(gateEvaluation(version(id))?.unavailableCount)],
   ];
   return (
     <div className="grid gap-4" data-trend-review>

@@ -45,6 +45,7 @@ import { FeedbackEditDialog, WorkflowActions } from "./DecisionWorkflow";
 import { labelOfModelKey, type ModelLabel } from "@/features/detection/models/modelFrames";
 import { MethodResults } from "./MethodResults";
 import { ProcessFlowCard } from "./ProcessFlowCard";
+import { DecisionTrendCard } from "@/features/trend/DecisionTrendCard";
 
 const severityLabels: Record<string, string> = { critical: "위험", warning: "주의", info: "참고" };
 const run = (status: string | null) => (status ? (runLabels[status] ?? status) : DASH);
@@ -398,6 +399,8 @@ export const DecisionDetailView = ({
               </div>
             );
           })()}
+          {/* 같은 시간 구간의 시계열 결과(사용자 11/30 안A): Process Flow 묶음 바로 아래 별도 카드. 최종 판정만(그 행의 분이 정해진 뒤). */}
+          {detail.kind === "final" && <DecisionTrendCard key={`trend-${detail.id}`} decisionId={detail.id} />}
           <SectionCard title="판정 기록" headingLevel={2}>
             {isAdmin && feedback.isError && (
               <ErrorState title={analysisErrorTitle(feedback.error, "조사·조치 기록")} onRetry={() => void feedback.refetch()} />

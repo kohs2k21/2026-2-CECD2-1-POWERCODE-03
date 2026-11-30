@@ -1930,6 +1930,11 @@ const closedTrendCatalog = { ...catalog, methods: catalog.methods.map((method) =
   const held = heldPost();
   const app = await mount("/detection/models?frame=trend&step=1");
   await queryPeriod(app);
+  // 1단계 요약: 시계열은 상태 구분 없이 전체 건수(행 단위의 `상태 S` 문장이 아님).
+  await wait(() => /학습에 쓰는 건수\s*[\d,]+건 · 상태 구분 없이 모두\(실패 F는 실패 비율로 씀\) · train 분할은 이 중 저장 시각 순 앞 약 70%/.test(app.shown()), "trend training count line");
+  const summary = /전체 건수\s*([\d,]+)건\s*학습에 쓰는 건수\s*([\d,]+)건/.exec(app.shown());
+  assert.ok(summary && summary[1] === summary[2], `all rows count for the trend frame: ${summary}`);
+  assert.ok(!app.shown().includes("건 · 상태 S ·"));
   assert.ok(app.shown().includes("1. 기간") && app.shown().includes("2. 살펴볼 시간 길이") && app.shown().includes("3. 확인·요청"), "trend steps");
   await app.go("다음 · 살펴볼 시간 길이");
   await wait(() => app.shown().includes("정해진 값"), "lookback step");
@@ -1966,6 +1971,29 @@ const closedTrendCatalog = { ...catalog, methods: catalog.methods.map((method) =
   await wait(() => refused.shown().includes("학습 요청 실패 · invalid_job_request"), "refusal code");
   assert.deepEqual(calls("POST", "/api/jobs").at(-1).body.windowSpec, { lookbackMinutes: window.defaultLookbackMinutes }, "untouched choice sends the catalog default");
   await refused.cleanup();
+
+  // 접수한 시계열 작업이 대기 → 실패로 끝나면 작업 줄이 5초 주기 조회로 실패·사유 코드(작업 상세와 같은 `실패 · <코드>`)로 바뀐다. 실패는 초안을 남긴다.
+  let status = "queued";
+  routes = baseRoutes({
+    "POST /api/jobs": () => json({ id: JOB, status: "queued", kind: "train", inputSpec: {} }, 201),
+    [`GET /api/jobs/${JOB}`]: () => json(job(status, status === "failed" ? { attemptCount: 1, errorCode: "insufficient_trend_training_ticks" } : {})),
+  });
+  const failing = await mount("/detection/models?frame=trend&step=1");
+  await queryPeriod(failing);
+  await failing.go("다음 · 살펴볼 시간 길이");
+  await wait(() => failing.link("다음 · 확인·요청"), "lookback step");
+  await failing.go("다음 · 확인·요청");
+  await wait(() => failing.button("학습 요청"), "confirm");
+  await failing.click("학습 요청");
+  const trendJob = () => failing.renderer.root.findAll((node) => typeof node.type === "string" && node.props["data-job-status"])[0];
+  await wait(() => trendJob()?.props["data-job-status"] === "queued", "accepted job is queued");
+  assert.ok(text(trendJob().children).includes("시도 0/3"));
+  status = "failed";
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 5100)));
+  await wait(() => trendJob()?.props["data-job-status"] === "failed", "failure from the 5s poll");
+  assert.ok(text(trendJob().children).includes("실패 · insufficient_trend_training_ticks") && text(trendJob().children).includes("시도 1/3"), text(trendJob().children));
+  assert.ok(useDraftStore.getState().drafts["/detection/models"]?.value, "a failed job keeps the draft");
+  await failing.cleanup();
 }
 
 // 시계열 버전(model-version.md "시계열 모델" 절 버전 응답): 목록 칸 = 살펴볼 시간·대상 수, 상세 = 살펴볼 시간 창·학습 평가, 비교 평가 막음

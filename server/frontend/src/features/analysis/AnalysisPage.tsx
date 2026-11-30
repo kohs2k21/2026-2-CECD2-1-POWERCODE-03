@@ -30,6 +30,42 @@ import { IncidentDetailView } from "./incidents/IncidentDetailView";
 import { incidentNavGroupTitle, incidentNavLabel } from "./incidents/incidentLabels";
 import { IncidentListView } from "./incidents/IncidentListView";
 import { useIncidentDetail, useIncidentList } from "./incidents/useIncidents";
+import { IconChartLine } from "@tabler/icons-react";
+import { TrendEpisodeDetailView } from "@/features/trend/TrendEpisodeDetailView";
+import { TrendEpisodeListView, targetOf, trendPeriods, trendStatusFilters, type TrendListParams, type TrendPeriod, type TrendStatusFilter } from "@/features/trend/TrendEpisodeListView";
+import { trendText } from "@/features/trend/trendLabels";
+import { useTrendEpisode, useTrendEpisodes, useTrendOpenCount, useTrendTargets } from "@/features/trend/useTrend";
+
+/**
+ * 사이드바 별도 구역 "시계열"(사용자 11/30): 시계열 이상 구간. 판정 분류(PROCESS 판정 건수)·사건(같은 값 묶음)과 묶는 단위가 달라 따로 둔다.
+ * 건수 = 진행 중 구간 수(목록 응답 openCount, 모르면 없음).
+ */
+export const trendNavGroup = (openCount?: number): SideNavGroup => ({
+  title: trendText.navGroup,
+  separated: true,
+  items: [{ id: "trends", label: trendText.navItem, icon: <IconChartLine aria-hidden="true" />, to: paths.analysisTrends, count: openCount }],
+});
+const parseTrendSearch = (search: string): TrendListParams => {
+  const query = new URLSearchParams(search);
+  const status = query.get("status");
+  const period = query.get("period");
+  return {
+    status: trendStatusFilters.includes(status as TrendStatusFilter) ? (status as TrendStatusFilter) : "all",
+    period: trendPeriods.includes(period as TrendPeriod) ? (period as TrendPeriod) : "7d",
+    target: query.get("target"),
+    cursor: query.get("cursor"),
+  };
+};
+const trendSearch = (params: TrendListParams) => {
+  const query = new URLSearchParams();
+  if (params.status !== "all") query.set("status", params.status);
+  if (params.period !== "7d") query.set("period", params.period);
+  if (params.target) query.set("target", params.target);
+  if (params.cursor) query.set("cursor", params.cursor);
+  const text = query.toString();
+  return text ? `?${text}` : "";
+};
+const trendFrom = (period: TrendPeriod) => (period === "all" ? null : new Date(Date.now() - (period === "1d" ? 1 : 7) * 86_400_000).toISOString().slice(0, 13) + ":00:00Z");
 
 export type AnalysisView = "risk" | "result";
 const isRisk = (category: Category) => (riskCategories as readonly string[]).includes(category);
@@ -109,9 +145,19 @@ const decisionReturn = (state: unknown): { href: string; label: string } | null 
  * 새 판정은 SSE(/api/pipeline/events)로 받아 목록·건수를 다시 조회한다(주기 조회 없음).
  */
 export const AnalysisPage = () => {
-  const { decisionId = "", incidentId = "" } = useParams();
+  const { decisionId = "", incidentId = "", episodeId = "" } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
+  // 시계열 이상 구간(/analysis/trends, /analysis/trends/:episodeId): 주소 쿼리 status·period·target·cursor.
+  const trendsMode = location.pathname === paths.analysisTrends || location.pathname.startsWith(paths.analysisTrends + "/");
+  const trendQuery = parseTrendSearch(location.search);
+  const trendFromValue = useMemo(() => trendFrom(trendQuery.period), [trendQuery.period]);
+  const trendTarget = targetOf(trendQuery.target);
+  const trendList = useTrendEpisodes({ status: trendQuery.status === "all" ? null : trendQuery.status, from: trendFromValue, processId: trendTarget?.processId ?? null,
+    adapterType: trendTarget?.adapterType ?? null, cursor: trendQuery.cursor }, trendsMode && !episodeId);
+  const trendTargets = useTrendTargets(trendsMode && !episodeId);
+  const trendOpen = useTrendOpenCount();
+  const trendDetail = useTrendEpisode(trendsMode ? episodeId : "");
   // 사건 보기(/analysis/incidents, /analysis/incidents/:incidentId): 주소 쿼리 period·cursor.
   const incidentsMode = location.pathname === paths.analysisIncidents || location.pathname.startsWith(paths.analysisIncidents + "/");
   const incidentQuery = parseIncidentSearch(location.search);
@@ -184,11 +230,18 @@ export const AnalysisPage = () => {
     },
     [location.search, navigate],
   );
-  const activeId = incidentsMode ? "incidents" : decisionId ? null : params.category;
+  const activeId = trendsMode ? "trends" : incidentsMode ? "incidents" : decisionId ? null : params.category;
   const groups = useMemo(
-    () => [...sidebarGroups(params, list.data?.counts, view, isAdmin, activeId), incidentNavGroup()],
-    [params, list.data?.counts, view, isAdmin, activeId],
+    () => [...sidebarGroups(params, list.data?.counts, view, isAdmin, activeId), incidentNavGroup(), trendNavGroup(trendOpen.data?.openCount)],
+    [params, list.data?.counts, view, isAdmin, activeId, trendOpen.data?.openCount],
   );
+  // 시계열 상세의 돌아가기: 판정 상세에서 왔으면 "판정으로", 알림 페이지에서 왔으면 "알림으로", 그 밖은 구간 목록.
+  const trendBack = (() => {
+    const value = returnToOf(location.state);
+    if (value && isNotificationsPath(value)) return { href: value, label: NOTIFICATIONS_BACK_LABEL };
+    if (value?.startsWith("/analysis/d/")) return { href: value, label: "판정으로" };
+    return null;
+  })();
   // 와이어프레임 analysis-view: 보기를 바꾸면 그 보기의 전체 분류(위험도별 = 위험도 전체, 판정 결과별 = 전체)로, 1쪽.
   const viewSwitch = (
     <div role="group" aria-label="분류 보기" className="grid grid-cols-2 gap-1 px-1">
@@ -222,16 +275,33 @@ export const AnalysisPage = () => {
       <ScreenTitle>이상 분석</ScreenTitle>
       <div className="flex flex-col gap-6 md:flex-row md:items-start">
         {/* 넓게 보기는 앱 공통(상단 메뉴 오른쪽 버튼, 본문 폭 제한만 푼다) — 분류 메뉴는 늘 그대로. 휴대폰 폭의 상세(판정·사건)는 분류 메뉴 버튼을 숨긴다. */}
-        <div className={cn("shrink-0", (decisionId || incidentId) && "max-md:hidden")}>
+        <div className={cn("shrink-0", (decisionId || incidentId || episodeId) && "max-md:hidden")}>
           <SideNav label="판정 분류" menuId="analysis-categories" activeId={activeId} groups={groups} header={viewSwitch} />
         </div>
         <section
           className="min-w-0 flex-1"
-          aria-label={incidentsMode ? (incidentId ? "사건 상세" : "사건 목록") : decisionId ? "판정 상세" : "판정 목록"}
+          aria-label={trendsMode ? (episodeId ? "시계열 이상 구간 상세" : "시계열 이상 구간 목록") : incidentsMode ? (incidentId ? "사건 상세" : "사건 목록") : decisionId ? "판정 상세" : "판정 목록"}
         >
           {/* 화면 전환(ui.md "움직임" 화면 전환): 목록·상세·사건 사이 경로가 바뀔 때만 사라지기 → 나타나기. 분류·쪽·검색(쿼리)은 전환 없음. */}
           <PageFade transitionKey={location.pathname}>
-          {incidentsMode ? (
+          {trendsMode ? (
+            episodeId ? (
+              <TrendEpisodeDetailView
+                key={episodeId}
+                query={trendDetail}
+                backHref={trendBack?.href ?? paths.analysisTrends + location.search}
+                backLabel={trendBack?.label}
+              />
+            ) : (
+              <TrendEpisodeListView
+                params={trendQuery}
+                query={trendList}
+                targets={trendTargets.data ?? []}
+                detailHref={(id) => paths.analysisTrend(id) + location.search}
+                onChange={(next) => navigate({ pathname: paths.analysisTrends, search: trendSearch({ ...trendQuery, ...next }) })}
+              />
+            )
+          ) : incidentsMode ? (
             incidentId ? (
               <IncidentDetailView
                 key={incidentId}

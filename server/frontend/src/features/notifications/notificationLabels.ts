@@ -1,5 +1,6 @@
 import { criteriaText } from "@/features/analysis/incidents/incidentLabels";
 import type { DecisionBasis, DecisionNotification, IncidentNotification, JobNotification, NotificationItem, NotificationView, ProtocolNotification, RiskFloor } from "./notificationsApi";
+import { targetText, trendText } from "@/features/trend/trendLabels";
 
 /** 알림 패널·알림 설정 문구(와이어프레임 #93 bell·notifSettings, 화면 흐름 결정 2.2). */
 export const viewLabels: Record<NotificationView, string> = { unread: "읽지 않음", all: "전체" };
@@ -61,6 +62,7 @@ const jobHeadline = ({ job }: JobNotification) => {
 };
 
 export const notificationText = (item: NotificationItem) =>
+  item.type === "trend" ? { headline: trendText.notificationHeadline, subject: trendText.notificationSubject(targetText(item.trend)) } :
   item.type === "decision" ? { headline: decisionHeadline(item), subject: decisionSubject(item) }
     : item.type === "incident" ? { headline: incidentHeadline(item), subject: incidentSubject(item) }
       : item.type === "job" ? { headline: jobHeadline(item), subject: "" }
@@ -69,4 +71,4 @@ export const notificationRisk = (item: NotificationItem) =>
   item.type === "decision" ? item.decision : item.type === "incident" ? item.incident : { riskStatus: "unrated" as const, riskLevel: null, hasUnratedEvidence: false };
 /** 철회 알림은 위험도 대신 철회만 보인다. 프로토콜·작업 알림은 위험도 없음. */
 export const showsRisk = (item: NotificationItem) =>
-  item.type !== "protocol" && item.type !== "job" && !(item.type === "decision" && (item.decision.stage === "no_final" || item.decision.stage === "cleared"));
+  item.type !== "protocol" && item.type !== "job" && item.type !== "trend" && !(item.type === "decision" && (item.decision.stage === "no_final" || item.decision.stage === "cleared"));

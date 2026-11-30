@@ -223,11 +223,16 @@ class BinWindow:
     def _add(self, key: Key, kind: str, index: int, payload: Any, sign: int) -> None:
         if index <= self.finalized_through:
             return  # 이미 닫힌 칸은 바꾸지 않는다(겹침 읽기로 늦게 보인 행 — 14절 한계)
-        item = self.open.setdefault(index, {}).get(key)
-        if item is None:
-            if sign < 0:
+        if sign < 0:
+            item = self.open.get(index, {}).get(key)
+            if item is None:
+                # 방어: 빼려는 칸·키 항목 자체가 없음(아래 건수 부족과 같은 경우). 빈 항목을 만들지 않고 남긴다.
+                LOGGER.warning("trend_bins_missing_contribution kind=%s bin=%s", kind, index)
                 return
-            item = self.open[index][key] = _Open()
+        else:
+            item = self.open.setdefault(index, {}).get(key)
+            if item is None:
+                item = self.open[index][key] = _Open()
         if kind == "arrival":
             if sign < 0 and item.arrivals <= 0:
                 LOGGER.warning("trend_bins_missing_contribution kind=arrival bin=%s", index)

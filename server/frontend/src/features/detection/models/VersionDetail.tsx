@@ -101,10 +101,10 @@ const ReplaceAction = ({ version }: { version: ModelVersionDetail }) => {
  * 와이어프레임 '+ 새 비교 평가': 평가 결과 새 비교 평가 1단계로 가며 이 버전을 비교 모델로 미리 고른다. 모델 교체 화면과 같은 state `compareVersionId`를
  * 새 비교 평가 영역이 받아 비교 평가 초안(compareDraft.ts `writeCompareDraft`)에 넣는다. 비교 모델로 고를 수 있는 버전(실행 가능·운영 중 아님)일 때만 누를 수 있다.
  */
-const CompareAction = ({ version, blocked }: { version: ModelVersionDetail; blocked: string | null }) =>
-  // 시계열 버전은 비교 평가를 서버가 접수하지 않는다(`latestComparison.reason = comparison_frame_unsupported:trend`) — 버튼을 막고 이유를 옆에 적는다(코드는 툴팁).
+const CompareAction = ({ version, blocked, reason }: { version: ModelVersionDetail; blocked: boolean; reason: string | null }) =>
+  // 시계열 버전은 비교 평가를 서버가 접수하지 않는다(`latestComparison.reason = comparison_frame_unsupported:trend`) — 버튼을 막고 이유를 옆에 적는다(서버 코드가 있으면 툴팁).
   blocked
-    ? <span className="flex items-center gap-2" data-compare-blocked={blocked}><Button size="sm" variant="outline" disabled title={blocked}>+ 새 비교 평가</Button><span className="text-xs text-muted-foreground" title={blocked}>{trendText.compareBlocked}</span></span>
+    ? <span className="flex items-center gap-2" data-compare-blocked={reason ?? ""}><Button size="sm" variant="outline" disabled title={reason ?? undefined}>+ 새 비교 평가</Button><span className="text-xs text-muted-foreground" title={reason ?? undefined}>{trendText.compareBlocked}</span></span>
     : version.executable && !version.active
     ? <Button asChild size="sm" variant="outline"><Link to={`${paths.detectionEvaluations}?step=1`} state={{ compareVersionId: version.id }}>+ 새 비교 평가</Link></Button>
     : <Button size="sm" variant="outline" disabled>+ 새 비교 평가</Button>;
@@ -120,7 +120,8 @@ const VersionBody = ({ version }: { version: ModelVersionDetail }) => {
   const selection = version.trainingSelection;
   const excluded = model?.trainingSettings?.excludedIntervals ?? [];
   const features = model?.trainingSettings?.featureNames ?? [];
-  const trend = frameOfModelKey(capabilities.data?.methodCatalog.methods, version.modelKey) === "trend";
+  // 틀: 방법 목록 틀, 방법 목록을 읽기 전·없는 키면 버전 응답 frame(읽기 전 잠깐 행 단위 모양으로 보이지 않게).
+  const trend = (frameOfModelKey(capabilities.data?.methodCatalog.methods, version.modelKey) ?? version.frame) === "trend";
   const window = trend ? versionWindowOf(version) : null;
   // 정해진 값(묶는 기준·늦게 온 기록 기다림)은 방법 목록의 창 규격.
   const catalogWindow = trend ? trendWindowOf(capabilities.data?.methodCatalog.methods.find((item) => item.methodId === method?.methodId)) : null;
@@ -133,7 +134,7 @@ const VersionBody = ({ version }: { version: ModelVersionDetail }) => {
   };
   return (
     <>
-      <SectionCard title={`버전 ${versionLabel(version)}`} action={version.modelKey ? <><ReplaceAction version={version} /><CompareAction version={version} blocked={trend ? (comparisonBlockedReason(version) ?? "comparison_frame_unsupported:trend") : comparisonBlockedReason(version)} /></> : undefined}>
+      <SectionCard title={`버전 ${versionLabel(version)}`} action={version.modelKey ? <><ReplaceAction version={version} /><CompareAction version={version} blocked={trend || comparisonBlockedReason(version) !== null} reason={comparisonBlockedReason(version)} /></> : undefined}>
         <DescriptionList
           items={[
             { label: "모델", value: `${methodName(capabilities.data?.methodCatalog.methods, version.modelKey)}${method ? ` · ${method.methodId}` : ""}` },

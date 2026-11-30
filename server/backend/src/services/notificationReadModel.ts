@@ -39,6 +39,10 @@ import { NOTIFICATION_WINDOW_DAYS, RISK_RANK, type NotificationSettings } from '
  *    — 정렬에만 쓰고 읽음 판단에는 쓰지 않는다. 범위 첫 이벤트보다 먼저 끝난 작업은 이벤트를 읽지 않고 바로 0(created_at으로 미리 거름).
  *    판정 이벤트가 멈춘 뒤 끝난 작업들은 순번이 모두 같으므로 목록은 순번 다음에 알림 시각(notified_at)으로 정렬한다(7).
  *    "모두 읽음"은 판정 순번(through)과 함께 응답의 latestJobAt(작업 알림 대상 중 가장 늦은 종료 시각)을 jobsThrough로 받아 그 시각까지 읽음으로 둔다.
+ * 6-1) 시계열 항목(key trend:<run_trend_episodes.id>, 035, contracts/trend-decision.md 12절): 이상 구간 1개 = 알림 1건, 알림 시각 = 구간 opened_at, 사유 opened.
+ *    모든 사용자 ∧ 설정 includeTrend ∧ includeUnrated(위험도 없음 — 단계 없는 항목)일 때만. 조회 기간 = opened_at이 지금 − windowDays일 이후.
+ *    읽음은 작업 항목과 같은 방식: 미확인 = opened_at > max(trend_read_through, 항목 읽음 read_through). 정렬 순번은 작업 항목처럼 opened_at 이전 마지막 판정 이벤트 순번.
+ *    "모두 읽음"은 응답 latestTrendAt(시계열 알림 대상 중 가장 늦은 opened_at)을 trendThrough로 받는다. 구간이 커지거나 닫혀도 다시 알리지 않는다.
  * 7) 목록 정렬·커서: 순번 내림차순 → 알림 시각 내림차순 → 항목 키 내림차순(C 정렬) 키셋. 커서 = [순번, 알림 시각(UTC 마이크로초 6자리), 항목 키] — 정렬 키와 같다.
  *    순번이 같은 항목(작업끼리, 같은 순번 판정 뒤에 끝난 작업, 한 판정의 프로토콜 묶음 여러 개)은 알림 시각 최신 먼저, 시각까지 같으면 키.
  */
@@ -104,7 +108,7 @@ const windowCte = `top AS (
  * protocol = 프로토콜 항목 포함(관리자만, 서버 값이라 SQL 문자열에 넣음).
  * 결과 CTE `state`: kind, item_key, notify_seq, notified_at, reason, unread + 화면 값 열(+ 프로토콜 항목 extra).
  */
-const stateCte = (protocol: boolean, jobs = false) => `WITH RECURSIVE ${windowCte}, ${protocolCte(protocol)}, ${jobCte(jobs)}, ev AS (
+const stateCte = (protocol: boolean, jobs = false, trend = false) => `WITH RECURSIVE ${windowCte}, ${protocolCte(protocol)}, ${jobCte(jobs)}, ${trendCte(trend)}, ev AS (
   SELECT e.id AS seq,e.event_kind AS kind,e.created_at,d.id AS decision_id,coalesce(d.job_id,i.job_id) AS job_id,d.status::text AS status,
     CASE WHEN e.event_kind='final' THEN d.evidence WHEN e.event_kind IN ('first_anomaly','evidence_added') THEN i.payload END AS snap
   FROM top JOIN run_decision_events e ON e.id>top.lo
@@ -211,18 +215,25 @@ const stateCte = (protocol: boolean, jobs = false) => `WITH RECURSIVE ${windowCt
   FROM pkeyed p LEFT JOIN ops_protocol_alert_keeps k ON k.alert_key=p.item_key
   GROUP BY p.item_key,k.alert_key,k.kept_through_seq,k.kept_at,k.kept_by_actor_id
 ), items AS (
-  SELECT * FROM ditems UNION ALL SELECT * FROM iitems UNION ALL SELECT * FROM pitems UNION ALL SELECT * FROM jitems
+  SELECT * FROM ditems UNION ALL SELECT * FROM iitems UNION ALL SELECT * FROM pitems UNION ALL SELECT * FROM jitems UNION ALL SELECT * FROM titems
 ), state AS (
   -- 이상 유지한 프로토콜 묶음: 순번(≤ 유지 순번)이 범위 밖이면 읽음(범위 정리로 읽음 행이 지워져도 다시 미확인이 되지 않는다).
   -- 작업 항목: 판정 순번이 아니라 종료 시각으로 판단(6).
+  -- 시계열 항목: 구간 opened_at으로 판단(6-1).
   SELECT items.*,CASE WHEN items.kind='job'
       THEN items.notified_at>coalesce(greatest(c.jobs_read_through,jr.read_through),'-infinity'::timestamptz)
+      WHEN items.kind='trend'
+      THEN items.notified_at>coalesce(greatest(c.trend_read_through,tr.read_through),'-infinity'::timestamptz)
       ELSE items.notify_seq>greatest(coalesce(c.read_through,0),coalesce(rd.read_seq,0),coalesce(prd.read_seq,0))
         AND NOT (items.kind='protocol' AND items.extra->>'keptAt' IS NOT NULL AND items.notify_seq<=(SELECT lo FROM top)) END AS unread
   FROM items LEFT JOIN ops_user_notification_cursors c ON c.actor_id=$5::text
   LEFT JOIN ops_user_notification_reads rd ON rd.actor_id=$5::text AND rd.item_key=items.item_key
   LEFT JOIN ops_user_protocol_alert_reads prd ON prd.actor_id=$5::text AND prd.item_key=items.item_key
-  LEFT JOIN ops_user_job_notification_reads jr ON items.kind='job' AND jr.actor_id=$5::text AND jr.job_id=(items.extra->>'id')::uuid
+  -- extra.id 형변환은 그 종류 항목에서만(CASE): AND 조건은 평가 순서가 정해져 있지 않아 시계열 id(숫자)를 uuid로 바꾸다 실패할 수 있다.
+  LEFT JOIN ops_user_job_notification_reads jr ON items.kind='job' AND jr.actor_id=$5::text
+    AND jr.job_id=CASE WHEN items.kind='job' THEN (items.extra->>'id')::uuid END
+  LEFT JOIN ops_user_trend_notification_reads tr ON items.kind='trend' AND tr.actor_id=$5::text
+    AND tr.episode_id=CASE WHEN items.kind='trend' THEN (items.extra->>'id')::bigint END
 )`;
 
 /**
@@ -258,13 +269,40 @@ const jobCte = (jobs: boolean) => `jsrc AS (
   FROM jsrc js CROSS JOIN top CROSS JOIN jfirst
 )`;
 
+/**
+ * 시계열 알림 대상(6-1). trend = includeTrend ∧ includeUnrated(서버 값이라 SQL 문자열에 넣음). 035 run_trend_episodes_recent_idx(opened_at DESC, id DESC)의
+ * opened_at 범위로 읽는다. `days` = 조회 기간(일) SQL 식, null이면 기간 없이(latestTrendAt·모두 읽음 상한).
+ */
+const trendSourceWhere = (trend: boolean, days: string | null) => `${trend ? 'true' : 'false'}
+    ${days ? `AND t.opened_at>=now()-make_interval(days=>${days})` : ''}`;
+/**
+ * 시계열 항목 CTE(stateCte 안, top·jfirst 다음 — jobCte가 만든 jfirst를 같이 쓴다). 구간 값은 extra에: id·sourceId·adapterType·processId·status·anomalousTicks.
+ * id는 문자열(bigint를 JSON 숫자로 두면 node-pg가 JS 숫자로 읽어 2^53을 넘는 값이 바뀐다). 응답 episodeId도 문자열 그대로.
+ */
+const trendCte = (trend: boolean) => `titems AS (
+  SELECT 'trend'::text AS kind,'trend:'||t.id::text AS item_key,
+    CASE WHEN jfirst.at IS NULL OR t.opened_at<jfirst.at THEN 0::bigint
+      ELSE coalesce((SELECT e.id FROM run_decision_events e WHERE e.id>top.top-$1::bigint AND e.created_at<=t.opened_at ORDER BY e.id DESC LIMIT 1),0) END AS notify_seq,
+    t.opened_at AS notified_at,'opened'::text AS reason,
+    NULL::text AS last_event,NULL::uuid AS job_id,NULL::uuid AS decision_id,NULL::text AS completeness,NULL::text AS final_signal,NULL::text AS grade,
+    NULL::text AS risk_level,false AS has_unrated,NULL::uuid AS incident_id,NULL::integer AS members,
+    jsonb_build_object('id',t.id::text,'sourceId',t.source_id,'adapterType',t.adapter_type,'processId',t.process_id,'status',t.status,
+      'anomalousTicks',t.anomalous_ticks) AS extra
+  FROM run_trend_episodes t CROSS JOIN top CROSS JOIN jfirst WHERE ${trendSourceWhere(trend, '$6::integer')}
+)`;
+/** 시계열 알림 대상 중 가장 늦은 opened_at(기간 무관). 꺼졌거나 없으면 NULL. recent 색인 첫 행. */
+const latestTrendAtSql = (trend: boolean) => `(SELECT ${ISO('max(t.opened_at)')} FROM run_trend_episodes t WHERE ${trendSourceWhere(trend, null)})`;
+/** 시계열 알림을 볼 수 있는가: 설정 includeTrend ∧ includeUnrated(위험도 단계가 없는 항목, trend-decision.md 12절). 모든 사용자. */
+export const withTrend = (settings: NotificationSettings) => settings.includeTrend && settings.includeUnrated;
+
 const baseParams = (actorId: string, settings: NotificationSettings, windowEvents: number) =>
   [windowEvents, settings.decisionBasis, RISK_RANK[settings.minRiskLevel], settings.includeUnrated, actorId, settings.windowDays];
 
 const encodeCursor = (value: NotificationCursor) => Buffer.from(JSON.stringify([value.seq, value.at, value.key]), 'utf8').toString('base64url');
-const ITEM_KEY = /^((incident|job|decision|work):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|protocol:[0-9a-f]{64})$/;
+const ITEM_KEY = /^((incident|job|decision|work):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|protocol:[0-9a-f]{64}|trend:[1-9]\d{0,18})$/;
 const PROTOCOL_ITEM = /^protocol:[0-9a-f]{64}$/;
 const JOB_ITEM = /^work:/;
+const TREND_ITEM = /^trend:/;
 /** 작업 알림 시각(latestJobAt·jobsThrough)·커서 알림 시각: UTC 마이크로초 6자리 고정 형식(서버가 응답에 낸 값 그대로). */
 const JOB_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
 export const isJobAt = (value: unknown): value is string => typeof value === 'string' && JOB_AT.test(value)
@@ -341,8 +379,16 @@ function jobOf(row: Row, finishedAt: string) {
   };
 }
 
+/** 시계열 항목(6-1): 구간 id(문자열)·키·열린 시각·상태·이상 분 수. 위험도 없음. */
+function trendOf(row: Row, openedAt: string) {
+  const extra = (row.extra ?? {}) as Record<string, unknown>;
+  return { episodeId: String(extra.id), sourceId: extra.sourceId as string, adapterType: extra.adapterType as string, processId: extra.processId as string,
+    openedAt, status: extra.status as 'open' | 'closed', anomalousTicks: extra.anomalousTicks as number };
+}
+
 function itemOf(row: Row, entries: ProtocolEntries) {
   const base = { key: row.item_key as string, seq: row.seq_text as string, reason: row.reason as string, notifiedAt: row.notified_at as string, unread: Boolean(row.unread) };
+  if (row.kind === 'trend') return { ...base, type: 'trend' as const, trend: trendOf(row, base.notifiedAt) };
   if (row.kind === 'protocol') return { ...base, type: 'protocol' as const, protocol: protocolOf(row, entries) };
   if (row.kind === 'job') return { ...base, type: 'job' as const, job: jobOf(row, base.notifiedAt) };
   if (row.kind === 'incident') {
@@ -357,10 +403,10 @@ function itemOf(row: Row, entries: ProtocolEntries) {
 
 /** GET /api/notifications. 순번 → 알림 시각 → 항목 키 내림차순 키셋(7). view=unread면 미확인만. */
 export async function readNotifications(db: Queryable, actorId: string, settings: NotificationSettings,
-  { view, limit, cursor, windowEvents = NOTIFICATION_WINDOW_EVENTS, protocol = false, jobs = false }:
-    { view: NotificationView; limit: number; cursor: NotificationCursor | null; windowEvents?: number; protocol?: boolean; jobs?: boolean },
+  { view, limit, cursor, windowEvents = NOTIFICATION_WINDOW_EVENTS, protocol = false, jobs = false, trend = false }:
+    { view: NotificationView; limit: number; cursor: NotificationCursor | null; windowEvents?: number; protocol?: boolean; jobs?: boolean; trend?: boolean },
   now = () => new Date()) {
-  const { rows: [row] } = await db.query(`${stateCte(protocol, jobs)}, filtered AS (
+  const { rows: [row] } = await db.query(`${stateCte(protocol, jobs, trend)}, filtered AS (
       SELECT * FROM state WHERE $7::text='all' OR unread
     ), page AS (
       SELECT * FROM filtered WHERE $8::bigint IS NULL
@@ -375,7 +421,7 @@ export async function readNotifications(db: Queryable, actorId: string, settings
       LEFT JOIN data_processes dp ON dp.observation_id=coalesce(pd.process_observation_id,pm.process_observation_id)
     )
     SELECT (SELECT top::text FROM top) AS top,(SELECT lo::text FROM top) AS lo,(SELECT by_days FROM top) AS by_days,
-      ${latestJobAtSql(jobs)} AS latest_job_at,
+      ${latestJobAtSql(jobs)} AS latest_job_at,${latestTrendAtSql(trend)} AS latest_trend_at,
       (SELECT read_through::text FROM ops_user_notification_cursors WHERE actor_id=$5::text) AS read_through,
       (SELECT count(*)::integer FROM state WHERE unread) AS unread,
       (SELECT count(*)::integer FROM filtered) AS total,
@@ -393,6 +439,7 @@ export async function readNotifications(db: Queryable, actorId: string, settings
     observedAt: now().toISOString(),
     latestSeq: row.top as string,
     latestJobAt: (row.latest_job_at as string | null) ?? null,
+    latestTrendAt: (row.latest_trend_at as string | null) ?? null,
     readThrough: (row.read_through as string | null) ?? '0',
     // truncatedBy: 범위를 정한 쪽 — days(조회 기간보다 이른 이벤트가 있음) / events(기간 안 이벤트가 개수 상한을 넘음) / null(잘림 없음).
     window: { events: windowEvents, days: settings.windowDays, fromSeq: String(fromSeq), truncated,
@@ -411,19 +458,20 @@ export async function readNotifications(db: Queryable, actorId: string, settings
  * 종류별 수는 상단 메뉴 배지(이상 분석 = decision + incident, 탐지 설정 = job)가 쓴다. 프로토콜·작업 항목이 없는 일반 사용자는 protocol·job 0.
  */
 export async function readUnreadCount(db: Queryable, actorId: string, settings: NotificationSettings, windowEvents = NOTIFICATION_WINDOW_EVENTS, protocol = false,
-  jobs = false) {
-  const { rows: [row] } = await db.query(`${stateCte(protocol, jobs)}
-    SELECT (SELECT top::text FROM top) AS top,${latestJobAtSql(jobs)} AS latest_job_at,c.*
+  jobs = false, trend = false) {
+  const { rows: [row] } = await db.query(`${stateCte(protocol, jobs, trend)}
+    SELECT (SELECT top::text FROM top) AS top,${latestJobAtSql(jobs)} AS latest_job_at,${latestTrendAtSql(trend)} AS latest_trend_at,c.*
     FROM (SELECT count(*)::integer AS unread,count(*) FILTER (WHERE kind='decision')::integer AS decision,
       count(*) FILTER (WHERE kind='incident')::integer AS incident,count(*) FILTER (WHERE kind='protocol')::integer AS protocol,
-      count(*) FILTER (WHERE kind='job')::integer AS job
+      count(*) FILTER (WHERE kind='job')::integer AS job,count(*) FILTER (WHERE kind='trend')::integer AS trend
       FROM state WHERE unread) c`, baseParams(actorId, settings, windowEvents));
-  return { latestSeq: row.top as string, latestJobAt: (row.latest_job_at as string | null) ?? null, unreadCount: row.unread as number,
-    unreadByType: { decision: row.decision as number, incident: row.incident as number, protocol: row.protocol as number, job: row.job as number } };
+  return { latestSeq: row.top as string, latestJobAt: (row.latest_job_at as string | null) ?? null, latestTrendAt: (row.latest_trend_at as string | null) ?? null,
+    unreadCount: row.unread as number,
+    unreadByType: { decision: row.decision as number, incident: row.incident as number, protocol: row.protocol as number, job: row.job as number, trend: row.trend as number } };
 }
 
-/** through = 판정 순번 모두 읽음, jobsThrough = 작업 알림 모두 읽음 경계(응답 latestJobAt 그대로, 생략 가능). */
-export type ReadRequest = { through: string; jobsThrough?: string } | { items: { key: string; seq: string }[] };
+/** through = 판정 순번 모두 읽음, jobsThrough = 작업 알림 모두 읽음 경계(응답 latestJobAt 그대로), trendThrough = 시계열 알림 경계(응답 latestTrendAt 그대로). 둘 다 생략 가능. */
+export type ReadRequest = { through: string; jobsThrough?: string; trendThrough?: string } | { items: { key: string; seq: string }[] };
 
 /**
  * POST /api/notifications/read. 순번은 현재 최대 이벤트 id로 줄여 저장하고 줄이지 않는다(GREATEST).
@@ -436,7 +484,7 @@ export type ReadRequest = { through: string; jobsThrough?: string } | { items: {
  *   작업 읽음 행은 모두 읽음 경계 이하이거나 최대 조회 기간(30일)보다 오래된 것을 지운다(기간을 늘려도 다시 보일 수 없는 행만).
  */
 export async function markNotificationsRead(pool: Pool, actorId: string, settings: NotificationSettings, request: ReadRequest,
-  windowEvents = NOTIFICATION_WINDOW_EVENTS, protocol = false, jobs = false) {
+  windowEvents = NOTIFICATION_WINDOW_EVENTS, protocol = false, jobs = false, trend = false) {
   const client: PoolClient = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -450,18 +498,30 @@ export async function markNotificationsRead(pool: Pool, actorId: string, setting
         ON CONFLICT (actor_id) DO UPDATE SET read_through=GREATEST(ops_user_notification_cursors.read_through,EXCLUDED.read_through),
           jobs_read_through=GREATEST(ops_user_notification_cursors.jobs_read_through,EXCLUDED.jobs_read_through),updated_at=clock_timestamp()`,
       [actorId, request.through, top, request.jobsThrough ?? null]);
+      // trendThrough 생략이면 시계열 경계는 그대로. 상한 = 지금 시계열 알림 대상 중 가장 늦은 opened_at(줄이지 않음).
+      if (request.trendThrough !== undefined) {
+        await client.query(`UPDATE ops_user_notification_cursors SET trend_read_through=GREATEST(trend_read_through,
+            (SELECT CASE WHEN max(t.opened_at) IS NOT NULL THEN least($2::timestamptz,max(t.opened_at)) END FROM run_trend_episodes t WHERE ${trendSourceWhere(trend, null)})),
+          updated_at=clock_timestamp() WHERE actor_id=$1`, [actorId, request.trendThrough]);
+      }
     } else {
-      const { rows: present } = await client.query(`${stateCte(protocol, jobs)} SELECT item_key,notify_seq::text AS seq,
-          ${ISO('notified_at')} AS at,extra->>'id' AS job_id FROM state WHERE item_key=ANY($7::text[])`,
+      const { rows: present } = await client.query(`${stateCte(protocol, jobs, trend)} SELECT item_key,notify_seq::text AS seq,
+          ${ISO('notified_at')} AS at,extra->>'id' AS extra_id FROM state WHERE item_key=ANY($7::text[])`,
         [...baseParams(actorId, settings, windowEvents), request.items.map((item) => item.key)]);
       const current = new Map(present.map((row) => [row.item_key as string, row as Row]));
       for (const item of request.items) {
         const found = current.get(item.key);
         if (found === undefined) continue;
+        if (TREND_ITEM.test(item.key)) {
+          await client.query(`INSERT INTO ops_user_trend_notification_reads(actor_id,episode_id,read_through) VALUES($1,$2::bigint,$3::timestamptz)
+            ON CONFLICT (actor_id,episode_id) DO UPDATE SET read_through=GREATEST(ops_user_trend_notification_reads.read_through,EXCLUDED.read_through),read_at=clock_timestamp()`,
+          [actorId, found.extra_id, found.at]);
+          continue;
+        }
         if (JOB_ITEM.test(item.key)) {
           await client.query(`INSERT INTO ops_user_job_notification_reads(actor_id,job_id,read_through) VALUES($1,$2::uuid,$3::timestamptz)
             ON CONFLICT (actor_id,job_id) DO UPDATE SET read_through=GREATEST(ops_user_job_notification_reads.read_through,EXCLUDED.read_through),read_at=clock_timestamp()`,
-          [actorId, found.job_id, found.at]);
+          [actorId, found.extra_id, found.at]);
           continue;
         }
         const seq = found.seq as string;
@@ -478,6 +538,8 @@ export async function markNotificationsRead(pool: Pool, actorId: string, setting
     }
     await client.query(`DELETE FROM ops_user_job_notification_reads WHERE actor_id=$1 AND (read_through<now()-make_interval(days=>$2::integer)
       OR read_through<=(SELECT jobs_read_through FROM ops_user_notification_cursors WHERE actor_id=$1))`, [actorId, NOTIFICATION_WINDOW_DAYS.max]);
+    await client.query(`DELETE FROM ops_user_trend_notification_reads WHERE actor_id=$1 AND (read_through<now()-make_interval(days=>$2::integer)
+      OR read_through<=(SELECT trend_read_through FROM ops_user_notification_cursors WHERE actor_id=$1))`, [actorId, NOTIFICATION_WINDOW_DAYS.max]);
     const { rows: [cursor] } = await client.query('SELECT read_through::text AS n FROM ops_user_notification_cursors WHERE actor_id=$1', [actorId]);
     await client.query('COMMIT');
     return { readThrough: (cursor?.n as string | undefined) ?? '0' };

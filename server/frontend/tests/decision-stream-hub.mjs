@@ -35,6 +35,7 @@ globalThis.fetch = async (url, options) => {
   );
 };
 const decision = (id) => `id: ${id}\nevent: decision\ndata: ${JSON.stringify({ id: `d-${id}`, status: "complete", eventKind: "final" })}\n\n`;
+const trend = (episodeId) => `event: trend\ndata: ${JSON.stringify({ episodeId, sourceId: "s-1", adapterType: "HTTP", processId: "P01", openedAt: "2026-11-30T08:02:05.123456Z" })}\n\n`;
 const interim = (id) => `id: ${id}\nevent: interim\ndata: ${JSON.stringify({ eventKind: "first_anomaly", interimId: `i-${id}`, jobId: "j-1", attemptNo: 1 })}\n\n`;
 const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
 const wait = async (check, label, tries = 100) => {
@@ -46,13 +47,14 @@ const subscriber = (after) => {
   log.unsubscribe = subscribeDecisionStream({
     after,
     onEvent: (event, id) => log.events.push(`${event.kind}:${id}`),
+    onTrend: (event) => log.events.push(`trend:${event.episodeId}`),
     onOpen: () => (log.opened += 1),
     onDisconnect: (error) => log.disconnects.push(error),
   });
   return log;
 };
 
-// 1) 같은 토큰 구독자 2개 → fetch 1회(include=interims), 이미 열린 연결에 붙으면 바로 열림 알림, 구독자별 커서로 걸러 준다.
+// 1) 같은 토큰 구독자 2개 → fetch 1회(include=interims,trend — 시계열 구간 이벤트는 순번 없이 모든 구독자에게), 이미 열린 연결에 붙으면 바로 열림 알림, 구독자별 커서로 걸러 준다.
 {
   const bell = subscriber("10");
   await wait(() => bell.opened === 1, "first subscriber sees the stream open");
@@ -60,13 +62,13 @@ const subscriber = (after) => {
   assert.equal(page.opened, 1, "joining an open connection reports open at once");
   await tick(20);
   assert.equal(connections.length, 1, "two subscribers share one connection");
-  assert.equal(connections[0].search, "?include=interims");
+  assert.equal(new URLSearchParams(connections[0].search).get("include"), "interims,trend");
   assert.equal(connections[0].after, "10", "connection starts at the earliest cursor");
   assert.equal(connections[0].token, "Bearer token-a");
-  connections[0].send(decision(11) + interim(12) + decision(13));
-  await wait(() => page.events.length === 1, "later subscriber receives events after its own cursor");
-  assert.deepEqual(bell.events, ["decision:11", "interim:12", "decision:13"]);
-  assert.deepEqual(page.events, ["decision:13"], "events at or before the subscriber cursor are not delivered");
+  connections[0].send(decision(11) + interim(12) + trend("7") + decision(13));
+  await wait(() => page.events.length === 2, "later subscriber receives events after its own cursor");
+  assert.deepEqual(bell.events, ["decision:11", "interim:12", "trend:7", "decision:13"]);
+  assert.deepEqual(page.events, ["trend:7", "decision:13"], "trend events have no sequence and reach every subscriber; decisions at or before the cursor are filtered");
 
   // 2) 하나 해제 → 연결 유지, 마지막 해제 → 연결 닫힘(abort). 해제 뒤 이벤트는 받지 않는다.
   page.unsubscribe();

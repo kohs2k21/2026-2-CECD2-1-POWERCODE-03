@@ -147,7 +147,9 @@ def seed_observations(conn, source_id, now):
         else:
             finished_new = finished + timedelta(seconds=2)
             persisted = item["persisted_at"] + (timedelta(seconds=5) if shape == "later" else timedelta(0))
-        assert ta.bin_of(finished_new) == ta.bin_of(finished) or shape != "late"
+        # 칸을 옮기는 리비전은 넣지 않는다(위 주석): 처리시간을 바꾸는 리비전(later·same)도 완료 칸이 그대로여야 한다.
+        # late는 처리시간이 같아 늘 같은 칸. 키 A는 START 0~55초 + 처리시간 0.8~1.2초라 +2초가 분을 넘지 않는다
+        assert shape == "late" or ta.bin_of(finished_new) == ta.bin_of(finished), (shape, finished, finished_new)
         observation = uuid.uuid4()
         observations.append((observation, source_id, executions[index][0], f"trend-live-{index}-r2", persisted, 2))
         # 상태는 그대로(실패율을 바꾸면 키 A도 이상이 된다), 처리시간만 바꾼다

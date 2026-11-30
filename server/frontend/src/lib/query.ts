@@ -14,6 +14,8 @@ import { getStoredToken } from "@/services/auth/session";
  * - queryFn은 AbortSignal을 받는다. 응답이 돌아왔을 때 토큰이 바뀌었으면 결과를 버린다(AbortError).
  * - 자동 재시도·창 포커스·재연결·주기 재조회 없음(404 포함 재시도 없음).
  * - 주기 조회는 진행 중 작업만 5초(RUNNING_POLL_MS). 끝나면 멈춘다. 예외: 호출자가 `pollMs`를 정한 조회(LLM 생성 서비스 가용성 30초)만 그 간격.
+ * - 숨은 탭(document hidden)에서는 주기 조회가 쉬므로, 진행 중 작업만 화면이 다시 보일 때 바로 한 번 다시 읽는다(끝난 작업이 다음 주기까지 진행 중으로 남지 않게).
+ *   끝난 작업·보통 조회는 그대로 창 포커스 재조회 없음.
  */
 export const RUNNING_POLL_MS = 5_000;
 
@@ -56,6 +58,12 @@ export const pollWhileRunning =
   (query: { state: { data: T | undefined } }) =>
     isRunning(query.state.data) ? RUNNING_POLL_MS : false;
 
+/** 화면이 다시 보일 때(TanStack 창 포커스 = visibilitychange): 진행 중 작업만 바로 다시 읽는다. */
+export const refetchWhenVisibleWhileRunning =
+  <T>(isRunning: (data: T | undefined) => boolean) =>
+  (query: { state: { data: T | undefined } }): boolean | "always" =>
+    isRunning(query.state.data) ? "always" : false;
+
 type AccountQueryOptions<T> = {
   name: string;
   params?: unknown[];
@@ -92,6 +100,7 @@ export const useAccountQuery = <T>({
     staleTime,
     ...queryDefaults,
     refetchInterval: isRunning ? pollWhileRunning(isRunning) : (pollMs ?? false),
+    refetchOnWindowFocus: isRunning ? refetchWhenVisibleWhileRunning(isRunning) : false,
     // 계정이 바뀌면 AppLayout 아래가 다시 마운트되고 캐시도 비워져 이전 계정 결과는 남지 않는다.
     placeholderData: keepPrevious ? keepPreviousData : undefined,
   });

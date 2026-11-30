@@ -1,4 +1,5 @@
 import type { MethodStatus } from "./operationsApi";
+import { trendText } from "@/features/trend/trendLabels";
 
 /**
  * 방법별 작동 상태 배지(사용자 11/02 9.7·9.8, 와이어프레임 statusOf). 서버는 센 값만 주고 기준은 화면이 정한다.
@@ -27,8 +28,20 @@ export function methodBadge(method: MethodStatus, firstRunWaitMs: number, now: n
   return { label: "정상", tone: "success", why: "" };
 }
 
-/** 미판정 사유 표시 이름(와이어프레임 CAUSE_LABEL). 그 밖의 코드는 코드 그대로. 코드는 툴팁. */
-export const CAUSE_LABELS: Record<string, string> = { input_missing: "입력 없음", input_invalid: "입력 형식 오류", timeout: "기한 초과", failure: "실행 실패" };
+/**
+ * 시계열 모델 상태 배지(사용자 11/30, trend-decision.md 12.1): 판정 실패(failed) 비율만 본다. 미판정(not_ready)은 건수가 적은 대상·새 대상에서 흔해 기준에 넣지 않는다.
+ * 실행 0의 첫 실행 대기·실행 없음과 10%·2% 기준값은 행 단위와 같다.
+ */
+export function trendMethodBadge(method: MethodStatus, firstRunWaitMs: number, now: number): MethodBadge {
+  if (method.runs === 0) return methodBadge(method, firstRunWaitMs, now);
+  const ratio = method.failed / method.runs;
+  if (ratio >= INSPECT_RATIO) return { label: "점검 필요", tone: "critical", why: `판정 실패 ${ratioText(ratio)}` };
+  if (ratio >= ATTENTION_RATIO) return { label: "주의", tone: "warning", why: `판정 실패 ${ratioText(ratio)}` };
+  return { label: "정상", tone: "success", why: "" };
+}
+
+/** 미판정 사유 표시 이름(와이어프레임 CAUSE_LABEL + 시계열 사유). 그 밖의 코드는 코드 그대로. 코드는 툴팁. */
+export const CAUSE_LABELS: Record<string, string> = { input_missing: "입력 없음", input_invalid: "입력 형식 오류", timeout: "기한 초과", failure: "실행 실패", ...trendText.causeLabels };
 
 export const hoursText = (ms: number) => {
   const hours = ms / 3_600_000;

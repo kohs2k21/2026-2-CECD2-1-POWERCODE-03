@@ -50,7 +50,8 @@ const TrainJobStatus = ({ jobId, returnTo }: { jobId: string; returnTo: string }
           <span>학습 작업 </span>
           <Link className="font-mono text-xs text-link" to={paths.detectionJob(jobId)} state={{ returnTo }}>{jobId.slice(0, 8)}</Link>
           {attemptCount !== undefined && maxAttempts !== undefined && <span>시도 {attemptCount}/{maxAttempts}</span>}
-          {code && <span>{status === "failed" ? "실패" : "재시도 대기"} · {code}</span>}
+          {/* 작업 상세와 같은 방식: 실패 = `실패 · <사유 코드>`(없으면 —), 대기 중 사유 코드 = 재시도 대기. */}
+          {status === "failed" ? <span>실패 · {code ?? "—"}</span> : code && <span>재시도 대기 · {code}</span>}
           {version && <Button asChild size="sm" variant="outline"><Link to={paths.detectionModel(version)}>결과 보기 · 버전 {version.slice(0, 8)}</Link></Button>}
         </AlertDescription>
       </Alert>
@@ -211,7 +212,7 @@ export const TrainArea = () => {
         {sources.data?.length === 0 && <EmptyState>저장된 데이터 출처가 없습니다.</EmptyState>}
         {ready && shownStep === 1 && (
           <>
-            <PeriodStep period={draft.period} update={updatePeriod} sourceId={sourceId} timeBasis={capabilities.data!.snapshot.timeBasis} exclusionSupported={exclusionSupported} />
+            <PeriodStep period={draft.period} update={updatePeriod} sourceId={sourceId} timeBasis={capabilities.data!.snapshot.timeBasis} exclusionSupported={exclusionSupported} trend={trend} />
             <div className="flex justify-end">
               {draft.period.query ? <Button asChild><Link to={hrefFor(2)}>{trend ? trendText.nextLookback : "다음 · 입력 변수"}</Link></Button> : <Button disabled>{trend ? trendText.nextLookback : "다음 · 입력 변수"}</Button>}
             </div>

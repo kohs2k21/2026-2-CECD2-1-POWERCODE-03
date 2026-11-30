@@ -367,7 +367,8 @@ export function decisionModelLabels(evidence: unknown): ModelLabel[] {
     }),
     ...records(evidence.models).flatMap((model) => (str(model.modelKey) ? [model.modelKey as string] : [])),
   ];
-  return [...new Set(keys)].map(modelLabel);
+  // 시계열 틀 모델은 PROCESS 판정 방법이 아니다(trend-decision.md 9절) — 그 키가 evidence에 있어도 이름표에 넣지 않는다.
+  return [...new Set(keys)].map(modelLabel).filter((label) => label.frame !== 'trend');
 }
 
 /**

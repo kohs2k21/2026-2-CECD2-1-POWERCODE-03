@@ -14,7 +14,8 @@ import { HARD_TERM, SOFT_TERM, errorCode, softCondition } from "@/features/detec
 import type { RuleSetState, SoftRuleField } from "@/features/detection/rules/ruleSetApi";
 import { DASH, msText, numberText, percentText, stampText } from "@/features/operations/format";
 import { frameName, frameOfModelKey, frameText, frameTrainable, methodsOfFrame, modelFrames, notTrainableReason, type ModelFrame } from "@/features/detection/models/modelFrames";
-import { CAUSE_LABELS, hoursText, methodBadge, undecided } from "./methodStatus";
+import { CAUSE_LABELS, hoursText, methodBadge, trendMethodBadge, undecided } from "./methodStatus";
+import { trendText } from "@/features/trend/trendLabels";
 import type { ActiveModel, MethodPeriod, MethodStatus, MethodStatusReport, OperationalState } from "./operationsApi";
 import { useMethodStatus } from "./useOperations";
 import { detectionSections, sectionReturnTo } from "../detectionToc";
@@ -41,7 +42,8 @@ const ratio = (count: number, runs: number) => `${numberText(count)} (${percentT
 /** 상태 배지 + 실행 수치 칸(와이어프레임 statCells). 실행 0이면 수치 칸은 비운다. */
 const StatCells = ({ method, report, now }: { method: MethodStatus | undefined; report: MethodStatusReport; now: number }) => {
   if (!method) return <TableCell colSpan={STAT_HEAD.length}>{DASH}</TableCell>;
-  const badge = methodBadge(method, report.firstRunWaitMs, now);
+  // 시계열 모델 항목(서버 frame='trend')은 판정 실패 비율만 본다(사용자 11/30).
+  const badge = (method.frame === "trend" ? trendMethodBadge : methodBadge)(method, report.firstRunWaitMs, now);
   const cells: ReactNode[] = method.runs === 0
     ? ["0", DASH, DASH, DASH, DASH, DASH, DASH, DASH]
     : [
@@ -221,9 +223,10 @@ export const OperationsOverview = ({ state, rules, fields, methods, frames, onRe
                 <TableBody>
                   {slots.map(({ frame, models: inSlot }) => (inSlot.length ? inSlot.map((model) => {
                     const stat = statOf(`ml:${model.modelKey}`, model.configVersionId);
-                    // 시계열 모델은 PROCESS 판정 방법이 아니라 방법별 집계(행 판정 시도에서 셈)에 실행이 잡히지 않는다 — 실행 0을 "점검 필요"로 보이지 않게
-                    // 상태·집계 칸을 비운다(—). 시계열 판정 집계(대상 × 분, 판정 실패만 기준)는 시계열 판정 조회와 함께 붙인다(operations-ui.md).
-                    const shownStat = frame === "trend" || model.frame === "trend" ? undefined : stat;
+                    // 시계열 모델: 서버가 시계열 판정 표에서 센 항목(frame='trend')만 보인다. 그 값이 없는 예전 서버 응답(행 판정에서만 세어 늘 실행 0)은
+                    // "점검 필요"를 잘못 보이지 않게 상태·집계 칸을 비운다(—).
+                    const trendRow = frame === "trend" || model.frame === "trend";
+                    const shownStat = trendRow && stat?.frame !== "trend" ? undefined : stat;
                     return (
                       <TableRow key={model.configVersionId} data-method={`ml:${model.modelKey}`} data-frame={frame ?? "unknown"}>
                         <TableHead scope="row" className="h-auto font-normal">
@@ -246,7 +249,8 @@ export const OperationsOverview = ({ state, rules, fields, methods, frames, onRe
             </div>
             {!models.length && <p className="text-sm text-muted-foreground" data-no-model>운영 중인 {ML_TERM}이 없습니다. 룰만으로 판정합니다.</p>}
             {/* 상태 기준 설명: 두 표의 상태 열에 공통이라 마지막 표 바로 아래에 작게. */}
-            <p className="text-xs text-muted-foreground" data-status-criteria>{criteriaText(report.firstRunWaitMs)} · 판단하지 않은 경우(예: 종료 시각 없음)는 성공으로 셉니다</p>
+            <p className="text-xs text-muted-foreground" data-status-criteria>{criteriaText(report.firstRunWaitMs)} · 판단하지 않은 경우(예: 종료 시각 없음)는 성공으로 셉니다
+              {report.methods.some((method) => method.frame === "trend") && <span data-trend-criteria> · {trendText.statusCriteria}</span>}</p>
           </>
         )}
       </Part>

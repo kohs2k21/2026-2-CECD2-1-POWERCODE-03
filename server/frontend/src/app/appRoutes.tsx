@@ -49,6 +49,8 @@ export const appRoutes: RouteObject[] = [
           { path: "/analysis/d/:decisionId", element: <AnalysisPage /> },
           { path: paths.analysisIncidents, element: <AnalysisPage /> },
           { path: "/analysis/incidents/:incidentId", element: <AnalysisPage /> },
+          { path: paths.analysisTrends, element: <AnalysisPage /> },
+          { path: "/analysis/trends/:episodeId", element: <AnalysisPage /> },
           { path: paths.settings, element: <SettingsPage /> },
           ...legacyPaths.map((path) => ({ path, element: <LegacyRedirect /> })),
           {

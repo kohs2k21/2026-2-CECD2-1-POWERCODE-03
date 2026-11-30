@@ -12,8 +12,11 @@ export type RiskFloor = (typeof riskFloors)[number];
 export const NOTIFICATION_WINDOW_DAYS = { default: 7, min: 1, max: 30 } as const;
 export const isWindowDays = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value >= NOTIFICATION_WINDOW_DAYS.min && value <= NOTIFICATION_WINDOW_DAYS.max;
-/** includeJobs: 작업 알림(학습·비교 평가 종료) 켜기. 서버는 관리자에게만 작업 알림을 만든다(설정 화면도 관리자만 보인다). */
-export type NotificationSettings = { decisionBasis: DecisionBasis; minRiskLevel: RiskFloor; includeUnrated: boolean; windowDays: number; includeJobs: boolean };
+/**
+ * includeJobs: 작업 알림(학습·비교 평가 종료) 켜기. 서버는 관리자에게만 작업 알림을 만든다(설정 화면도 관리자만 보인다).
+ * includeTrend: 시계열 이상 구간 알림 켜기(모든 사용자, 위험도가 없어 includeUnrated일 때만 보임). 예전 서버 응답에 없으면 true(서버 기본값).
+ */
+export type NotificationSettings = { decisionBasis: DecisionBasis; minRiskLevel: RiskFloor; includeUnrated: boolean; windowDays: number; includeJobs: boolean; includeTrend: boolean };
 export const notificationViews = ["unread", "all"] as const;
 export type NotificationView = (typeof notificationViews)[number];
 
@@ -87,11 +90,19 @@ export type JobNotification = Base & {
     replacementRecommended: boolean;
   };
 };
-export type NotificationItem = DecisionNotification | IncidentNotification | ProtocolNotification | JobNotification;
+/** 시계열 이상 구간 알림(notifications.md 시계열 알림 절, trend-decision.md 12절): 구간 1개 = 알림 1건, 시각 = 구간 열린 시각, 사유 opened, 위험도 없음. */
+export type TrendNotification = Base & {
+  type: "trend";
+  reason: "opened";
+  trend: { episodeId: string; sourceId: string; adapterType: string; processId: string; openedAt: string; status: "open" | "closed"; anomalousTicks: number };
+};
+export type NotificationItem = DecisionNotification | IncidentNotification | ProtocolNotification | JobNotification | TrendNotification;
 export type NotificationList = {
   latestSeq: string;
   /** 작업 알림 대상 중 가장 늦은 종료 시각(모두 읽음 jobsThrough로 보냄). 작업 알림이 없거나 꺼졌으면 null. */
   latestJobAt: string | null;
+  /** 시계열 알림 대상 중 가장 늦은 구간 열린 시각(모두 읽음 trendThrough로 보냄). 없거나 꺼졌으면 null. */
+  latestTrendAt: string | null;
   readThrough: string;
   /** truncatedBy: 범위를 정한 쪽 — days(조회 기간) / events(최근 이벤트 수 상한) / null(잘림 없음). */
   window: { events: number; days: number; fromSeq: string; truncated: boolean; truncatedBy: "days" | "events" | null };
@@ -101,9 +112,9 @@ export type NotificationList = {
   nextCursor: string | null;
   items: NotificationItem[];
 };
-/** 종류별 미확인 수(합 = unreadCount). 상단 메뉴 이상 분석 배지 = decision + incident, 탐지 설정 배지 = job. 일반 사용자는 protocol·job 0. */
-export type UnreadByType = { decision: number; incident: number; protocol: number; job: number };
-export type UnreadCount = { latestSeq: string; latestJobAt: string | null; unreadCount: number; unreadByType: UnreadByType };
+/** 종류별 미확인 수(합 = unreadCount). 상단 메뉴 이상 분석 배지 = decision + incident + trend, 탐지 설정 배지 = job. 일반 사용자는 protocol·job 0. 예전 서버(trend 없음)는 0. */
+export type UnreadByType = { decision: number; incident: number; protocol: number; job: number; trend: number };
+export type UnreadCount = { latestSeq: string; latestJobAt: string | null; latestTrendAt: string | null; unreadCount: number; unreadByType: UnreadByType };
 export type StoredLayout = { version: number; items: { i: string; x: number; y: number; w: number; h: number }[] };
 export type MySettings = {
   notifications: NotificationSettings & { isDefault: boolean; updatedAt: string | null };
@@ -128,8 +139,10 @@ export const parseNotificationSettings = (value: unknown, what = "알림 설정"
   if (!obj(value)) return fail(what);
   const decisionBasis = oneOf(value.decisionBasis, decisionBases);
   const minRiskLevel = oneOf(value.minRiskLevel, riskFloors);
-  if (!decisionBasis || !minRiskLevel || typeof value.includeUnrated !== "boolean" || !isWindowDays(value.windowDays) || typeof value.includeJobs !== "boolean") return fail(what);
-  return { decisionBasis, minRiskLevel, includeUnrated: value.includeUnrated, windowDays: value.windowDays, includeJobs: value.includeJobs };
+  if (!decisionBasis || !minRiskLevel || typeof value.includeUnrated !== "boolean" || !isWindowDays(value.windowDays) || typeof value.includeJobs !== "boolean"
+    || (value.includeTrend !== undefined && typeof value.includeTrend !== "boolean")) return fail(what);
+  return { decisionBasis, minRiskLevel, includeUnrated: value.includeUnrated, windowDays: value.windowDays, includeJobs: value.includeJobs,
+    includeTrend: value.includeTrend !== false };
 };
 
 const parseRisk = (value: Obj): Risk | null => {
@@ -183,6 +196,13 @@ export const parseNotificationItem = (value: unknown): NotificationItem | null =
     return { ...base, type: "job", reason: "finished", job: { id: j.id, kind, status, errorCode: str(j.errorCode), finishedAt: str(j.finishedAt) ?? value.notifiedAt,
       configVersionId: str(j.configVersionId), failedCount: count(j.failedCount) ? j.failedCount : null, replacementRecommended: j.replacementRecommended === true } };
   }
+  if (value.type === "trend" && obj(value.trend) && value.reason === "opened" && /^trend:[1-9]\d{0,18}$/.test(value.key)) {
+    const t = value.trend;
+    if (typeof t.episodeId !== "string" || value.key !== `trend:${t.episodeId}` || typeof t.adapterType !== "string" || !t.adapterType
+      || typeof t.processId !== "string" || !t.processId) return null;
+    return { ...base, type: "trend", reason: "opened", trend: { episodeId: t.episodeId, sourceId: str(t.sourceId) ?? "", adapterType: t.adapterType, processId: t.processId,
+      openedAt: str(t.openedAt) ?? value.notifiedAt, status: t.status === "closed" ? "closed" : "open", anomalousTicks: count(t.anomalousTicks) ? t.anomalousTicks : 0 } };
+  }
   return null;
 };
 
@@ -193,6 +213,7 @@ export const parseNotificationList = (value: unknown): NotificationList => {
   return {
     latestSeq: String(value.latestSeq),
     latestJobAt: jobAt(value.latestJobAt),
+    latestTrendAt: jobAt(value.latestTrendAt),
     readThrough: String(value.readThrough),
     window: { events: Number(w.events) || 0, days: Number(w.days) || 0, fromSeq: String(w.fromSeq ?? "1"), truncated: w.truncated === true,
       truncatedBy: oneOf(w.truncatedBy, ["days", "events"] as const) },
@@ -208,16 +229,21 @@ export const parseNotificationList = (value: unknown): NotificationList => {
 export const parseUnreadCount = (value: unknown): UnreadCount => {
   if (!obj(value) || !SEQ.test(String(value.latestSeq)) || !count(value.unreadCount) || !obj(value.unreadByType)) return fail("알림 수");
   const { decision, incident, protocol, job } = value.unreadByType;
-  if (!count(decision) || !count(incident) || !count(protocol) || !count(job) || decision + incident + protocol + job !== value.unreadCount) return fail("알림 수");
-  return { latestSeq: String(value.latestSeq), latestJobAt: jobAt(value.latestJobAt), unreadCount: value.unreadCount, unreadByType: { decision, incident, protocol, job } };
+  const trend = value.unreadByType.trend ?? 0;
+  if (!count(decision) || !count(incident) || !count(protocol) || !count(job) || !count(trend) || decision + incident + protocol + job + trend !== value.unreadCount) return fail("알림 수");
+  return { latestSeq: String(value.latestSeq), latestJobAt: jobAt(value.latestJobAt), latestTrendAt: jobAt(value.latestTrendAt), unreadCount: value.unreadCount,
+    unreadByType: { decision, incident, protocol, job, trend } };
 };
-/** 상단 메뉴 이상 분석 배지 수: 판정·사건 알림 미확인(프로토콜 알림은 넣지 않음, 와이어프레임 badgeAnalysis = 판정 알림). */
-export const analysisUnread = (value: UnreadCount) => value.unreadByType.decision + value.unreadByType.incident;
+/** 상단 메뉴 이상 분석 배지 수: 판정·사건·시계열 알림 미확인(프로토콜 알림은 넣지 않음 — 시계열 합산은 사용자 11/30). */
+export const analysisUnread = (value: UnreadCount) => value.unreadByType.decision + value.unreadByType.incident + value.unreadByType.trend;
 /** 상단 메뉴 탐지 설정 배지 수: 작업 알림 미확인(와이어프레임 badgeDetect, 관리자만 — 일반 사용자는 서버가 0). */
 export const detectionUnread = (value: UnreadCount) => value.unreadByType.job;
-/** 모두 읽음 본문: 판정 순번과(있으면) 작업 알림 경계를 같은 배지 응답에서 보낸다(본 것까지만 읽음). */
-export const readAllRequest = (value: Pick<UnreadCount, "latestSeq" | "latestJobAt">): ReadRequest =>
-  value.latestJobAt ? { through: value.latestSeq, jobsThrough: value.latestJobAt } : { through: value.latestSeq };
+/** 모두 읽음 본문: 판정 순번과(있으면) 작업·시계열 알림 경계를 같은 배지 응답에서 보낸다(본 것까지만 읽음). */
+export const readAllRequest = (value: Pick<UnreadCount, "latestSeq" | "latestJobAt"> & { latestTrendAt?: string | null }): ReadRequest => ({
+  through: value.latestSeq,
+  ...(value.latestJobAt ? { jobsThrough: value.latestJobAt } : {}),
+  ...(value.latestTrendAt ? { trendThrough: value.latestTrendAt } : {}),
+});
 
 const parseLayout = (value: unknown): StoredLayout | null => {
   if (!obj(value) || !Number.isInteger(value.version) || !Array.isArray(value.items)) return null;
@@ -236,7 +262,7 @@ export const readNotificationList = async (params: { view: NotificationView; cur
   parseNotificationList(await httpClient.get<unknown>("/api/notifications", {
     params: { view: params.view, limit: params.limit ?? 20, cursor: params.cursor ?? undefined }, signal }));
 export const readUnreadCount = async (signal?: AbortSignal) => parseUnreadCount(await httpClient.get<unknown>("/api/notifications/unread-count", { signal }));
-export type ReadRequest = { through: string; jobsThrough?: string } | { items: { key: string; seq: string }[] };
+export type ReadRequest = { through: string; jobsThrough?: string; trendThrough?: string } | { items: { key: string; seq: string }[] };
 export const markNotificationsRead = async (body: ReadRequest) => {
   const value = await httpClient.post<unknown>("/api/notifications/read", body);
   const count = parseUnreadCount(value);

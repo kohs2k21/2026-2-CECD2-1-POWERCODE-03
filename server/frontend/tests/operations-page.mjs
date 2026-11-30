@@ -627,4 +627,26 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   await app.cleanup();
 }
 
+// 10) 시계열 집계가 오는 서버(항목 frame='trend'): 시계열 줄에 실행·미판정 수치, 상태는 판정 실패 비율만(미판정 40%여도 정상), 표 아래 시계열 기준 문장.
+{
+  const T1 = "7a1c2e3d-4b5f-4a60-9c71-8d2e3f4a5b61";
+  const trendModel = { configVersionId: T1, modelKey: "trend-iforest", frame: "trend", displayName: "V1", activatedAtRevision: 8 };
+  operational = { ...freshState(), activeModelSet: { ...freshState().activeModelSet, revision: 8, models: [model, trendModel] } };
+  routes = baseRoutes({
+    "GET /api/operations/method-status": (target) => {
+      const base = report(target.searchParams.get("period"));
+      return json({ ...base, methods: [...base.methods, stat({ methodId: "ml:trend-iforest", category: "ml", modelVersionId: T1, frame: "trend", runs: 720, succeeded: 430, notReady: 288, failed: 2,
+        anomalous: 9, causes: [{ cause: "insufficient_traffic", count: 280 }, { cause: "invalid_score", count: 2 }], elapsedP95Ms: 2600 })] });
+    },
+  });
+  const app = await mount("/detection/operations");
+  await wait(() => app.row("ml:trend-iforest").includes("720"), "trend row with counts");
+  const row = app.row("ml:trend-iforest");
+  assert.ok(row.includes("정상") && !row.includes("점검 필요") && !row.includes("주의"), row);
+  assert.ok(row.includes("건수 부족 280") && row.includes("점수 계산 오류 2"), "trend cause labels");
+  const criteria = text(app.renderer.root.findAll((node) => node.props["data-status-criteria"] !== undefined && typeof node.type === "string")[0].children);
+  assert.ok(criteria.includes("시계열 모델은 판정 실패 비율만 상태 기준으로 봅니다"), criteria);
+  await app.cleanup();
+}
+
 console.log("operations page tests passed: status badges, overview, retire, restore, replace 3 steps, stale, production block, trend slot and trend apply");

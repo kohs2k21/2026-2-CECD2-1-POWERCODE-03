@@ -1,9 +1,9 @@
 import { getStoredToken } from '../auth/session';
-import { consumeDecisionStream, type InterimDecisionEvent } from './decision-stream.api';
+import { consumeDecisionStream, type InterimDecisionEvent, type TrendStreamEvent } from './decision-stream.api';
 import type { ProcessDecision } from './pipeline.api';
 
 /**
- * 저장 판정 SSE(`GET /api/pipeline/events?include=interims`)를 탭 하나에서 연결 1개로 나눠 쓴다.
+ * 저장 판정 SSE(`GET /api/pipeline/events?include=interims,trend`)를 탭 하나에서 연결 1개로 나눠 쓴다(시계열 구간 이벤트는 순번 없이 알림 갱신 신호로만).
  * 알림 배지(모든 화면)와 이상 분석 목록이 각자 연결을 열면 HTTP/1.1 같은 origin 동시 연결 6개 중 2개를 늘 점유한다.
  *
  * - 구독자마다 자기 커서(`after`)를 가진다. 연결은 구독자 커서 중 가장 앞선 위치부터 받고, 각 구독자에게는 자기 커서보다 뒤 이벤트만 준다
@@ -22,6 +22,8 @@ export type DecisionStreamSubscriber = {
   /** 이 순번 다음 이벤트부터 받는다(`"0"` 이상 정수 문자열). */
   after: string;
   onEvent: (event: DecisionStreamEvent, eventId: string) => void;
+  /** 새 시계열 이상 구간(`event: trend`, 순번 없음 — 커서를 움직이지 않는다). 연결이 받은 뒤 구독한 모든 구독자에게 준다. */
+  onTrend?: (event: TrendStreamEvent) => void;
   /** 연결이 열렸을 때(이미 열린 연결에 구독하면 바로 한 번). */
   onOpen?: () => void;
   /** 연결이 끊겨 재연결을 기다릴 때. 실패면 오류 문구, 서버가 정상 종료했으면 null. */
@@ -98,6 +100,10 @@ const connect = async (connection: Connection): Promise<void> => {
         each(connection, (subscription) => subscription.subscriber.onOpen?.());
       },
       (value, id) => dispatch(connection, controller, { kind: 'interim', value }, id),
+      (value) => {
+        if (controller !== connection.controller || connection.token !== getStoredToken()) return;
+        each(connection, (subscription) => subscription.subscriber.onTrend?.(value));
+      },
     );
   } catch (reason) {
     if (!controller.signal.aborted) error = reason instanceof Error ? reason.message : String(reason);

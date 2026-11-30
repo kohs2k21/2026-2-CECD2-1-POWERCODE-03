@@ -170,7 +170,7 @@ for (const [count, status, label, badge] of [[3, 200, "알림 · 읽지 않음 3
   assert.deepEqual(marks.map((n) => text(n.children)), badge === null ? [] : [badge]);
   await app.cleanup();
 }
-assert.ok(requests.some((r) => r.path === "/api/pipeline/events" && r.search === "?include=interims"), "bell listens to the decision stream for refreshes");
+assert.ok(requests.some((r) => r.path === "/api/pipeline/events" && new URLSearchParams(r.search).get("include") === "interims,trend"), "bell listens to the decision stream (with trend episode events) for refreshes");
 
 // 2-1b) 상단 메뉴 이상 분석 배지(와이어프레임 badgeAnalysis): 알림 버튼과 같은 조회의 판정+사건 미확인(프로토콜 제외), 99 초과 99+,
 // 0·조회 실패·형식 오류는 숨김(실패는 알림 버튼 ?), 탐지 설정 배지는 없음(작업 알림 없음).
@@ -242,7 +242,7 @@ assert.ok(requests.some((r) => r.path === "/api/pipeline/events" && r.search ===
   await wait(() => requests.some((r) => r.method === "POST"), "item read sent");
   await tick(250);
   assert.equal(app.client.getQueryData(["notifications-unread", "user-1"]).unreadCount, 1, "stale count started before the read does not overwrite it");
-  assert.deepEqual(app.client.getQueryData(["notifications-unread", "user-1"]).unreadByType, { decision: 1, incident: 0, protocol: 0, job: 0 }, "read response carries per-type counts for the menu badge");
+  assert.deepEqual(app.client.getQueryData(["notifications-unread", "user-1"]).unreadByType, { decision: 1, incident: 0, protocol: 0, job: 0, trend: 0 }, "read response carries per-type counts for the menu badge (trend 0 when the server has none)");
   slow = false;
   assert.deepEqual(requests.filter((r) => r.method === "POST").at(-1).body, { items: [{ key: `job:${U1}`, seq: "120" }] });
   await click(buttons(app, "모두 읽음")[0]);
@@ -337,7 +337,7 @@ for (const truncatedBy of ["events", "days", null]) {
   assert.ok(app.shown().includes("중간 판정부터") && app.shown().includes("최종(부분 포함)") && app.shown().includes("최종 완료만"));
   await act(async () => radio().props.onValueChange("final_complete"));
   await wait(() => app.shown().includes("관리자 계정 알림 설정 반영 · 알림 목록·배지에 바로 적용"), "saved status");
-  assert.deepEqual(requests.filter((r) => r.method === "PUT").at(-1).body, { notifications: { decisionBasis: "final_complete", minRiskLevel: "info", includeUnrated: true, windowDays: 7, includeJobs: true } });
+  assert.deepEqual(requests.filter((r) => r.method === "PUT").at(-1).body, { notifications: { decisionBasis: "final_complete", minRiskLevel: "info", includeUnrated: true, windowDays: 7, includeJobs: true, includeTrend: true } });
   const select = app.renderer.root.findAll((n) => n.type === "select" && n.props.id === "notif-min-risk")[0];
   assert.deepEqual(select.findAllByType("option").map((o) => text(o.children)), ["위험", "주의 이상", "참고 이상"]);
   failPut = true;
@@ -355,7 +355,7 @@ for (const truncatedBy of ["events", "days", null]) {
   assert.deepEqual([text(jobsLabel.children), jobsBox().props.checked], ["작업 알림(학습·비교 평가)", true]);
   await act(async () => jobsBox().props.onCheckedChange(false));
   await wait(() => requests.filter((r) => r.method === "PUT").at(-1).body.notifications.includeJobs === false, "job notifications toggle saved");
-  assert.deepEqual(requests.filter((r) => r.method === "PUT").at(-1).body.notifications, { decisionBasis: "final_complete", minRiskLevel: "info", includeUnrated: false, windowDays: 7, includeJobs: false });
+  assert.deepEqual(requests.filter((r) => r.method === "PUT").at(-1).body.notifications, { decisionBasis: "final_complete", minRiskLevel: "info", includeUnrated: false, windowDays: 7, includeJobs: false, includeTrend: true });
   await wait(() => jobsBox().props.checked === false, "saved value shown");
   await app.cleanup();
 }
@@ -403,7 +403,7 @@ for (const truncatedBy of ["events", "days", null]) {
   await click(saveButton());
   await wait(() => requests.filter((r) => r.method === "PUT").length === putsBefore + 1, "window days saved");
   assert.deepEqual(requests.filter((r) => r.method === "PUT").at(-1).body,
-    { notifications: { decisionBasis: "final_any", minRiskLevel: "warning", includeUnrated: false, windowDays: 30, includeJobs: true } }, "all notification values are sent");
+    { notifications: { decisionBasis: "final_any", minRiskLevel: "warning", includeUnrated: false, windowDays: 30, includeJobs: true, includeTrend: true } }, "all notification values are sent");
   await wait(() => app.shown().includes("일반 사용자 계정 알림 설정 반영 · 알림 목록·배지에 바로 적용"), "saved status");
   await wait(() => unreadReads === 2, "bell count is read again after the save");
   assert.deepEqual([input().props.value, saveButton().props.disabled], ["30", true], "saved value shown, draft cleared");

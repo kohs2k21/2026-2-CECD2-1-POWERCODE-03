@@ -132,6 +132,19 @@ const plainObserver = client.getQueryCache().find({ queryKey: ["plain", "user-1"
 assert.equal(plainObserver.options.refetchInterval, false, "no automatic polling for ordinary reads");
 assert.equal(plainObserver.options.refetchOnWindowFocus, false);
 assert.equal(plainObserver.options.refetchOnReconnect, false);
+// 숨은 탭에서는 주기 조회가 쉬므로 진행 중 작업만 화면이 다시 보일 때 바로 다시 읽는다. 끝난 작업·보통 조회는 다시 읽지 않는다.
+assert.equal(jobObserver.options.refetchOnWindowFocus({ state: { data: { status: "running" } } }), "always");
+assert.equal(jobObserver.options.refetchOnWindowFocus({ state: { data: { status: "failed" } } }), false);
+{
+  const { focusManager } = await import("@tanstack/react-query");
+  const before = { running: reads.running, plain: reads.plain.length };
+  await act(async () => { focusManager.setFocused(false); });
+  await act(async () => { focusManager.setFocused(true); });
+  await wait(() => reads.running === before.running + 1, "running job reads again when the page becomes visible");
+  await tick();
+  assert.equal(reads.plain.length, before.plain, "ordinary reads do not refetch on focus");
+  focusManager.setFocused(undefined);
+}
 
 // 계정 변경: 캐시 비움 → 새 계정 key로 다시 조회
 const admin = { ...user, id: "admin-1", userType: "admin" };

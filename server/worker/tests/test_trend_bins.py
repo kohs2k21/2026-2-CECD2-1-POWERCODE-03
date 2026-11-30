@@ -217,6 +217,23 @@ class EquivalenceTest(unittest.TestCase):
         item = window.open[index][full]
         self.assertEqual((item.arrivals, item.completions, item.elapsed, window.open_values), (0, 1, [1000.0], 1))
 
+    def test_removing_from_missing_bin_or_key_warns_without_creating_entries(self) -> None:
+        window = BinWindow(SOURCE, ta.TIMEZONE, 15, ta.bin_of(START))
+        full, other = (SOURCE, *KEYS[0]), (SOURCE, *KEYS[1])
+        index = ta.bin_of(START) + 1
+        window._add(full, "arrival", index, None, 1)
+        for key, target, kind, payload in ((other, index, "arrival", None),            # 칸은 있고 키 항목 없음
+                                           (other, index, "completion", (True, 900.0)),
+                                           (full, index + 1, "arrival", None),         # 칸 자체가 없음
+                                           (full, index + 1, "completion", (False, None))):
+            with self.subTest(key=key, bin=target - index, kind=kind):
+                with self.assertLogs("detector.trend_bins", level="WARNING") as logs:
+                    window._add(key, kind, target, payload, -1)
+                self.assertEqual(logs.output, [f"WARNING:detector.trend_bins:trend_bins_missing_contribution kind={kind} bin={target}"])
+        self.assertEqual(sorted(window.open), [index])
+        self.assertEqual(list(window.open[index]), [full])
+        self.assertEqual((window.open[index][full].arrivals, window.open_values), (1, 0))
+
     def test_late_row_outside_every_future_window_is_dropped(self) -> None:
         key = KEYS[2]
         old = START + timedelta(minutes=1, seconds=5)

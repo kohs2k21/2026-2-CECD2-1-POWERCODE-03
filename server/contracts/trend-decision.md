@@ -1,7 +1,7 @@
 Created: 2026-11-30T17:24:23+09:00
-Updated: 2026-11-30T19:54:25+09:00
+Updated: 2026-11-30T21:08:24+09:00
 Author: Claude Code (Detector 세션 builder)
-Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API·화면은 후속 구현
+Status: draft — 계약·DB(migration 035·036)·Detector 판정 작업 구현, API·화면은 후속 구현
 
 # 시계열 판정 계약 v1 (이상 ML 시계열 틀)
 
@@ -12,7 +12,7 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
 - 표기
   - **[확정 11/30 — 구현 전]**: 계약은 확정. API·화면 코드는 후속 구현 변경에서 적용
   - **[확정 11/30 — 구현: 판정 작업]**: Detector 판정 작업(`worker/detector/trend_runner.py`·`trend_store.py`, 16절)이 적용함. 같은 절의 API·화면 몫은 후속
-  - **[구현 — migration 035]**: DB 표·제약·권한은 이 계약과 함께 들어감(`infra/migrations/035_trend_decisions.sql`, `infra/scripts/database-roles.sql` 035 블록)
+  - **[구현 — migration 035]**: DB 표·제약·권한은 이 계약과 함께 들어감(`infra/migrations/035_trend_decisions.sql`, `infra/scripts/database-roles.sql` 035 블록). 판정 시각 색인은 `infra/migrations/036_trend_decision_time_index.sql`(6절)
   - **[제안]**: 판정 작업 구현에서 세부를 정하고 이 계약을 고친다
 
 ## 1. 판정 단위 [확정 11/30 — 구현: 판정 작업]
@@ -86,7 +86,7 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
 - 판정 작업은 회차마다 운영 상태(`ops_operational_state`)를 한 번 읽어 활성 집합 리비전을 고정하고, 스냅샷의 시계열 틀 항목(`frame`, 없으면 `row`로 읽으므로 시계열 항목은 `frame='trend'`인 것)을 그 회차의 모델로 쓴다. 판정 행 `active_model_set_revision` = 그 리비전, `model_version_id` = 그 항목의 `configVersionId`, `method_id` = `ml:<modelKey>`
 - 회차 안의 tick은 모두 같은 리비전을 쓴다. 행 틀(PROCESS 판정)과는 따로 고정한다(서로 기다리지 않음)
 
-## 6. 표 `run_trend_decisions` [구현 — migration 035]
+## 6. 표 `run_trend_decisions` [구현 — migration 035·036]
 
 | 열 | 형식 | 규칙 |
 |---|---|---|
@@ -111,7 +111,7 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
 | `decided_at` | timestamptz NOT NULL DEFAULT `clock_timestamp()` | 서버 시각 |
 
 - 유일: `(source_id, adapter_type, process_id, tick_at)`. 같은 tick을 다시 처리해도 `INSERT … ON CONFLICT DO NOTHING`으로 첫 결과를 남긴다(과거 판정 불변). 판정 INSERT가 `RETURNING`으로 행을 돌려준 경우(실제로 들어간 경우)에만 그 tick으로 구간을 열거나 갱신한다(`anomalous_ticks`·`max_score`·`last_anomalous_tick_at`·`not_ready_minutes`). 0행이면 구간을 건드리지 않는다. 그래서 **그 tick으로 하는 모든 구간 닫기(8절 (a))·열기·갱신과 판정 INSERT**를 savepoint 하나로 묶고, 판정 INSERT가 0행이면 그 savepoint로 되돌린다(앞 구간을 닫은 동작까지 함께 되돌림). 런타임 역할에는 INSERT만 있다(UPDATE·DELETE 없음)
-- 색인: 유일 키(키·tick 범위 조회 — PROCESS 판정 연결·구간의 tick 목록), `episode_id`(부분 색인)
+- 색인: 유일 키(키·tick 범위 조회 — PROCESS 판정 연결·구간의 tick 목록), `episode_id`(부분 색인), `(model_version_id, decided_at)`(036 — API 운영 상태 집계, 모델 버전 + 최근 1시간·24시간, 12.1절)
 
 ## 7. evidence `trend-evidence-v1` [확정 11/30 — 구현: 판정 작업, 키 이름 확정]
 
@@ -239,7 +239,7 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
 - 실행 단위: (키 × tick) 판정 행 1개(`run_trend_decisions` 1행)
 - 완료 시각 p95: 판정 행의 `decided_at − evidence.window.watermarkAt`의 p95(칸 확정 뒤 판정이 저장되기까지 걸린 시간)
 - 주의·점검 기준: `status='failed'`만 세는 것을 권고한다. `not_ready`(미판정)는 희소 키·새 키에서 흔한 정상 상태라 기준에 넣지 않는다. 화면의 기준값·문구 결정은 WebUI·사용자 몫
-- 집계: API가 `run_trend_decisions`에서 직접 센다(별도 집계 표·Detector 쓰기 없음)
+- 집계: API가 `run_trend_decisions`에서 직접 센다(별도 집계 표·Detector 쓰기 없음). 모델 버전 + `decided_at` 범위 조건은 색인 `(model_version_id, decided_at)`(6절, migration 036)을 쓴다
 
 ## 13. 권한·저장 [구현 — migration 035]
 
@@ -251,6 +251,7 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
 
 - 칸 닫힘 직전에 저장 시각을 받고 판정 작업이 읽은 뒤 커밋된 행은 그 칸에 빠지고 지연 건수에도 잡히지 않을 수 있다(작업 알림 종료 시각과 같은 종류의 한계, 드묾). 판정 작업은 칸 b 닫힘 시각 + 2초에 (앞 읽기 끝 − 10초, b 닫힘 시각]을 읽은 뒤 곧바로 칸 b를 닫는다(16절). 그래서 칸 b에 들어갈 행은 저장 시각이 b 닫힘 이하여도 그 읽기 뒤에(대략 b 닫힘 + 2초 뒤) 커밋되면 b에서 빠진다. 다음 읽기의 10초 겹침이 다시 살리는 것은 그때 아직 열린 칸(b + 1 이후)에 들어갈 기여뿐이다
 - 같은 실행의 리비전이 칸 닫힘 뒤 다른 칸으로 옮겨 기한 안에 저장되면, 판정 작업은 이미 닫힌 앞 칸 값을 바꾸지 않는다(2절). 공용 `aggregate_rows`를 창 전체에 한 번에 돌리는 계산(시험·재계산)은 앞 칸에서 그 기여를 빼므로 이 경우만 값이 다르다. 저장 시각이 더 늦은데 리비전 번호가 더 낮은 행도 같은 실행의 기여로 바꾸지 않는다(드묾). 같은 저장 시각의 리비전은 낮은 번호부터 읽는다(16절)
+- 관측 읽기(서버 쪽 커서)는 커서를 연 시점의 스냅샷을 보고, 앞 리비전 조회는 READ COMMITTED의 별도 문장이라 새 스냅샷을 쓴다. 그래서 같은 실행의 낮은 리비전이 높은 리비전보다 늦게 커밋돼 커서를 연 뒤에 보이면, 더하지 않은 그 기여를 빼려 한다(16절 리비전 단서). 같은 칸·키에 빼려는 것과 같은 기여(유입 1건, 또는 같은 처리시간·실패 여부의 완료)가 없으면 방어 처리로 빼지 않고 경고 로그만 남겨 값이 맞는다. 있으면 다른 행의 기여가 1건 빠진다(드묾)
 - (키, tick)마다 savepoint 1개를 쓰므로 키가 64개를 넘는 tick은 한 트랜잭션 안의 subtransaction이 64개를 넘는다(PostgreSQL 세션 캐시 초과 — 같은 트랜잭션을 보는 다른 세션의 가시성 검사가 느려질 수 있음). 키가 많아지면 묶음 단위 savepoint로 바꾼다
 - 늦게 도착 판단은 PROCESS 판정 관측(리비전)의 저장 시각 기준이다. 같은 실행의 앞 리비전이 기한 안에 저장됐으면 칸에는 앞 리비전 값으로 들어가 있을 수 있다
 - `END_TIME`이 START와 다른 분인 행이 START 칸은 닫혔고 END 칸은 아직 닫히기 전에 저장되면, 완료 지표(END 칸)에는 들어가고 유입(START 칸)에서는 빠진다(지연 도착으로만 셈, 드묾). END가 없거나 해석할 수 없는 행은 두 지표가 같은 START 칸이라 생기지 않는다
@@ -284,7 +285,7 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
   - 읽기: `data_observations`(층 `P`) ⋈ `data_processes`의 필요한 열 9개(관측 id·`persisted_at`·`execution_id`·`revision_no`·키·두 원천 시각·상태)만, `source_id` = 버전 원본, `persisted_at` 범위(색인 `data_observations_source_persisted_idx`(source_id, persisted_at) 범위 + `data_processes` 기본 키), (persisted_at, revision_no, id) 순, 서버 쪽 커서로 5,000행씩. 칸 b를 닫기 전에 (앞 읽기 끝 − 10초, b 닫힘 시각]을 읽고(겹친 행은 관측 id로 한 번만), 첫 읽기는 첫 칸 시작 − 5분부터
   - 행은 자기 칸(유입 = START 분, 완료 = END 분, END 없음·해석 실패면 START 분)의 열린 칸 누적값(건수, 완료 처리시간 값)에 더하고 버린다. 칸 닫힘 뒤 저장된 기여는 그 칸에 넣지 않고 지연 건수로만 센다(관측 리비전당 1). 앞으로 판정할 어떤 tick의 창에도 들지 않는 칸만 가리키는 지연 행은 어느 `lateRows`에도 들지 않으므로(7절) 받을 때 버린다. 원천 시각이 저장 시각보다 5분 넘게 앞선(미래) 칸 기여는 버린다(시계 차이 허용 폭, 메모리에 오래 남지 않게)
   - 칸 b는 b 닫힘 시각까지 읽은 뒤 한 번 닫아 키별 칸 값(`trend_aggregation.bin_values`)과 정렬된 처리시간(numpy)으로 남기고, 창 W칸(짧은 창 5칸 이상)만 둔다. 닫힌 칸 값은 바꾸지 않는다
-  - 리비전: 실행마다 유입·완료 각각 기한 안 최신 리비전 1개(공용 규칙). 리비전 2 이상 행이 오면 그 실행의 앞 리비전을 DB에서 읽어(유일 키 (execution_id, revision_no) 색인, 서버 쪽 커서를 읽는 중에 같은 연결로 조회) 열린 칸의 앞 기여를 빼고 바꾼다. 읽는 순서 때문에 그 조회에 걸리는 앞 리비전은 모두 이미 읽어 더한 행이다. 없는 기여를 빼려 하면(방어) 빼지 않고 경고 로그를 남긴다
+  - 리비전: 실행마다 유입·완료 각각 기한 안 최신 리비전 1개(공용 규칙). 리비전 2 이상 행이 오면 그 실행의 앞 리비전을 DB에서 읽어(유일 키 (execution_id, revision_no) 색인, 서버 쪽 커서를 읽는 중에 같은 연결로 조회) 열린 칸의 앞 기여를 빼고 바꾼다. 읽는 순서 때문에 그 조회에 걸리는 앞 리비전은 모두 이미 읽어 더한 행이다. 단, 관측 읽기는 서버 쪽 커서를 연 시점의 스냅샷 기준이고 앞 리비전 조회는 READ COMMITTED의 별도 문장이라 새 스냅샷을 쓰므로, 커서를 연 뒤 커밋된 낮은 리비전은 예외다(아직 더하지 않은 행이 조회에 걸림 — 14절 한계). 없는 기여를 빼려 하면(방어 — 칸·키 항목이 없을 때 포함) 빼지 않고 경고 로그(`trend_bins_missing_contribution`)를 남긴다
   - 공용 모듈과 같은 값: 칸 b 값 = `aggregate_rows(b 닫힘 이하 저장 행, apply_lateness=True)`의 칸 b, 지연 건수 = `late_rows`, 창 변수 = `window_values`(분위수는 같은 순서 통계량 2개를 numpy로 골라 같은 식으로 보간). 다른 점은 14절 둘째 줄 1개. 시험 `worker/tests/test_trend_bins.py`
   - 메모리·CPU 경계: 메모리 = 열린 칸(약 2~3분)의 완료 처리시간 값(1개 약 40바이트) + 닫힌 W칸의 처리시간 값(1개 8바이트) + 겹침 읽기 id(10초분) + 창 변수 계산의 일시 몫(가장 큰 키의 창 처리시간 값 × 2 — 창을 한 번 이어 붙이고 반쪽 분위수에 한 번 더 복사, 창 p95는 제자리). 추정이 1.5GB(Detector 컨테이너 4GB 중 시계열 몫)를 넘으면 그 회차를 `failed`(`trend_capacity_exceeded:<추정 바이트>`)로 로그에 남기고 상태를 버린다(판정 행 없음). 행 1건은 읽을 때 한 번만 처리한다(소규모 측정 행당 약 5.5µs, DB 읽기 제외). tick마다 키별 창 변수는 닫힌 칸 값으로 계산(처리시간 값 1개당 약 24ns)
 - evidence: 집계 뒤 실패(`failure` — 산출물 오류·`exception`·`invalid_score`·쓰기 대체 행)는 `summary`·`bins`·`lastBin`을 싣는다(`invalid_score`는 `features`도). 크기 초과는 `summary`만. 크기는 파이썬 `json.dumps`(구분자 `", "`·`": "`, UTF-8) 바이트 수가 16,384 − 1,024를 넘는지로 잰다
@@ -294,6 +295,7 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
 
 ## 이력
 
+- 2026-11-30(후속 정리): migration 036 판정 시각 색인 `(model_version_id, decided_at)`(6절·12.1절), 16절 리비전 문장에 커서 스냅샷 단서와 14절 한계 한 줄, 칸·키 항목 자체가 없을 때도 빼기 경고 로그
 - 2026-11-30(재검토 권고 반영): 같은 저장 시각 리비전은 낮은 번호부터 읽고 없는 기여 빼기는 경고만, 창 밖 칸만 가리키는 지연 행은 받을 때 버림, 메모리 추정에 창 변수 일시 몫, 14절 겹침 다시 읽기 문장(방금 닫힌 칸에 들 행은 읽은 뒤 커밋되면 빠짐)
 - 2026-11-30(판정 작업 검토 반영): 16절 칸 증분 집계(행을 한 번만 처리, 메모리 경계·상한), 진행 커서(판정 행 0건 tick도 진행), 실패 회차 대상 키·evidence(`summary`·`bins`·`lastBin`), 14절 한계 3줄(겹침 읽기 10초, 닫힌 칸 뒤 리비전, 키 64개 초과 savepoint)
 - 2026-11-30(판정 작업 구현): 16절 신설(판정 작업 위치·회차 하나만·따라잡기 상한 60·회차당 15·관측 증분 읽기·로그), 1·2·3·4·5·7·8·10절 표기 "구현: 판정 작업", `notReady.detail` 둘 다면 `reference`, evidence `notReady` 있음/없음, `minTraffic` = 산출물 값(1차 값 5), `method_id` 접두 미강제 이유, `frame` = 스냅샷 frame, 학습 쪽 늦은 행 문장

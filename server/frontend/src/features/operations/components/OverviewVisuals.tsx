@@ -224,7 +224,9 @@ export const nextView = (view: [number, number], before: number, n: number, init
   const whole = a <= 0 && b >= before;
   return n > before && !whole && b <= before ? [a + n - before, b + n - before] : startView(n, initial);
 };
-export const useZoomWindow = (n: number, { min, initial = n, onWiden }: { min: number; initial?: number; onWiden?: () => boolean }) => {
+/** 넓히기를 일으킨 조작: 휠(초점이 있는 그래프 위) 또는 키(`−`). 넓히기 실패 뒤 휠 다시 시도를 막는 데 쓴다. */
+export type WidenSource = "wheel" | "key";
+export const useZoomWindow = (n: number, { min, initial = n, onWiden }: { min: number; initial?: number; onWiden?: (source: WidenSource) => boolean }) => {
   const start = (count: number) => startView(count, initial);
   const [view, setView] = useState<[number, number]>(() => start(n));
   const seen = useRef(n);
@@ -240,11 +242,11 @@ export const useZoomWindow = (n: number, { min, initial = n, onWiden }: { min: n
   }, [n]); // eslint-disable-line react-hooks/exhaustive-deps
   const [a, b] = [Math.min(view[0], Math.max(0, n - 1)), Math.min(view[1], n)];
   /** wide = 불러온 범위 밖으로 넓혀도 되는가(그래프에 초점이 있을 때·키보드만, ui.md "그래프 조작"). */
-  const zoom = (factor: number, anchor: number, wide = true) => {
+  const zoom = (factor: number, anchor: number, wide = true, source: WidenSource = "key") => {
     const span = b - a;
     const next = zoomSpan(span, factor, min, n);
     if (next === span) {
-      if (wide && factor > 1 && span === n && onWiden?.()) {
+      if (wide && factor > 1 && span === n && onWiden?.(source)) {
         waiting.current = Math.round(span / ZOOM_IN);
         return true;
       }
@@ -282,7 +284,7 @@ const useChartControls = (box: RefObject<HTMLDivElement | null>, control: Return
         if (delta) used = c.pan(delta > 0 ? 1 : -1);
       } else if (deltaY) {
         // 초점이 없는 그래프 위의 휠(페이지를 내리려던 휠일 수 있음)은 불러온 범위 안에서만 — 더 불러오기는 그래프를 누르거나 Tab으로 초점을 준 뒤.
-        used = c.zoom(deltaY < 0 ? ZOOM_IN : 1 / ZOOM_IN, at(clientX) ?? c.to - 1, document.activeElement === element);
+        used = c.zoom(deltaY < 0 ? ZOOM_IN : 1 / ZOOM_IN, at(clientX) ?? c.to - 1, document.activeElement === element, "wheel");
       }
       if (used) event.preventDefault();
     };
@@ -398,7 +400,7 @@ export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, 
         onPointerUp={() => setDrag((current) => (current && current.start !== current.end ? { ...current, active: false } : null))}
         onPointerLeave={() => {
           setHover(null);
-          if (pointerFocus.current && document.activeElement === box.current) box.current?.blur();
+          // 수집 그래프는 조회를 일으키지 않아 포인터가 떠나도 초점을 둔다(고른 구간을 Esc로 지울 수 있게).
           setDrag((current) => (current?.active ? (current.start !== current.end ? { ...current, active: false } : null) : current));
         }}
         onBlur={() => {
@@ -453,8 +455,10 @@ export type TrendPoint = { key: string; tick: string; value: number; ratio: numb
  * 날짜별 막대 + 비율 작은 선 그래프(판정 추이 한 줄판): 위 = 날짜별 판정 수 막대(과거 옅게·오늘 진하게), 아래 = 이상 신호 비율 선(자기 눈금, 최대값 표시).
  * 막대 위 값은 올렸을 때만(툴팁), 눈금은 6개 이하로 간추린다. 휠 확대·축소(useZoomWindow), 불러온 범위보다 넓히면 onWiden으로 더 불러온다.
  */
-export const TrendChart = ({ points, label, initial, min, onWiden, canWiden = false, onReset, ratioLabel, ratioText, className }: {
-  points: TrendPoint[]; label: string; initial: number; min: number; onWiden?: () => boolean; canWiden?: boolean; onReset?: () => void;
+export const TrendChart = ({ points, label, initial, min, onWiden, canWiden = false, onReset, onPress, ratioLabel, ratioText, className }: {
+  points: TrendPoint[]; label: string; initial: number; min: number; onWiden?: (source: WidenSource) => boolean; canWiden?: boolean; onReset?: () => void;
+  /** 그래프를 누름(넓히기 실패 뒤 휠 다시 시도를 다시 허용하는 분명한 조작). */
+  onPress?: () => void;
   ratioLabel: string; ratioText: (value: number) => string; className?: string;
 }) => {
   const reduce = Boolean(useReducedMotion());
@@ -464,6 +468,8 @@ export const TrendChart = ({ points, label, initial, min, onWiden, canWiden = fa
   const { from: a, to: b } = control;
   const [hover, setHover] = useState<number | null>(null);
   const pointerFocus = useRef(false);
+  // 초점 여부를 상태로 둬 초점이 생기거나 풀리는 즉시 안내 줄을 다시 그린다.
+  const [focused, setFocused] = useState(false);
   const shown = points.slice(a, b);
   const span = Math.max(1, shown.length);
   const max = Math.max(1, ...shown.map((p) => p.value));
@@ -492,7 +498,11 @@ export const TrendChart = ({ points, label, initial, min, onWiden, canWiden = fa
         aria-label={`${label} · ←→ 날짜, +/− 기간 줄이기·늘리기, 0 기본 기간`}
         data-trend-chart=""
         data-view={`${a}-${b}`}
-        onPointerDown={() => (pointerFocus.current = true)}
+        onPointerDown={() => {
+          pointerFocus.current = true;
+          onPress?.();
+        }}
+        onFocus={() => setFocused(true)}
         onPointerMove={(event: PointerEvent<HTMLDivElement>) => setHover(indexAt(event.clientX))}
         onPointerLeave={() => {
           setHover(null);
@@ -501,6 +511,7 @@ export const TrendChart = ({ points, label, initial, min, onWiden, canWiden = fa
         }}
         onBlur={() => {
           setHover(null);
+          setFocused(false);
           pointerFocus.current = false;
         }}
         onDoubleClick={() => {
@@ -549,7 +560,7 @@ export const TrendChart = ({ points, label, initial, min, onWiden, canWiden = fa
           <ChartTip left={xOf(hover!) > 50}>
             {focus.tip}
             {/* 더 불러올 수 있고 아직 초점이 없을 때만 조작 안내(제목 풍선 대신 — 값 툴팁과 겹치지 않게). 90일을 다 받으면 없음. */}
-            {canWiden && document.activeElement !== box.current && <span className="mt-0.5 border-t pt-0.5 text-muted-foreground">누른 뒤 휠로 넓히면 더 불러옵니다</span>}
+            {canWiden && !focused && <span className="mt-0.5 border-t pt-0.5 text-muted-foreground">누른 뒤 휠로 넓히면 더 불러옵니다</span>}
           </ChartTip>
         )}
       </div>

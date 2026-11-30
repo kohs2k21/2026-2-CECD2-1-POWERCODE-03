@@ -273,6 +273,7 @@ const TrendWidget = ({ size }: { size: WidgetSize }) => {
   // 실패 줄은 다음 넓히기 시도·더 긴 기간 성공·기본 구간으로 돌아갈 때 지운다(같은 기간을 다시 받은 성공으로는 지우지 않는다).
   const [loaded, setLoaded] = useState<number>(TREND_WIDE.initial);
   const [widenError, setWidenError] = useState<unknown>(null);
+  const [wheelRetry, setWheelRetry] = useState(false);
   const lastGood = useRef<TrendView | undefined>(undefined);
   if (wide && query.isSuccess && !query.isPlaceholderData && query.data) lastGood.current = query.data;
   useEffect(() => {
@@ -283,6 +284,7 @@ const TrendWidget = ({ size }: { size: WidgetSize }) => {
   useEffect(() => {
     if (!wide || !query.isError || days === loaded) return;
     setWidenError(query.error);
+    setWheelRetry(false);
     setDays(loaded);
   }, [wide, days, loaded, query.isError, query.error]);
   // 넓히기 실패 동안에도 직전 그래프를 그린다(QueryState가 오류 화면으로 바꾸지 않게 — 그래프가 내려갔다 다시 자라지 않는다).
@@ -328,9 +330,13 @@ const TrendWidget = ({ size }: { size: WidgetSize }) => {
                 ratioText={(value) => percentText(value)}
                 canWiden={days < TREND_WIDE.max}
                 onReset={() => setWidenError(null)}
-                onWiden={() => {
+                onPress={() => setWheelRetry(true)}
+                onWiden={(source) => {
                   if (days >= TREND_WIDE.max || query.isFetching) return false;
+                  // 넓히기가 실패한 뒤에는 휠로 다시 요청하지 않는다(휠은 페이지 스크롤로) — 다시 시도는 `−` 키나 그래프를 다시 누른 뒤의 휠.
+                  if (source === "wheel" && widenError !== null && !wheelRetry) return false;
                   setWidenError(null);
+                  setWheelRetry(false);
                   setDays(widenDays(days));
                   return true;
                 }}
@@ -481,7 +487,8 @@ const ActiveWidget = ({ size }: { size: WidgetSize }) => {
             <Legend
               label="작동 상태 범례 · 누르면 걸러 보기"
               active={shownOnly}
-              onToggle={(key) => setOnly(shownOnly === key ? null : (key as StatusTone))}
+              // 칸이 0개인 상태는 눌러도 걸러 보기 값을 두지 않는다.
+              onToggle={(key) => setOnly(shownOnly === key || !cells.some((cell) => cell.tone === key) ? null : (key as StatusTone))}
               items={toneNames
                 .filter(([tone]) => (tone !== "secondary" && tone !== "unknown") || cells.some((cell) => cell.tone === tone))
                 .map(([tone, name]) => ({

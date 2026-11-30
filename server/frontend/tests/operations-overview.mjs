@@ -532,9 +532,10 @@ bodies["/api/operations/overview"] = overviewBody;
 
 // 판정 추이 한 줄판 넓히기 실패: 30일 그래프를 그대로 두고(오류 화면으로 바뀌지 않음) 실패 한 줄이 남는다. 막대는 SVG 속성으로만(인라인 style 없음).
 {
+  let failAbove = 30;
   const trendDays = (parsed) => {
     const days = Number(parsed.searchParams.get("days") ?? 3);
-    if (days > 30) return { __status: 404 };
+    if (days > failAbove) return { __status: 404 };
     return { timezone: "Asia/Seoul", items: Array.from({ length: days }, (_, i) => ({ day: `2026-10-${String(i + 1).padStart(2, "0")}`, decisionCount: 100 + i, anomalySignalRatio: 0.03, unavailableRatio: 0.01 })) };
   };
   const trendBody = bodies["/api/operations/decision-trend"];
@@ -553,9 +554,40 @@ bodies["/api/operations/overview"] = overviewBody;
   for (let i = 0; i < 20; i++) await tick();
   assert(view.text().includes("판정 추이 미연결"), "the failure line stays");
   assert.equal(bars(), 30, "the 30-day graph stays");
-  assert(!view.text().includes("다시 시도") || view.renderer.root.findAll((node) => node.props?.["data-trend-chart"] === "").length > 0, "no error screen in place of the chart");
+  assert.equal(chart().props["data-view"], "0-30", "the same 30-day view stays (no remount, no error screen)");
+  // 실패 뒤 휠은 다시 요청하지 않는다(페이지 스크롤로 넘김) — 다시 시도는 그래프를 다시 누른 뒤의 휠이나 '−' 키.
+  const { TrendChart } = await import("../src/features/operations/components/OverviewVisuals.tsx");
+  const trendChart = () => view.renderer.root.findByType(TrendChart);
+  const requests45 = () => seen.filter((url) => url === "/api/operations/decision-trend?days=45").length;
+  const before = requests45();
+  let used;
+  await act(async () => { used = trendChart().props.onWiden("wheel"); });
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(used, false, "wheel after a failure does not widen (the wheel scrolls the page)");
+  assert.equal(requests45(), before, "no new request from the wheel after a failure");
+  assert(view.text().includes("판정 추이 미연결"), "the failure line stays while the wheel is refused");
+  await act(async () => trendChart().props.onPress());
+  await act(async () => { used = trendChart().props.onWiden("wheel"); });
+  assert.equal(used, true, "pressing the chart re-allows the wheel retry");
+  await wait(() => requests45() === before + 1, "the retry asks 45 days again");
+  await wait(() => view.text().includes("판정 추이 미연결"), "a failed retry shows the line again");
+  await act(async () => { used = trendChart().props.onWiden("wheel"); });
+  assert.equal(used, false, "after the retry fails the wheel is refused again");
+  await act(async () => chart().props.onKeyDown({ key: "-", preventDefault() {} }));
+  await wait(() => requests45() === before + 2, "the '−' key retries without pressing");
+  await wait(() => view.text().includes("판정 추이 미연결"), "failure line after the key retry");
+  // 지우는 조작: 0 키(기본 구간), 두 번 누르기, 더 긴 기간 성공.
+  await act(async () => chart().props.onKeyDown({ key: "0", preventDefault() {} }));
+  await wait(() => !view.text().includes("판정 추이 미연결"), "the 0 key clears the failure line");
+  await act(async () => chart().props.onKeyDown({ key: "-", preventDefault() {} }));
+  await wait(() => view.text().includes("판정 추이 미연결"), "fails again");
   await act(async () => chart().props.onDoubleClick());
   await wait(() => !view.text().includes("판정 추이 미연결"), "back to the default view clears the failure line");
+  await act(async () => chart().props.onKeyDown({ key: "-", preventDefault() {} }));
+  await wait(() => view.text().includes("판정 추이 미연결"), "fails once more");
+  failAbove = 90;
+  await act(async () => chart().props.onKeyDown({ key: "-", preventDefault() {} }));
+  await wait(() => chart().props["data-view"] === "2-45" && !view.text().includes("판정 추이 미연결"), "a longer successful period clears the line and widens to 43 of 45 days");
   await act(async () => view.renderer.unmount());
   bodies["/api/operations/decision-trend"] = trendBody;
 }

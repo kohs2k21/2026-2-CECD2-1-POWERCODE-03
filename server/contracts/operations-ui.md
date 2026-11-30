@@ -22,7 +22,7 @@ Status: current
 - 선택: `activeConfigurationVersion`, `endToEndLatencyMs`, `queueWaitP95Ms`, `collectorEps`, `cpuPercent`, `memoryPercent`, `diskPercent`, `alertDeliverySuccessPercent`, `activeConfiguration`, `operationalState`
 - 수치: 유한·0 이상, Percent 항목 100 이하
 - 현재 제공: `collectorEps` = 최근 60초 저장 관측 수/60(전 계층). `queueWaitP95Ms` = 전체 원천 detect 작업 생성 → 첫 시도 시작 최근 1시간 p95(표본 없으면 생략). 알림 전달률은 계측 없음 → 키 생략
-- 자원([collector-metrics.md](collector-metrics.md) 4.3, migration 030 표본기): 신선 = `measured_at`이 DB 시계 −180초 ~ +5초. `cpuPercent` = 신선한 최신 `ops_resource_measurements` 행이 `cpu_status='measured'`일 때 `cpu_percent`, `memoryPercent` = 같은 행이 `memory_status='measured'`일 때 `memory_used_bytes/memory_total_bytes×100`, `diskPercent` = `storage_key='database_data'`(`target_kind='filesystem'`) 최신 행이 신선하고 `measured`일 때 `used/(used+available)×100`(`artifacts`로 대신하지 않음, 최신 행이 측정 불가·오래됨이면 이전 measured 행으로 거슬러 가지 않음). 그 밖은 키 생략. 화면(사용자 11/15): 저장공간 위젯 안 한 줄 `CPU <cpuPercent>% · 메모리 <memoryPercent>%`(키가 없으면 그 값만 `측정 불가`, 개요 조회 실패는 위젯 안에 `운영 관측` 조회 실패). `diskPercent`·`collectorEps`·`alertDeliverySuccessPercent`는 화면 자리가 없어 API만
+- 자원([collector-metrics.md](collector-metrics.md) 4.3, migration 030 표본기): 신선 = `measured_at`이 DB 시계 −180초 ~ +5초. `cpuPercent` = 신선한 최신 `ops_resource_measurements` 행이 `cpu_status='measured'`일 때 `cpu_percent`, `memoryPercent` = 같은 행이 `memory_status='measured'`일 때 `memory_used_bytes/memory_total_bytes×100`, `diskPercent` = `storage_key='database_data'`(`target_kind='filesystem'`) 최신 행이 신선하고 `measured`일 때 `used/(used+available)×100`(`artifacts`로 대신하지 않음, 최신 행이 측정 불가·오래됨이면 이전 measured 행으로 거슬러 가지 않음). 그 밖은 키 생략. 화면: 저장공간 위젯의 CPU·메모리 고리(12/01, 키가 없으면 그 고리만 빈 고리 `—` · `측정 불가`, 개요 조회 실패는 고리 아래 한 줄 `운영 관측` 조회 실패). `diskPercent`·`collectorEps`·`alertDeliverySuccessPercent`는 화면 자리가 없어 API만
 - `endToEndLatencyMs`: ESB 로그 발생 → 판정 저장 실측(전체 원천 최근 1시간 `latency_status=measured` 판정의 `source_latency_ms` 중 0 이상만의 중앙값); API 수신 시각 기준 재기산 금지. Detector는 [detection-decision.md](detection-decision.md) 18절 조건(관측 `clock_status` offset·verified_tz·assumed_tz(KST로 해석한 시각) ∧ 출처 `live` ∧ 첫 revision ∧ 재판정 아님 ∧ 원천 시각 있음)일 때만 `measured`로 저장하고 그 밖은 `unavailable`. 음수 표본(원천 시계가 DB 시계보다 앞섬)은 분위수에서 뺀다(개수는 latency `endToEnd.skewCount`). 0 이상 `measured` 판정이 없으면 키 생략 = 화면 `원천 발생 → 판정: 측정 불가`
 - `activeConfiguration`: `ops_system_state` 운영 포인터. 없으면 `null`(운영 구성 없음). 객체 `configVersionId`, `sourceId`, `revision`, `changedAt`, `detectionMode`(`configuration_spec.detectionPolicy.mode`), `ruleCount`(`ml_config_rules`), `ruleSeverityCounts`(info/warning/critical), `models[]`(`modelKey`, `adapterName`, 추가 `methodName`·`frame` — 아래 모델 이름표). #94 룰 세트·활성 모델 집합 구현 후 그 기준으로 교체
 - `operationalState`: 구성 없이(v04) 운영되는 기준 — `ops_operational_state` 뷰(한 문장 = 한 스냅샷) `ruleSetRevision`, `activeModelSetRevision`, `models[]`(활성 집합 `modelKey` + 추가 `methodName`·`frame`). 뷰 행이 없으면 `null`(확인 불가). 화면: `activeConfiguration`이 `null`이고 룰 세트 버전이 있으면 머리 `현재 운영: 룰 버전 N · <모델 줄>`, 현재 운영 위젯 `룰 · 버전 N` + 모델 줄. 구성이 있으면 `룰 N개` + 모델 줄, 둘 다 없으면 `운영 구성 없음`
@@ -78,11 +78,12 @@ Status: current
 - 측정 행: Collector `resources` 표본기([collector-metrics.md](collector-metrics.md) 4.1·4.3)의 `ops_storage_measurements`(`target_kind='filesystem'`). 키마다 최신 행 하나만 보고(`DISTINCT ON (storage_key)`), 신선 = DB 시계 −180초 ~ +5초. 최신 행이 측정 불가·오래됨이면 이전 measured 행으로 거슬러 가지 않는다
 - `disks[]`: 키 `database_data`, `artifacts` 순서 2개 고정 `{storageKey, status, filesystemKey, capacityBytes, usedBytes, availableBytes, warningState, reasonCode, measuredAt}`. 행 없음 `status:'unavailable', reasonCode:'not_measured'`(값·`filesystemKey`·`measuredAt` null), 오래됨(미래 포함) `status:'unavailable', reasonCode:'measurement_stale'`(값 null, `filesystemKey`·`measuredAt`은 그 행 값) — 두 사유는 API가 붙이고 `warningState:'unknown'`. 신선한 행은 표본기 값·사유(`mount_not_visible`·`statvfs_failed` 등) 그대로
 - `disk`: `disks[]`의 `database_data`가 `measured`일 때 `{storageKey, capacityBytes, usedBytes, availableBytes, warningState, measuredAt}`, 아니면 `null`(`artifacts`로 대신하지 않음) = 화면 `데이터 마운트 · 측정 불가`
-- 화면(저장공간 위젯): `데이터 마운트 <used/(used+available)> 사용`(df Use%·개요 `diskPercent`와 같은 분모)·`PostgreSQL <databaseBytes> · 여유 <availableBytes>`·`CPU … · 메모리 …`(개요 `cpuPercent`·`memoryPercent`, 개요 절). `artifacts`·`warningState`·`reasonCode`는 화면 자리가 없어 API만
+- 화면(저장공간 위젯, 12/01): 데이터 마운트 고리 `<used/(used+available)>`(df Use%·개요 `diskPercent`와 같은 분모, 올리면 `사용 · 여유 · 전체 · 측정` = `usedBytes`·`availableBytes`·`capacityBytes`·`measuredAt`)·`PostgreSQL <databaseBytes> · 여유 <availableBytes>`·CPU·메모리 고리(개요 `cpuPercent`·`memoryPercent`, 개요 절). `artifacts`·`warningState`·`reasonCode`는 화면 자리가 없어 API만
 
-## GET /api/operations/decision-trend?days=1..14
+## GET /api/operations/decision-trend?days=1..90
 
-- 허용: user/admin. 기본 `days=3`, 시간대 `Asia/Seoul` 판정일
+- 허용: user/admin. 기본 `days=3`, `days`는 1~90 정수(앞자리 0·소수·범위 밖 400 `invalid_days`, 12/01 상한 14 → 90 — 운영 현황 판정 추이 한 줄판 30일 기본·휠로 넓히기), 시간대 `Asia/Seoul` 판정일
+- 비용(12/01 확인): 조회는 기간과 상관없이 원천의 PROCESS 관측 전체(`persisted_at` < 지금, 색인 `data_observations_source_persisted_idx`)에서 실행별 최신 리비전을 고르고 관측마다 최신 판정 1건(`run_process_decisions_observation_latest_idx`)을 읽은 뒤 판정 시각으로 기간을 거른다 — 기간을 늘려도 읽는 행은 같고 결과 날짜 행만 늘어 90일 상한은 비용에 영향이 작다. migration 없음
 - 전 원천 합산, 운영 구성과 무관(구성 없는 v04 판정 포함). 운영 구성이 없어도 같은 형식. 응답 `timezone`, `from`, `until`, `items[]`
 - 집계: 운영 리포트 `operational-v1`(`/api/pipeline/reports/operational`)의 `configVersionId` 생략 경로와 같은 범위·최신 리비전·최신 판정 규칙과 건수 조건(`DECISION_TREND_SQL`, 판정 수·판정 가능·이상만 세고 evidence는 행마다 한 번만 읽음)을 원천마다 실행, live·replay 범위 합산(입력 범위 미확인 관측 제외)
 - `items[]`: 기간의 모든 날(판정 없는 날은 `decisionCount` 0·비율 null). `day` YYYY-MM-DD, `decisionCount`, `anomalySignalRatio` = 이상/판정 가능(분모 0이면 null), `unavailableRatio` = (판정 − 판정 가능)/판정(판정 0이면 null) — 화면 날짜/판정/이상 신호/정상 여부 미확인
@@ -147,11 +148,63 @@ Status: current
 
 ## 개요 위젯·배치
 
-- 위젯: 단계 흐름 / 최근 판정(`/api/pipeline/decisions?limit=4`, 판정마다 상세 링크 `/analysis/d/:decisionId`) / 판정 추이 / 현재 운영 룰·모델(운영 설정 링크는 관리자만) / 큐 적체(개요 기준 전체 원천: 대기 수·최장 대기·`queueWaitP95Ms`) / 수집 요약(수집 탭 링크). 저장공간(데이터 마운트·PostgreSQL·CPU·메모리)도 기본 배치에 넣는다 — 3행 첫 칸(x 0, y 6, 2×3, 사용자 11/15). 기본 배치만 바꾸고 저장된 개인 배치는 그대로 둔다(그 배치에 없으면 위젯 추가 목록에서 추가). 배치된 위젯만 조회
-- 배치: react-grid-layout 6열 격자(x, y, w, h), 위젯별 기본·최소·최대 크기, 세로 압축. 위젯 영역(화면이 아닌 위젯 영역 너비) 1000px 미만·격자 측정 전은 읽는 순서 배치(위젯 영역 672px 이상 2열, 미만 1열, 높이는 내용만큼, 끌기·크기 조절 없음). 격자 자식·배열 순서 = 읽는 순서(y, x) = Tab·낭독 순서
-- 편집(#100 이전 홈 위젯 방식 이식): 끌어서 이동·오른쪽 아래 손잡이로 크기 조절(다른 위젯 부드럽게 재배치), `위젯 추가` 목록(축소 모양을 끌어 격자에 놓기 또는 `추가` 버튼), 모서리 제거 배지, 편집 중 살짝 흔들림·끌 때 들림(Motion, `prefers-reduced-motion` 시 멈춤), 키보드 대안 앞으로/뒤로·제거 버튼(이동 후 끝에 닿으면 반대 방향 버튼, 제거 후 이웃 위젯 제거 버튼 또는 `위젯 추가`로 초점 이동), 목록 축소 모양은 5px 이상 끌 때만 끌기 시작(클릭은 동작 없음), `배치 저장`·`기본 배치로 초기화`·`편집 취소`. 격자의 위치·크기 전환은 편집 중과 편집을 끝낸 뒤 250ms만 켠다(화면에 들어올 때 첫 배치가 미끄러지지 않게, ui.md "움직임"). 편집 중 배치는 화면 초안(`draftStore`, `/operations`) → 탭 이동 유지, 이탈 확인
-- 저장: 계정별 브라우저 저장소(`esb_operations_widgets_<accountId>`, `{version:2, items:[{i,x,y,w,h}]}`; 이전 순서 배열은 그 순서로 기본 크기 재배치, 그 외 형식은 기본 배치), 읽기·쓰기 실패 시 현재 화면만 유지·실패 표시. 서버 계정별 저장은 하위 Issue 8에서 `WidgetLayoutStore` 구현 교체
-- 미제공 집계의 고정값·성공률·미리보기 가짜 운영 상태 금지
+빈칸 없는 격자·위젯 크기·위젯별 그림(사용자 11/30 B안, 12/01 승인). 화면 코드 `frontend/src/features/operations/`(`data/widgetLayout.ts` 배치 규칙, `components/OverviewTab.tsx` 격자·편집·상태 줄, `components/OverviewWidgets.tsx` 위젯, `components/OverviewVisuals.tsx` 그림 부품).
+
+### 상태 줄(개요 탭 바로 아래 한 줄)
+
+- `● <연결 상태> · 최근 관측 <MM/DD HH:mm:ss>`(룰 버전·모델 이름은 넣지 않는다, 12/01). 판단 = 운영 관측 조회(`GET /api/operations/overview`) 결과 + 관측 신선도(`observedAt + maxAgeMs`)
+
+| 조건 | 문구 | 점 |
+|---|---|---|
+| 첫 조회 중 | `서버 연결 확인 중` | 회색 |
+| 조회 성공 · 신선 | `서버 연결됨` | 초록 + 맥박(`--animate-status-pulse`, 동작 줄이기면 멈춤) |
+| 조회 성공 · 오래됨 | `운영 관측 오래됨` | 노랑 |
+| 조회 성공 · 서버 시각이 앞섬 | `운영 상태 확인 불가` | 회색 |
+| 조회 실패 · 응답 없음(네트워크) | `서버 연결 끊김`(원문 오류 문구를 보이지 않는다) | 빨강 |
+| 조회 실패 · 서버 오류 응답(예: 503) | `운영 관측 조회 실패` | 빨강 |
+
+- 실시간 판정 연결(`decision-stream-hub`)은 구독 커서가 필요해 이 줄의 근거로 쓰지 않는다. `운영 관측 새로고침`은 그대로(아이콘이 조회 중 회전)
+
+### 격자·크기·채우기
+
+- 기준 칸 1x1 = 6열 중 1열 × 한 줄(카드 한 장 높이 248px, 간격 16px). 크기는 `1x1`·`2x1`·`한 줄`(가로 전체) 세 가지, 높이는 늘 한 줄
+- 위치는 **읽는 순서 + 크기**로만 정한다: 순서대로 왼쪽→오른쪽으로 채우고 줄 끝에 안 들어가면 다음 줄 처음으로(글자 줄 바꿈, react-grid-layout `wrapCompactor`). 위젯이 열 중간에 떠 있지 않고, 지우거나 옮기면 뒤 위젯이 앞으로 당겨 채운다. 줄 끝에 크기가 안 맞아 남는 칸만 빈칸이다
+- 위젯 영역 1000px 이상 6열, 600~1000px 4열(같은 순서·크기로 다시 채움, `한 줄`은 그 폭 전체), 600px 미만·격자 측정 전은 읽는 순서 한 줄 배치(끌기 없음). 격자 자식·배열 순서 = 읽는 순서 = Tab·낭독 순서
+- 위젯과 지원 크기: 판정 추이 `1x1 · 2x1 · 한 줄` / 단계 흐름·룰·모델 작동 상태·큐 적체·수집 요약·저장공간 `1x1 · 2x1` / 최근 판정 `2x1` / 이상 신호·정상 여부 미확인 `1x1`(판정 추이 응답의 비율 타일, 이름은 판정 추이 표의 열 이름). 위젯 추가 목록에서 넣을 때 크기: 큐 적체·이상 신호·정상 여부 미확인 `1x1`, 나머지 `2x1`
+- 기본 배치(6열·4열 모두 빈칸 없음): [판정 추이 한 줄] / [이상 신호 1 · 큐 적체 1 · 단계 흐름 2 · 최근 판정 2] / [수집 요약 2 · 저장공간 2 · 룰·모델 작동 상태 2]. `정상 여부 미확인`은 목록에 남겨 빈칸 채우기에 쓴다. 기본 배치만 바꾸고 저장된 개인 배치는 그대로 읽는다(아래 저장)
+
+### 편집
+
+- `위젯 편집` → 편집 줄(`위젯 추가`·`기본 배치로 초기화`·`편집 취소`·`배치 저장`). 카드 머리 줄 한 줄(모든 크기 같음): 아이콘·제목(좁으면 말줄임) | 크기 메뉴(지원 크기가 둘 이상일 때, 지금 크기 단추 → `1x1`·`2x1`·`한 줄` 목록) · `‹` 앞으로 · `›` 뒤로. 제거 배지는 왼쪽 위 모서리. 자유 크기 조절 손잡이 없음
+- 끌어서 순서 바꾸기(나머지가 실시간으로 당겨 채움), 키보드 대안 앞으로/뒤로·제거(초점 이동 규칙은 이전과 같음). 편집 중 흔들림 각도는 칸 수에 반비례(1x1 0.25° · 2x1 0.12° · 한 줄 0.04°, 카드 끝이 크기와 상관없이 같은 만큼), 끌 때 들림, 동작 줄이기면 멈춤
+- 편집 중 빈칸은 점선 칸 + `+`(접근성 이름 `위젯 추가 · <칸 크기>`)로 보인다. 누르면 그 칸에 들어가는 크기를 가진 위젯만 추가 목록에 나오고, 넣으면 그 칸 자리(그 칸 앞 위젯 수 = 순서 위치)에 들어가는 가장 큰 크기로 들어간다. 목록 항목 옆 배지 = 넣을 크기. 목록에서 끌어 격자에 놓으면 놓은 칸 앞 위젯 수 자리
+- 격자 전환은 편집 중과 편집을 끝낸 뒤 250ms만(ui.md "움직임"). 편집 중 배치는 화면 초안(`draftStore`, `/operations`) → 탭 이동 유지, 이탈 확인
+
+### 저장(계정별 서버, `PUT /api/me/settings` `widgetLayout`, notifications.md — 서버는 형식만 검사)
+
+- 형식 v3 `{version: 3, items: [{i, x, y, w, h}]}`: 기준 6열로 채운 위치, `w` = 1 · 2 · 6(한 줄), `h` = 1. 4열 화면에서 옮겨도 순서만 읽어 6열 위치로 저장한다. 서버 검사 범위(version 1~99, `i` 영문 소문자 시작, w·h 1~99) 안이라 API·DB 변경 없음
+- 읽기 호환: v1(순서 배열) = 그 순서로 위젯별 추가 크기 / v2(6열 · 72px 줄, 2x3 등) = 위치 순서(y, x) 그대로, 가로 칸 수를 지원 크기로 맞춤(6 이상 = `한 줄`을 지원하면 한 줄, 아니면 넘지 않는 가장 큰 크기, 없으면 가장 작은 크기), 높이 한 줄로 다시 채움 / v3 = 검증 후 다시 채움 / 그 밖 = 기본 배치. 모르는 위젯·잘못된 수치·중복은 버린다. 다시 저장하면 v3. 옛 화면이 v3를 읽으면 기본 배치로 보인다(함께 배포)
+- 배치를 불러오기 전에는 위젯을 그리지 않고, 불러오지 못하면 기본 배치 + 안내, 편집·저장은 막는다. 저장 실패는 편집 중 배치를 그대로 두고 다시 저장. 옛 브라우저 키(`esb_operations_widgets_<accountId>`)는 서버에 배치가 없을 때 한 번 옮긴다
+
+### 위젯별 내용·상호작용
+
+그림이 주인공, 현재 값은 작은 한 줄. 색으로 뜻을 전하는 그림은 범례를 단다(기존 문구). 막대·고리·점·칸은 Tab으로 닿고 초점·마우스 올림에서 값 툴팁(기존 Tooltip 부품). 위젯 머리 아이콘은 위젯 색(바탕 없음). 그라데이션·보라 없음.
+
+| 위젯 | 크기별 그림 | 올리면 | 누르면 |
+|---|---|---|---|
+| 판정 추이 | 1x1·2x1: 3일 막대(파랑, 과거 옅게·오늘 진하게), 2x1은 그날 비율 한 줄 / 한 줄: 기본 30일 막대 + 아래 이상 신호 비율 선(노랑, 보이는 구간 최저~최고 눈금, 범위 글자), 범례 | 그날 `판정`·`이상 신호`·`정상 여부 미확인` | 없음(날짜 조건으로 이상 분석 목록을 여는 주소가 없다) |
+| 판정 추이 한 줄 기간 | 휠로 7일까지 줄이기·넓히기(ui.md "그래프 조작"). 불러온 범위보다 넓히면 1.5배씩 더 불러와(`days` 45 → 68 → 90) 90일 상한. 두 번 누르거나 `0` = 기본 30일 | | |
+| 이상 신호 / 정상 여부 미확인(1x1) | 3일 비율 막대(파랑) + 마지막 날 값 | 날짜 툴팁 | 이상 분석 목록 `category=anomaly` / `category=undetermined` |
+| 단계 흐름 | 값 한 줄 `원천 발생 → 판정` + 다섯 단계 점 잇기(정지된 선). 점 = 기록 있음(파랑)·없음(빈 점), 범례 `기록 있음`·`기록 없음`. 시각은 시:분:초(날짜는 툴팁) | 단계 · 날짜까지 붙은 시각 | `수집` → 수집 탭, `저장` → 이상 분석 |
+| 최근 판정 | 최근 20건(`/api/pipeline/decisions?limit=20`) 카드 안 스크롤(ScrollArea, 끝에서 휠은 페이지로), 결과 색 점, 범례 `이상 확인`·`선택 경로 정상`·`정상 여부 미확인` — 범례를 누르면 그 결과만 걸러 보기 | | 줄 = 판정 상세 `/analysis/d/:id` |
+| 룰·모델 작동 상태(이름 12/01 변경) | `켜진 규칙 N개`·`처리 시간 p95`(켜진 규칙 p95 최댓값) + 상태별 비율 막대 + 규칙·모델마다 한 칸(색 = 상태: 정상 초록·주의 노랑·점검 필요 빨강·첫 실행 대기/모름 회색). 범례 = 상태 이름 + 칸 수, 누르면 그 상태만 걸러 보기 | 이름(규칙은 룰 세트 이름)·방법 코드·상태(사유)·실행·미판정·처리 시간 p95 | 관리자만 탐지 설정 › 운영 설정 |
+| 큐 적체 | 값 한 줄 `판정 큐 대기` + 두 대기 시간(`가장 오래된 대기`·`큐 → Detector p95`)을 같은 눈금 가로 막대(노랑)로 견줌 | 값 | 수집 탭 |
+| 수집 요약 | 입력 모드 배지 · `PROCESS 누적`(작게) · 수집 탭 + 시간별 트랜잭션 양(hourly 24시간) 면적 그래프(초록). 휠 확대·축소, 끌어서 구간 선택 → `<시작> ~ <끝> · N건`(합계, Esc·한 번 누르기로 해제) | 그 시간 · 건수 | 수집 탭 링크 |
+| 저장공간 | 2x1: 고리 셋(데이터 마운트 초록 · CPU 파랑 · 메모리 노랑) + PostgreSQL 줄 / 1x1: 데이터 마운트 고리 하나 | 데이터 마운트 `사용 · 여유 · 전체 · 측정`, CPU·메모리 = 백분율 · 최근 관측 | 없음 |
+
+- 룰·모델 작동 상태가 읽는 값: `GET /api/operations/method-status?period=1h`(user·admin, 운영 설정과 같은 집계 — 상태 기준도 `methodBadge` 그대로, 시계열 모델은 행 판정 집계에 실행이 잡히지 않아 상태 없음) + `GET /api/rule-set`(로그인 사용자 읽기, 하드룰 `displayName`·소프트룰 `name`; 실패하면 방법 이름표 또는 방법 ID) + 개요의 운영 모델(`operationalState.models` 또는 `activeConfiguration.models`, 틀·`methodName`). 조회 이름은 운영 설정 화면과 나눈다(`operations-method-status`·`operations-rule-set`, 새로고침 대상)
+- 수집 요약이 읽는 값: 수집 현황 응답의 `input.mode`·P 계층 `storedCount`·`hourly.items`(수집 탭 막대와 같은 값)
+- 배치된 위젯만 조회한다. 미제공 집계의 고정값·성공률·미리보기 가짜 운영 상태 금지
 
 ## GET /api/anomaly/events/:eventId/detail
 

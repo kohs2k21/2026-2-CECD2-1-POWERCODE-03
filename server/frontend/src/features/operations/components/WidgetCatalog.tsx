@@ -2,7 +2,8 @@ import { motion } from "motion/react";
 import { IconPlus } from "@tabler/icons-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/button";
-import { widgetLabels, type WidgetId } from "../data/widgetLayout";
+import { Badge } from "@/components/ui/badge";
+import { sizeLabels, widgetLabels, type WidgetId, type WidgetSize } from "../data/widgetLayout";
 import { WidgetMiniature } from "./WidgetMiniature";
 
 /** 끌기 시작 문턱(px): 이만큼 움직였을 때만 끌기로 본다. */
@@ -32,11 +33,14 @@ export const WidgetCatalog = ({
   open,
   widgets,
   onOpenChange,
+  sizeFor,
   onAdd,
   onDragStart,
 }: {
   open: boolean;
   widgets: readonly WidgetId[];
+  /** 넣을 크기(빈칸에서 열면 그 칸에 들어가는 크기). 축소 모양 옆에 크기 배지로 보인다. */
+  sizeFor: (id: WidgetId) => WidgetSize;
   onOpenChange: (open: boolean) => void;
   onAdd: (id: WidgetId) => void;
   onDragStart: (id: WidgetId, point: { x: number; y: number }) => void;
@@ -66,7 +70,10 @@ export const WidgetCatalog = ({
               <WidgetMiniature id={id} />
             </motion.div>
             <div className="flex items-center justify-between gap-2">
-              <strong className="text-sm font-medium">{widgetLabels[id]}</strong>
+              <span className="flex min-w-0 items-center gap-1.5">
+                <strong className="truncate text-sm font-medium">{widgetLabels[id]}</strong>
+                <Badge variant="outline">{sizeLabels[sizeFor(id)]}</Badge>
+              </span>
               <Button size="sm" variant="outline" aria-label={`${widgetLabels[id]} 추가`} onClick={() => onAdd(id)}>
                 <IconPlus aria-hidden="true" />
                 추가

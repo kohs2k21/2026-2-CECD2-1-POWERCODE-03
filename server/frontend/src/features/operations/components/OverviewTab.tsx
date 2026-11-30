@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
-import ReactGridLayout, { useContainerWidth, verticalCompactor, type Layout } from "react-grid-layout";
-import { IconChevronLeft, IconChevronRight, IconLayoutGridAdd, IconMinus, IconPencil, IconRefresh } from "@tabler/icons-react";
+import ReactGridLayout, { useContainerWidth, type Layout } from "react-grid-layout";
+import { wrapCompactor } from "react-grid-layout/extras";
+import { IconChevronDown, IconChevronLeft, IconChevronRight, IconLayoutGridAdd, IconMinus, IconPencil, IconPlus, IconRefresh } from "@tabler/icons-react";
 import { paths } from "@/app/routes";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { Card, CardAction, CardContent, CardHeader } from "@/components/ui/card";
 import { GRID_SETTLE_MS, motionTransition } from "@/lib/motion";
 import { cn } from "@/lib/utils";
@@ -15,10 +18,15 @@ import { ErrorState, LoadingState } from "@/components/ui/feedback";
 import { inputErrorText, useSourcesQuery } from "../data/inputs";
 import { useOperationsQuery } from "../data/useOperationsQuery";
 import {
+  COMPACT_COLUMNS,
   GRID_COLUMNS,
   availableWidgets,
   cancelledLayoutMessage,
   defaultWidgetLayout,
+  defaultWidgetSize,
+  indexAt,
+  layoutForColumns,
+  layoutGaps,
   layoutReducer,
   parseStoredLayout,
   readLegacyLayout,
@@ -27,14 +35,21 @@ import {
   sanitizeLayout,
   savedLayoutMessage,
   serializeLayout,
+  sizeLabels,
   widgetLabels,
-  widgetSizes,
+  widgetSizeOptions,
+  type GridGap,
   type LayoutAction,
   type WidgetId,
   type WidgetPlacement,
+  type WidgetSize,
 } from "../data/widgetLayout";
 import { useMySettings, useSaveMySettings } from "@/features/notifications/useNotifications";
-import { WidgetBody, activeConfigurationText, type SourceState } from "./OverviewWidgets";
+import { HttpError } from "@/services/api/client";
+import { DASH } from "../format";
+import { WidgetBody, useObservationFreshness, widgetAccents, type SourceState } from "./OverviewWidgets";
+import { StatusDot } from "./OverviewVisuals";
+import { stampText } from "../format";
 import { WidgetCatalog } from "./WidgetCatalog";
 import { WidgetMiniature } from "./WidgetMiniature";
 
@@ -45,9 +60,11 @@ const draftPath = paths.operations;
  * (넓으면 2열·좁으면 1열, 높이는 내용만큼, 끌기·크기 조절 없음, 키보드 이동). 2칸 카드가 약 320px 미만이면 판정 추이 표가
  * 가로로 넘치므로 1000px(화면 약 1064px 이상에서 격자).
  */
-const ROW_HEIGHT = 72;
+/** 한 줄 = 카드 한 장 높이(기존 72px × 3 + 간격 2 = 248px). 위젯 영역 1000px 이상 6열, 600px 이상 4열, 그보다 좁으면 읽는 순서 한 줄 배치. */
+const ROW_HEIGHT = 248;
 const GAP = 16;
 const GRID_MIN_WIDTH = 1000;
+const COMPACT_MIN_WIDTH = 600;
 const spring = { type: "spring", stiffness: 420, damping: 30 } as const;
 /** 끌기 시작 제외: 버튼·링크·입력(제거 배지·앞/뒤 버튼·위젯 안 링크). */
 const DRAG_CANCEL = "button, a, input, select, textarea, [data-no-drag]";
@@ -55,49 +72,134 @@ const DRAG_CANCEL = "button, a, input, select, textarea, [data-no-drag]";
 type DragPreview = { id: WidgetId; x: number; y: number };
 type Ghost = { id: WidgetId; x: number; y: number; width: number; height: number };
 
-const toGridItems = (layout: readonly WidgetPlacement[]): Layout =>
-  layout.map((item) => {
-    const { minW, minH, maxW, maxH } = widgetSizes[item.i];
-    return { ...item, minW, minH, maxW, maxH };
-  });
+/**
+ * 서버 연결 상태(개요 탭 바로 아래 한 줄). 근거:
+ * - 운영 관측 조회(GET /api/operations/overview) 실패: 응답이 없으면(네트워크) "서버 연결 끊김", 서버가 오류로 답하면 "운영 관측 조회 실패"
+ * - 조회 성공: 관측 신선도(observedAt + maxAgeMs)가 지나지 않았으면 "서버 연결됨", 지났으면 "운영 관측 오래됨", 서버 시각이 앞서면 "운영 상태 확인 불가"
+ * - 첫 조회 중 "서버 연결 확인 중"
+ * 실시간 판정 연결(decision-stream-hub)은 구독 커서가 필요해 이 줄에서는 쓰지 않았다(보고서 참고).
+ */
+type ConnectionState = "connected" | "stale" | "down" | "checking";
+export const connectionOf = (overview: { data?: unknown; isPending: boolean; isError: boolean; error: unknown }, freshness: string): { state: ConnectionState; label: string } => {
+  if (overview.isError) return { state: "down", label: overview.error instanceof HttpError ? "운영 관측 조회 실패" : "서버 연결 끊김" };
+  if (overview.isPending && !overview.data) return { state: "checking", label: "서버 연결 확인 중" };
+  if (freshness === "fresh") return { state: "connected", label: "서버 연결됨" };
+  if (freshness === "stale") return { state: "stale", label: "운영 관측 오래됨" };
+  return { state: "checking", label: "운영 상태 확인 불가" };
+};
+
+/** 편집 중 흔들림 각도(--wiggle-angle): 칸 수에 반비례(1x1 0.25° 기준) — 카드 끝이 크기와 상관없이 같은 만큼(약 0.5px) 움직인다(사용자 12/01). */
+export const wiggleClass = (size: WidgetSize) => (size === 1 ? "[--wiggle-angle:0.25deg]" : size === 2 ? "[--wiggle-angle:0.12deg]" : "[--wiggle-angle:0.04deg]");
+
+/** 크기 메뉴(편집 중 머리 줄): 지금 크기 단추 → 지원 크기 목록(지금 크기는 눌린 상태). 좁은 1x1에서도 한 줄에 들어가게 접어 둔다. */
+const SizeMenu = ({ label, size, sizes, onPick }: { label: string; size: WidgetSize; sizes: readonly WidgetSize[]; onPick: (size: WidgetSize) => void }) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button size="sm" variant="outline" aria-label={`${label} 크기 ${sizeLabels[size]}`} className="h-6 gap-0.5 px-1.5 text-xs">
+          {sizeLabels[size]}
+          <IconChevronDown className="size-3" aria-hidden="true" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="grid w-auto gap-1 p-1" role="group" aria-label={`${label} 크기`}>
+        {sizes.map((option) => (
+          <Button
+            key={option}
+            size="sm"
+            variant={option === size ? "default" : "ghost"}
+            aria-pressed={option === size}
+            className="h-7 justify-start px-2 text-xs"
+            onClick={() => {
+              onPick(option);
+              setOpen(false);
+            }}
+          >
+            {sizeLabels[option]}
+          </Button>
+        ))}
+      </PopoverContent>
+    </Popover>
+  );
+};
+
+/** 화면 열 수로 다시 채운 격자 항목(크기 조절 손잡이 없음 — 크기는 카드의 크기 단추로만). */
+const toGridItems = (packed: readonly WidgetPlacement[]): Layout => packed.map((item) => ({ ...item, isResizable: false }));
+
+/** 편집 중 빈칸 표시: 점선 칸 + 가운데 `+`(누르면 그 칸에 들어가는 위젯만 추가 목록에 보임). */
+const GapMarks = ({ gaps, width, cols, onPick }: { gaps: GridGap[]; width: number; cols: number; onPick: (gap: GridGap) => void }) => {
+  const column = (width - GAP * (cols - 1)) / cols;
+  return (
+    <>
+      {gaps.map((gap) => (
+        <motion.button
+          key={`${gap.x}-${gap.y}`}
+          type="button"
+          data-gap={`${gap.x},${gap.y},${gap.w}`}
+          aria-label={`위젯 추가 · ${sizeLabels[gap.w >= GRID_COLUMNS ? GRID_COLUMNS : gap.w >= 2 ? 2 : 1]}`}
+          onClick={() => onPick(gap)}
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, left: gap.x * (column + GAP), top: gap.y * (ROW_HEIGHT + GAP), width: gap.w * column + (gap.w - 1) * GAP, height: ROW_HEIGHT }}
+          transition={motionTransition("base")}
+          className="absolute grid place-items-center rounded-lg border-2 border-dashed border-ring/50 bg-link/5 text-link transition-colors hover:border-ring hover:bg-link/10"
+        >
+          <IconPlus className="size-6" aria-hidden="true" />
+        </motion.button>
+      ))}
+    </>
+  );
+};
 
 /** 위젯 카드: 편집 중 살짝 흔들림·그림자, 모서리 제거 배지, 끌 때 들림(축소 동작 설정 시 멈춤). 추가될 때 스프링으로 등장. */
 const WidgetCard = ({
   id,
+  index,
   editing,
   grid,
   first,
   last,
   added,
+  size,
   source,
   collectHref,
   onAction,
+  onResize,
   onRemove,
 }: {
   id: WidgetId;
+  index: number;
   editing: boolean;
   grid: boolean;
   first: boolean;
   last: boolean;
   added: boolean;
+  size: WidgetSize;
   source: SourceState;
   collectHref: string;
   onAction: (action: Extract<LayoutAction, { type: "move" }>) => void;
+  onResize: (id: WidgetId, w: WidgetSize) => void;
   onRemove: (id: WidgetId, event: MouseEvent<HTMLButtonElement>) => void;
 }) => {
   const label = widgetLabels[id];
+  const accent = widgetAccents[id];
+  const sizes = widgetSizeOptions[id];
+  // 화면에 들어올 때 위젯이 읽는 순서대로 차례로 떠오른다(16px + 98% 확대, 70ms 간격). 편집 중 추가는 기존 스프링 그대로.
   return (
     <motion.div
       className="h-full"
-      initial={added ? { opacity: 0, scale: 0.9, y: 12 } : false}
+      initial={added ? { opacity: 0, scale: 0.9, y: 12 } : { opacity: 0, y: 16, scale: 0.98 }}
       animate={{ opacity: 1, scale: 1, y: 0 }}
-      transition={spring}
+      transition={added ? spring : { duration: 0.5, ease: [0.2, 0, 0, 1], delay: index * 0.07 }}
     >
       <Card
         aria-label={label}
+        data-size={size}
         className={cn(
-          "relative h-full gap-3 py-5 transition-[box-shadow,scale] duration-200",
+          "relative h-full gap-3 py-5 transition-[box-shadow,scale,translate] duration-200",
+          !editing && "hover:-translate-y-0.5 hover:shadow-widget-hover",
           editing && "animate-widget-wiggle shadow-widget-edit motion-reduce:animate-none",
+          // 흔들림 각도를 칸 수에 반비례: 1x1 0.25° 기준, 2x1 0.12°, 한 줄 0.04° → 카드 끝이 크기와 상관없이 같은 만큼(약 0.5px) 움직인다.
+          editing && wiggleClass(size),
           editing && grid && "cursor-grab select-none",
           "group-[.react-draggable-dragging]/item:scale-102 group-[.react-draggable-dragging]/item:animate-none group-[.react-draggable-dragging]/item:shadow-widget-lift group-[.react-draggable-dragging]/item:cursor-grabbing",
           "group-[.resizing]/item:animate-none",
@@ -124,10 +226,15 @@ const WidgetCard = ({
             </motion.span>
           )}
         </AnimatePresence>
-        <CardHeader className="px-5">
-          <h2 className="text-section-title">{label}</h2>
+        {/* 머리 줄 한 줄(모든 크기 같음): 아이콘·제목(좁으면 말줄임) | 편집 중 크기 메뉴 · 앞으로 · 뒤로. 제거 배지는 왼쪽 위 모서리. */}
+        <CardHeader className="grid-cols-[minmax(0,1fr)_auto] px-5">
+          <h2 className="flex min-w-0 items-center gap-2 text-section-title" title={label}>
+            <accent.icon aria-hidden="true" className={cn("size-4 shrink-0", accent.tone)} />
+            <span className="truncate">{label}</span>
+          </h2>
           {editing && (
-            <CardAction className="flex gap-1">
+            <CardAction className="flex shrink-0 items-center gap-0.5">
+              {sizes.length > 1 && <SizeMenu label={label} size={size} sizes={sizes} onPick={(w) => onResize(id, w)} />}
               <Button size="icon-sm" variant="ghost" className="size-6" disabled={first} aria-label={`${label} 앞으로`} onClick={() => onAction({ type: "move", id, direction: -1 })}>
                 <IconChevronLeft aria-hidden="true" />
               </Button>
@@ -137,8 +244,9 @@ const WidgetCard = ({
             </CardAction>
           )}
         </CardHeader>
-        <CardContent className={cn("grid min-h-0 flex-1 content-start gap-4 px-5", grid && "overflow-auto")}>
-          <WidgetBody id={id} source={source} collectHref={collectHref} />
+        {/* 내용 영역: 위젯 본문(Body)이 세로 가운데 맞춤·그래프에 남는 높이를 준다. */}
+        <CardContent className={cn("flex min-h-0 flex-1 flex-col gap-4 px-5", grid && "overflow-auto")}>
+          <WidgetBody id={id} size={size} source={source} collectHref={collectHref} />
         </CardContent>
       </Card>
     </motion.div>
@@ -157,6 +265,8 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
   const role = user?.userType === "admin" ? "admin" : "user";
   const cache = useQueryClient();
   const overview = useOperationsQuery();
+  const freshness = useObservationFreshness(overview.data);
+  const connection = connectionOf(overview, freshness);
   const sources = useSourcesQuery();
   const settings = useMySettings();
   const saveLayout = useSaveMySettings();
@@ -190,7 +300,14 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
   const draft = useDraftStore((state) => state.drafts[draftPath]);
   const editing = draft ? (sanitizeLayout(draft.value) ?? [...saved]) : null;
   const layout = editing ?? saved;
-  const grid = mounted && width >= GRID_MIN_WIDTH;
+  const grid = mounted && width >= COMPACT_MIN_WIDTH;
+  const cols = width >= GRID_MIN_WIDTH ? GRID_COLUMNS : COMPACT_COLUMNS;
+  // 화면 열 수로 다시 채운 위치(저장은 기준 6열). 편집 중 빈칸은 이 위치에서 찾는다.
+  const packed = useMemo(() => layoutForColumns(layout, cols), [layout, cols]);
+  const gaps = useMemo(() => layoutGaps(packed, cols), [packed, cols]);
+  const sizeOf = (id: WidgetId) => (layout.find((item) => item.i === id)?.w ?? defaultWidgetSize[id]) as WidgetSize;
+  // 빈칸을 눌러 연 추가 목록: 그 칸 폭에 들어가는 크기의 위젯만, 그 칸 자리에 넣는다.
+  const [gapTarget, setGapTarget] = useState<GridGap | null>(null);
   // 격자 전환(라이브러리 기본 CSS의 위치·크기 전환)은 편집 중과 편집을 끝낸 뒤 GRID_SETTLE_MS만 켠다(ui.md "움직임" 화면 전환).
   // 저장된 배치가 캐시에 있어 격자를 바로 그리면 첫 렌더는 initialWidth 기준 위치라, 실제 폭을 잰 다음 위치로 미끄러지던 것을 없앤다.
   const isEditing = Boolean(editing);
@@ -295,6 +412,8 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
     setCatalogOpen(false);
     setDragPreview({ id, ...point });
   };
+  const packedRef = useRef(packed);
+  packedRef.current = packed;
   const dragging = dragPreview?.id;
   useEffect(() => {
     if (!dragging) return;
@@ -302,15 +421,15 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
     const up = (event: PointerEvent) => {
       const frame = containerRef.current?.getBoundingClientRect();
       if (frame && event.clientX >= frame.left && event.clientX <= frame.right && event.clientY >= frame.top && event.clientY <= frame.bottom + ROW_HEIGHT) {
-        const size = widgetSizes[dragging];
-        const column = (frame.width + GAP) / GRID_COLUMNS;
+        // 놓은 칸 앞에 있는 위젯 수 = 넣을 순서 위치(그 뒤 위젯은 뒤로 밀려 다시 채워진다).
+        const column = (frame.width + GAP) / cols;
         const at = grid
           ? {
-              x: Math.max(0, Math.min(GRID_COLUMNS - size.w, Math.round((event.clientX - frame.left) / column - size.w / 2))),
-              y: Math.max(0, Math.round((event.clientY - frame.top) / (ROW_HEIGHT + GAP) - size.h / 2)),
+              x: Math.max(0, Math.min(cols - 1, Math.floor((event.clientX - frame.left) / column))),
+              y: Math.max(0, Math.floor((event.clientY - frame.top) / (ROW_HEIGHT + GAP))),
             }
           : undefined;
-        apply({ type: "add", id: dragging, at });
+        apply({ type: "add", id: dragging, index: at ? indexAt(packedRef.current, at) : undefined });
       }
       setDragPreview(null);
     };
@@ -323,32 +442,47 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
       window.removeEventListener("pointerup", up);
       window.removeEventListener("keydown", escape);
     };
-  }, [apply, containerRef, dragging, grid]);
+  }, [apply, containerRef, dragging, grid, cols]);
 
   const order = readingOrder(layout);
   const card = (id: WidgetId) => (
     <WidgetCard
       id={id}
+      index={order.indexOf(id)}
       editing={Boolean(editing)}
       grid={grid}
       first={order[0] === id}
       last={order.at(-1) === id}
       added={added.has(id)}
+      size={sizeOf(id)}
       source={source}
       collectHref={collectHref}
       onAction={move}
+      onResize={(target, w) => apply({ type: "resize", id: target, w })}
       onRemove={remove}
     />
   );
+  // 빈칸 폭에 들어가는 위젯(지원 크기 중 가장 작은 것이 들어가면 후보), 넣을 크기 = 들어가는 가장 큰 크기.
+  const fitsGap = (id: WidgetId, gap: GridGap) => widgetSizeOptions[id].some((w) => w !== GRID_COLUMNS && w <= gap.w) || (gap.w >= cols && widgetSizeOptions[id].includes(GRID_COLUMNS));
+  const sizeForGap = (id: WidgetId, gap: GridGap): WidgetSize =>
+    gap.w >= cols && widgetSizeOptions[id].includes(GRID_COLUMNS) ? GRID_COLUMNS : ([...widgetSizeOptions[id]].reverse().find((w) => w !== GRID_COLUMNS && w <= gap.w) ?? widgetSizeOptions[id][0]);
+  const catalogWidgets = availableWidgets(layout).filter((id) => !gapTarget || fitsGap(id, gapTarget));
+  // 위젯 툴팁(Tip)은 이 화면 안에서도 Provider를 둔다(앱 레이아웃 밖 — 시험·미리보기 — 에서도 동작).
   return (
+    <TooltipProvider>
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm">
-          현재 운영: <strong>{overview.isPending ? "조회 중" : activeConfigurationText(overview.data)}</strong>
-        </p>
+        {/* 서버 연결 상태 + 최근 관측(룰 버전·모델 이름은 뺌). 판단: 운영 관측 조회 결과 + 관측 신선도(observedAt + maxAgeMs). */}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm" role="status" data-connection={connection.state}>
+          <p className="flex min-w-0 items-center gap-2 rounded-full border bg-card px-3 py-1.5 shadow-xs">
+            <StatusDot state={connection.state} />
+            <strong className="font-medium">{connection.label}</strong>
+          </p>
+          <span className="text-muted-foreground tabular-nums">최근 관측 {overview.data ? stampText(overview.data.observedAt, true) : DASH}</span>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" onClick={refresh} disabled={overview.isFetching}>
-            <IconRefresh aria-hidden="true" />
+            <IconRefresh aria-hidden="true" className={cn(overview.isFetching && "animate-spin motion-reduce:animate-none")} />
             {overview.isFetching ? "운영 관측 조회 중" : "운영 관측 새로고침"}
           </Button>
           {!editing && (
@@ -372,7 +506,15 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
             className="flex flex-wrap items-center gap-2 rounded-lg border bg-card px-4 py-3 text-sm shadow-xs"
           >
             <strong className="mr-auto">위젯 편집 중</strong>
-            <Button size="sm" variant="outline" data-focus="add-widget" onClick={() => setCatalogOpen(true)}>
+            <Button
+              size="sm"
+              variant="outline"
+              data-focus="add-widget"
+              onClick={() => {
+                setGapTarget(null);
+                setCatalogOpen(true);
+              }}
+            >
               <IconLayoutGridAdd aria-hidden="true" />
               위젯 추가
             </Button>
@@ -393,23 +535,23 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
           기본 배치로 표시합니다. 다시 불러온 뒤 편집할 수 있습니다.
         </ErrorState>
       )}
-      <div ref={containerRef} aria-label="운영 위젯" className="@container min-w-0">
+      <div ref={containerRef} aria-label="운영 위젯" className="@container relative min-w-0">
         {settings.isPending ? (
           <LoadingState>위젯 배치를 불러오는 중...</LoadingState>
         ) : grid ? (
           <ReactGridLayout
+            key={cols}
             width={width}
-            layout={toGridItems(layout)}
-            gridConfig={{ cols: GRID_COLUMNS, rowHeight: ROW_HEIGHT, margin: [GAP, GAP], containerPadding: [0, 0] }}
+            layout={toGridItems(packed)}
+            gridConfig={{ cols, rowHeight: ROW_HEIGHT, margin: [GAP, GAP], containerPadding: [0, 0] }}
             dragConfig={{ enabled: Boolean(editing), bounded: false, cancel: DRAG_CANCEL, threshold: 4 }}
-            resizeConfig={{ enabled: Boolean(editing), handles: ["se"] }}
-            compactor={verticalCompactor}
-            onLayoutChange={(next) => apply({ type: "change", layout: next as WidgetPlacement[] })}
+            resizeConfig={{ enabled: false }}
+            // 글자 줄 바꿈처럼 채우기: 순서대로 왼쪽→오른쪽, 줄 끝에 안 들어가면 다음 줄. 끌면 순서가 바뀌고 나머지가 당겨 채운다.
+            compactor={wrapCompactor}
+            onLayoutChange={(next) => apply({ type: "change", layout: next })}
             className={cn(
               !gridMotion && "transition-none [&_.react-grid-item]:transition-none",
               "[&_.react-grid-placeholder]:rounded-lg [&_.react-grid-placeholder]:border [&_.react-grid-placeholder]:border-dashed [&_.react-grid-placeholder]:border-ring [&_.react-grid-placeholder]:bg-muted [&_.react-grid-placeholder]:opacity-70",
-              // 크기 조절 손잡이: 라이브러리 기본 그림 대신 토큰 색 모서리 선.
-              "[&_.react-resizable-handle]:z-10 [&_.react-resizable-handle]:bg-none [&_.react-resizable-handle]:opacity-70 hover:[&_.react-resizable-handle]:opacity-100 [&_.react-resizable-handle]:after:border-muted-foreground",
             )}
           >
             {/* 자식 순서 = 읽는 순서(화면 순서와 같은 Tab·낭독 순서). 위치는 layout의 x, y로 정한다. */}
@@ -428,14 +570,30 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
             ))}
           </div>
         )}
+        {editing && grid && !settings.isPending && (
+          <GapMarks
+            gaps={gaps}
+            width={width}
+            cols={cols}
+            onPick={(gap) => {
+              setGapTarget(gap);
+              setCatalogOpen(true);
+            }}
+          />
+        )}
       </div>
       <WidgetCatalog
         open={catalogOpen}
-        widgets={availableWidgets(layout)}
-        onOpenChange={setCatalogOpen}
+        widgets={catalogWidgets}
+        sizeFor={(id) => (gapTarget ? sizeForGap(id, gapTarget) : defaultWidgetSize[id])}
+        onOpenChange={(open) => {
+          setCatalogOpen(open);
+          if (!open) setGapTarget(null);
+        }}
         onAdd={(id) => {
-          apply({ type: "add", id });
+          apply(gapTarget ? { type: "add", id, w: sizeForGap(id, gapTarget), index: indexAt(packed, gapTarget) } : { type: "add", id });
           setCatalogOpen(false);
+          setGapTarget(null);
         }}
         onDragStart={startCatalogDrag}
       />
@@ -485,5 +643,6 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
         </Alert>
       )}
     </div>
+    </TooltipProvider>
   );
 };

@@ -5,6 +5,7 @@ import { authenticateToken } from '../middleware/auth.js';
 import { isHourlyBasis, isLayer, readCollection, readDecisionTrend, readLatency, readOverview, readSourceFields,
   readStorage } from '../services/operationsReadModel.js';
 import { isMethodStatusPeriod, readMethodStatus } from '../services/methodStatusReadModel.js';
+import { parseTrendDays } from '../services/decisionTrendDays.js';
 
 /**
  * 운영 현황 읽기 API(operations-ui.md). user/admin 모두 조회 가능한 집계만 반환한다.
@@ -61,9 +62,9 @@ export function createOperationsRouter(database: () => Pool = getDatabasePool) {
   }));
   router.get('/decision-trend', route(async (req, res) => {
     allowOnly(req, ['days']);
-    const value = req.query.days ?? '3';
-    if (typeof value !== 'string' || !/^(?:[1-9]|1[0-4])$/.test(value)) throw new OperationsRequestError('invalid_days');
-    res.json(await readDecisionTrend(database(), Number(value)));
+    const days = parseTrendDays(req.query.days);
+    if (days === null) throw new OperationsRequestError('invalid_days');
+    res.json(await readDecisionTrend(database(), days));
   }));
 
   router.get('/method-status', route(async (req, res) => {

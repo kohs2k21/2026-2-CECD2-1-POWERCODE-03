@@ -186,13 +186,28 @@
   /* 운영 현황 위젯 편집(#100 이전 홈 위젯 느낌): 편집 중 그림자·끌 때 들림·살짝 흔들림 */
   --shadow-widget-edit: 0 12px 32px rgb(0 0 0 / 8%);
   --shadow-widget-lift: 0 18px 42px rgb(0 0 0 / 16%);
+  /* 편집 중 흔들림: 각도는 카드가 정한다(--wiggle-angle, 기본 0.25deg). 운영 현황 위젯은 칸 수에 반비례(1x1 0.25° · 2x1 0.12° · 한 줄 0.04°)로 줄여 카드 끝이 크기와 상관없이 같은 만큼 흔들린다(사용자 12/01) */
   --animate-widget-wiggle: widget-wiggle 170ms ease-in-out infinite alternate;
   @keyframes widget-wiggle {
     from {
-      transform: rotate(-0.25deg);
+      transform: rotate(calc(-1 * var(--wiggle-angle, 0.25deg)));
     }
     to {
-      transform: rotate(0.25deg);
+      transform: rotate(var(--wiggle-angle, 0.25deg));
+    }
+  }
+  /* 운영 현황 위젯 올림 그림자(마우스 올림), 서버 연결 상태 점 맥박(연결됨일 때만, 1학기 System Operational 점). 동작 줄이기면 motion-reduce:animate-none (사용자 11/30·12/01 승인) */
+  --shadow-widget-hover: 0 8px 24px rgb(0 0 0 / 7%);
+  --animate-status-pulse: status-pulse 2s ease-out infinite;
+  @keyframes status-pulse {
+    0% {
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 70%, transparent);
+    }
+    70% {
+      box-shadow: 0 0 0 6px transparent;
+    }
+    100% {
+      box-shadow: 0 0 0 0 transparent;
     }
   }
   /* 진행 중 막대(와이어프레임 .progress: 짧은 막대가 1.1초마다 지나감, 화면은 1/3 폭). 동작 줄이기 설정이면 멈춘 전체 막대 */

@@ -174,5 +174,6 @@ export const readLatency = async (sourceId: string, signal?: AbortSignal) =>
 export const readSourceFields = async (sourceId: string, layer: Layer, signal?: AbortSignal) =>
   parseSourceFields(await httpClient.get<unknown>("/api/operations/source-fields", { params: { sourceId, layer }, signal }));
 export const readStorage = async (signal?: AbortSignal) => parseStorage(await httpClient.get<unknown>("/api/operations/storage", { signal }));
-export const readTrend = async (signal?: AbortSignal) =>
-  parseTrend(await httpClient.get<unknown>("/api/operations/decision-trend", { params: { days: "3" }, signal }));
+/** days: 2x1·1x1은 3일, 판정 추이 한 줄판은 30~90일(API는 1~90). */
+export const readTrend = async (signal?: AbortSignal, days = 3) =>
+  parseTrend(await httpClient.get<unknown>("/api/operations/decision-trend", { params: { days: String(days) }, signal }));

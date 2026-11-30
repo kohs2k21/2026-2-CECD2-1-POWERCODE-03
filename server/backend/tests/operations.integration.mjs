@@ -85,7 +85,8 @@ try {
   assert.equal((await request(base, `/api/operations/collection?sourceId=${sid}&x=1`, 'GET', user)).body.code, 'unknown_operations_filter');
   assert.equal((await request(base, `/api/operations/source-fields?sourceId=${sid}&layer=X`, 'GET', user)).body.code, 'invalid_layer');
   assert.equal((await request(base, '/api/operations/decision-trend?days=0', 'GET', user)).body.code, 'invalid_days');
-  assert.equal((await request(base, '/api/operations/decision-trend?days=15', 'GET', user)).status, 400);
+  assert.equal((await request(base, '/api/operations/decision-trend?days=91', 'GET', user)).status, 400);
+  assert.equal((await request(base, '/api/operations/decision-trend?days=90', 'GET', user)).body.items.length, 90, 'up to 90 days (12/01)');
   assert.equal((await request(base, `/api/operations/collection?sourceId=${crypto.randomUUID()}`, 'GET', user)).status, 404);
   assert.equal((await request(base, `/api/operations/latency?sourceId=${crypto.randomUUID()}`, 'GET', user)).status, 404);
 

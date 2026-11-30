@@ -7,6 +7,7 @@ Status: current
 
 - UI 동작·표현의 단일 기준 문서; 에이전트 지침에는 이 문서 참조만 유지
 - 스타일(사용자 11/03): shadcn 부품(new-york, `frontend/components.json`) 기본. Tailwind 4는 부품 내부와 배치·간격 유틸리티로만 사용. 자체 CSS 클래스·인라인 style·색상 하드코딩 금지
+  - 값에서 나오는 그래프 위치·크기(막대 높이, 선 좌표, 안내선 위치 등)는 인라인 style이 아니라 SVG 속성(viewBox 단위·백분율 `x="62%"`)으로 그리고, 색·모양은 클래스(`fill-link`, `stroke-success` 등 토큰 유틸리티)로 정한다. 툴팁처럼 위치가 따라가야 하는 HTML은 위치를 계산하지 않고 정해진 자리(예: 포인터 반대쪽 위 모서리 `left-1`/`right-1`)에 둔다. Motion의 `animate`가 움직이는 동안 쓰는 값(높이·너비·투명도)은 라이브러리가 다루는 것이라 예외(기존 대화상자·메뉴 움직임과 같음). 운영 현황 개요가 이 방식(12/01)
 - 공통 부품 재사용; 화면별 중복 구현·동일 색상/크기 하드코딩 복제 금지. import는 `@/` 별칭
 - 기본 부품(`frontend/src/components/ui/`): button, badge, card, tabs, table, select, native-select, combobox, input, textarea, label, checkbox, radio-group, switch, dialog, Modal, popover, tooltip, separator, skeleton, scroll-area, alert, feedback
 - 화면 골격 부품(`frontend/src/components/layout/`): AppShell, ScreenTitle(`PageHeader.tsx`), SectionCard, SideNav(사이드바 한 벌), LinkTabs(URL 탭), DescriptionList, NavigationGuard. 주소 선택값 도구: `hooks/useUrlState.ts`(useUrlOption·useUrlStep)
@@ -46,6 +47,10 @@ Status: current
 - 로딩 표시(사용자 11/28, `components/ui/pending.tsx`): 이전 결과를 들고 다시 조회하는 동안 — 조건(분류·검색·필터·정렬·기간 등)이 바뀌면 행 자리 뼈대(`Skeleton`, 목록 행 모양), 같은 조건의 쪽 넘김이면 이전 행을 흐리게(투명도 50%·누름 막음) + 목록 위 2px 진행 막대(`--animate-progress-slide`). 대기가 250ms보다 짧으면 표시 없음, 한번 보이면 최소 350ms(`PENDING_MS`). 문구는 화면 낭독용 기존 `불러오는 중...`만. `aria-busy`는 다시 조회하는 동안 내내(표시가 보이기 전 지연 포함). 적용: 판정 목록·사건 목록·응답 코드 목록(뼈대/흐리게), 규칙 추천(인터페이스 선택이 결과 안에 있어 흐리게만). 화면 조각을 받는 동안(Suspense)은 250ms 뒤 `LoadingState`. 최초 로딩은 그대로 `LoadingState`
 - 목차 스크롤(사용자 11/28, `features/detection/useDetectionScroll.ts`): 탐지 설정 목차를 누르면 그 영역으로 부드럽게 이동 — 길이 160ms + √거리(px)×9, 240~560ms(`SCROLL_MS`), 곡선 standard, 프레임마다 목적지를 다시 잰다. 이동하는 동안·이동한 뒤 누른 항목이 현재 표시로 고정되고(지나가는 영역으로 튀지 않음, 짧은 마지막 영역도 그 항목) 사용자가 휠·터치·키·누르기를 하거나 창 스크롤 막대를 끌면(목적지·문서 높이는 그대로인데 위치가 달라짐·이동 중이 아닐 때의 스크롤 — 문서 높이가 바뀌어 생긴 위치 변화는 제외) 고정이 풀리고 이동은 그 자리에서 멈춘다. 브라우저 뒤로/앞으로 뒤에는 고정이 남지 않는다. 도착 뒤 1.2초 동안 목적지가 밀리면(늦게 생긴 위쪽 내용) 바로 맞춘다. 대상 위 로딩 표시(`LoadingState`·대기 표시)는 최대 8초 기다린다. 같은 항목 다시 누르기도 이동. 동작 줄이기면 즉시 그 자리로(도착 뒤 맞춤·목차 고정은 같음)
 - 운영 현황 위젯 격자: 격자의 위치·크기 전환(라이브러리 기본 CSS)은 편집 중과 편집을 끝낸 뒤 250ms(`GRID_SETTLE_MS`)만 켠다 — 화면에 들어올 때 첫 배치가 미끄러지지 않게
+- 운영 현황 위젯 편집 흔들림(사용자 12/01): `--animate-widget-wiggle`의 회전 각도는 카드가 `--wiggle-angle`로 정한다(기본 0.25deg). 위젯은 칸 수에 반비례(1x1 0.25° · 2x1 0.12° · 한 줄 0.04°) — 넓은 카드 끝이 크게 흔들리지 않고 크기와 상관없이 같은 만큼(약 0.5px) 움직인다
+- 운영 현황 위젯 등장(사용자 11/30): 화면에 들어올 때 읽는 순서대로 아래 16px·98%에서 떠오름(0.5초, 70ms 간격), 값 한 줄 숫자 올라가기(0.8초), 고리·선 그려지기·막대 자라기(0.9초, ease-out). 마우스 올림 시 카드가 2px 떠오르며 `--shadow-widget-hover`. 동작 줄이기면 처음부터 최종 모습(투명도 등장은 앱 규칙대로)
+- 서버 연결 상태 점(운영 현황 상태 줄, 사용자 11/30·12/01): 연결됨일 때만 `--animate-status-pulse`(2초, 초록 퍼짐), 다른 상태는 멈춘 점. 계속 움직이는 것은 이 점 하나(단계 흐름 연결선 흐름은 넣지 않음)
+- 그래프 조작(사용자 12/01, `features/operations/components/OverviewVisuals.tsx` `useZoomWindow` — 새 학습 1단계 거래량 그래프 `PeriodChart`의 휠 규칙을 따름): 그래프 위에서 휠 = 포인터 위치 기준 0.7배 확대·1/0.7배 축소, Shift+휠·가로 휠 = 보이는 구간의 1/4씩 좌우 이동, 두 번 누르기 = 기본 구간. 더 넓히거나 좁힐 수 없으면(구간이 최소·전체, 이동 끝) 휠을 막지 않아 페이지가 스크롤된다(PeriodChart는 늘 막음 — 카드 안 그래프는 페이지 스크롤을 빼앗지 않게). 키보드: 그래프에 초점 뒤 ←→ 시점, +/− 확대·축소, 0 기본. 올리면 세로 안내선 + 값 툴팁(화면 낭독은 aria-live). 불러온 범위보다 넓히려 하면 더 불러오는 그래프(판정 추이 한 줄)는 도착 뒤 넓힌다. 카드 안 스크롤 목록(`ScrollArea`)은 끝에 닿으면 휠이 페이지로 넘어간다
 - 하단 시트·서랍 부품은 아직 없음. 추가하면 `slow` 등장·`base` 퇴장, 열린 쪽 가장자리에서 미끄러짐으로 맞춘다
 - 화면 코드에서 `animate-in`·`duration-200`·`ease-[...]` 같은 값을 직접 쓰지 않고 `motionClasses`·`motionTransition(길이, 곡선)`을 쓴다. 예외: 운영 현황 위젯 편집의 스프링·흔들림(끌기 손맛, 위젯 전용)
 - 동작 줄이기: CSS는 `styles.css` base 미디어쿼리(길이 0.01ms), Motion은 앱 `MotionConfig reducedMotion="user"`·개별 `useReducedMotion`

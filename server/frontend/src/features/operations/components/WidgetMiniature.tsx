@@ -62,6 +62,16 @@ export const WidgetMiniature = ({ id, className }: { id: WidgetId; className?: s
         <Bar className="w-8 bg-link/60" />
       </>
     )}
+    {(id === "anomaly" || id === "unavailable") && (
+      <>
+        <Bar className="w-1/2 bg-primary/70" />
+        <span className="flex h-6 items-end gap-1">
+          {["h-3", "h-5", "h-4"].map((height) => (
+            <span key={height} className={cn("block w-3 rounded-t-sm bg-link/40", height)} />
+          ))}
+        </span>
+      </>
+    )}
     {id === "storage" && (
       <>
         <Bar className="w-2/3 bg-primary/70" />

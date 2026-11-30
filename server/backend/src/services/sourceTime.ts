@@ -186,9 +186,11 @@ function zoneOffsetSec(zone: string, utcMs: number): number {
   return local - Math.floor(utcMs / 1000);
 }
 
+const IANA_NAME = /^[A-Za-z][A-Za-z0-9_+\-]*(\/[A-Za-z0-9_+\-]+)*$/;
 /** Python `ZoneInfo(name)`가 받는 이름인지(대소문자 구분 — 리눅스 tzdata 파일 이름). 못 받으면 null. */
 function validZone(name: string): string | null {
-  if (!name) return null;
+  // IANA 이름 꼴만(Detector 운영자 CLI validate_timezone과 같은 정규식). `+09:00`·`+0900` 같은 오프셋 꼴은 Intl은 받지만 ZoneInfo는 열지 못해 None이다.
+  if (!name || !IANA_NAME.test(name)) return null;
   try {
     const resolved = new Intl.DateTimeFormat('en-US', { timeZone: name }).resolvedOptions().timeZone;
     if (resolved !== name && resolved.toLowerCase() === name.toLowerCase()) return null;

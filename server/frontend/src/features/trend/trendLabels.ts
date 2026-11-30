@@ -26,6 +26,11 @@ export const trendText = {
   confirmParams: "학습 파라미터",
   confirmParamsValue: "기본값 그대로",
   nextLookback: "다음 · 살펴볼 시간 길이",
+  /**
+   * 1단계 요약 `학습에 쓰는 건수`(시계열): worker trainer/trend_training.py는 스냅샷 train 분할의 PROCESS 행을 상태 구분 없이 모두 쓰고(실패 F는 실패 비율 값),
+   * train 분할은 trainer/snapshot.py assign_splits가 저장 시각 순 블록으로 나눈 앞 약 70%다.
+   */
+  trainCount: (count: string, trainPercent: number) => `${count}건 · 상태 구분 없이 모두(실패 F는 실패 비율로 씀) · train 분할은 이 중 저장 시각 순 앞 약 ${trainPercent}%`,
   nextConfirm: "다음 · 확인·요청",
   readyLine: (period: string, minutes: number, method: string) => `통과 · ${period} · 살펴볼 시간 ${minutes}분 · ${method}`,
   windowUnavailable: "방법 목록에 창 규격이 없어 시계열 학습을 열 수 없습니다",

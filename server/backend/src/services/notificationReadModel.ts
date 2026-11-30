@@ -275,7 +275,10 @@ const jobCte = (jobs: boolean) => `jsrc AS (
  */
 const trendSourceWhere = (trend: boolean, days: string | null) => `${trend ? 'true' : 'false'}
     ${days ? `AND t.opened_at>=now()-make_interval(days=>${days})` : ''}`;
-/** 시계열 항목 CTE(stateCte 안, top·jfirst 다음 — jobCte가 만든 jfirst를 같이 쓴다). 구간 값은 extra에: id·sourceId·adapterType·processId·status·anomalousTicks. */
+/**
+ * 시계열 항목 CTE(stateCte 안, top·jfirst 다음 — jobCte가 만든 jfirst를 같이 쓴다). 구간 값은 extra에: id·sourceId·adapterType·processId·status·anomalousTicks.
+ * id는 문자열(bigint를 JSON 숫자로 두면 node-pg가 JS 숫자로 읽어 2^53을 넘는 값이 바뀐다). 응답 episodeId도 문자열 그대로.
+ */
 const trendCte = (trend: boolean) => `titems AS (
   SELECT 'trend'::text AS kind,'trend:'||t.id::text AS item_key,
     CASE WHEN jfirst.at IS NULL OR t.opened_at<jfirst.at THEN 0::bigint
@@ -283,7 +286,7 @@ const trendCte = (trend: boolean) => `titems AS (
     t.opened_at AS notified_at,'opened'::text AS reason,
     NULL::text AS last_event,NULL::uuid AS job_id,NULL::uuid AS decision_id,NULL::text AS completeness,NULL::text AS final_signal,NULL::text AS grade,
     NULL::text AS risk_level,false AS has_unrated,NULL::uuid AS incident_id,NULL::integer AS members,
-    jsonb_build_object('id',t.id,'sourceId',t.source_id,'adapterType',t.adapter_type,'processId',t.process_id,'status',t.status,
+    jsonb_build_object('id',t.id::text,'sourceId',t.source_id,'adapterType',t.adapter_type,'processId',t.process_id,'status',t.status,
       'anomalousTicks',t.anomalous_ticks) AS extra
   FROM run_trend_episodes t CROSS JOIN top CROSS JOIN jfirst WHERE ${trendSourceWhere(trend, '$6::integer')}
 )`;

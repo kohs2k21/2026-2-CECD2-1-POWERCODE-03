@@ -18,9 +18,10 @@ import {
 import { PeriodChart } from "./PeriodChart";
 import { EXCLUSION_UNSUPPORTED, type PeriodDraft } from "./trainDraft";
 import { TIME_BASIS_LABELS } from "./VersionList";
+import { trendText } from "@/features/trend/trendLabels";
 
 const SETTLE_MS = 200;
-/** 학습 후보는 상태 S이고 train 분할은 그중 약 70%다(trainer-service.md 선정 정책). */
+/** 행 단위 학습 후보는 상태 S, 시계열은 상태 구분 없이 전체. train 분할은 스냅샷을 저장 시각 순 블록으로 나눈 앞 약 70%다(worker trainer/snapshot.py assign_splits). */
 const TRAIN_SPLIT_RATIO = 0.7;
 
 const statusS = (report: VolumeReport) => report.buckets.reduce((sum, bucket) => sum + bucket.statusCounts.S, 0);
@@ -96,12 +97,14 @@ const ExclusionForm = ({ period, editing, onApply, onCancel, input, setInput }: 
 };
 
 /** 1단계 기간: 조회 범위 → 거래량 그래프 → 제외 구간(그래프·정확히 입력이 같은 목록을 쓴다). */
-export const PeriodStep = ({ period, update, sourceId, timeBasis, exclusionSupported }: {
+export const PeriodStep = ({ period, update, sourceId, timeBasis, exclusionSupported, trend = false }: {
   period: PeriodDraft;
   update: (next: PeriodDraft) => void;
   sourceId: string;
   timeBasis: TimeBasis;
   exclusionSupported: boolean;
+  /** 시계열 틀: 학습에 쓰는 건수 = 상태 구분 없이 전체(worker trainer/trend_training.py — 실패 비율이 변수라 S만 고르지 않음). */
+  trend?: boolean;
 }) => {
   const [queryError, setQueryError] = useState<string | null>(null);
   const [limitError, setLimitError] = useState<string | null>(null);
@@ -149,6 +152,7 @@ export const PeriodStep = ({ period, update, sourceId, timeBasis, exclusionSuppo
   const excludedMinutes = excluded.reduce((sum, [from, until]) => sum + until - from, 0);
   const totalMinutes = query ? query[1] - query[0] : 0;
   const trainCandidates = totalReport && excludedS !== null ? statusS(totalReport) - excludedS : null;
+  const trendCandidates = totalReport && excludedTotal !== null ? totalReport.totalCount - excludedTotal : null;
   return (
     <div className="grid gap-4">
       <div className="flex flex-wrap items-end gap-3">
@@ -225,6 +229,7 @@ export const PeriodStep = ({ period, update, sourceId, timeBasis, exclusionSuppo
                   label: "학습에 쓰는 건수",
                   // 구간을 뺀 학습이 불가능하면 뺀 건수를 보이지 않는다.
                   value: excluded.length > 0 && !exclusionSupported ? `확인 필요 · ${EXCLUSION_UNSUPPORTED}`
+                    : trend ? (trendCandidates === null ? "—" : trendText.trainCount(numberText(trendCandidates), TRAIN_SPLIT_RATIO * 100))
                     : trainCandidates === null ? "—" : `${numberText(trainCandidates)}건 · 상태 S · train 분할은 이 중 약 ${TRAIN_SPLIT_RATIO * 100}%`,
                 },
                 ...(totalReport?.timeUnknownCount ? [{ label: "시각 없음", value: `${numberText(totalReport.timeUnknownCount)}건` }] : []),

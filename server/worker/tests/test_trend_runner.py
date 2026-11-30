@@ -23,6 +23,7 @@ import trend_aggregation as ta
 import trend_model
 from detector import service, trend_runner as tr
 from detector.operational_state import ActiveModel
+from detector.trend_bins import BinWindow, rows_as_tuples
 from detector.trend_store import Episode
 
 UTC = timezone.utc
@@ -79,10 +80,12 @@ def steady_rows(key=KEY, minutes=20, per_minute=3, until=T0):
             for m in range(1, minutes + 1) for i in range(per_minute)]
 
 
-def aggregate(rows, watermark=None):
-    watermark = watermark or ta.bin_closes_at(ta.bin_of(T0) - 1)
-    return ta.aggregate_rows([r for r in rows if r["persisted_at"] <= watermark], source_id=str(SOURCE),
-                             apply_lateness=True, timezone_name="Asia/Seoul")
+def window_for(rows, tick, lookback=15):
+    """칸 tick − 1까지 닫은 증분 집계(판정 작업과 같은 읽기 순서)."""
+    keep = max(lookback, ta.SHORT_WINDOW_BINS)
+    window = BinWindow(SOURCE, "Asia/Seoul", keep, tick - keep)
+    window.advance(FakeStore(rows=rows), tick - 1)
+    return window
 
 
 class FakeStore:
@@ -99,6 +102,7 @@ class FakeStore:
         self.episodes = {item.id: {"episode": item, "status": "open"} for item in episodes}
         self.next_id = 100 + len(self.episodes)
         self.calls: list[str] = []
+        self.reads: list[tuple] = []
         self.writes: list[str] = []
         self.commits = 0
         self._committed = self._snapshot()
@@ -198,7 +202,15 @@ class FakeStore:
 
     def process_rows(self, source, after, until):
         self._call("process_rows")
-        return [dict(r) for r in self.source_rows if after < r["persisted_at"] <= until]
+        self.reads.append((after, until))
+        return iter(rows_as_tuples(sorted((r for r in self.source_rows if after < r["persisted_at"] <= until),
+                                          key=lambda r: r["persisted_at"])))
+
+    def earlier_revisions(self, execution, revision, after, until):
+        self._call("earlier_revisions")
+        return rows_as_tuples(sorted((r for r in self.source_rows if r["execution_id"] == execution
+                                      and r["revision_no"] < revision and after < r["persisted_at"] <= until),
+                                     key=lambda r: r["revision_no"]))
 
     def last_tick(self, source, version, lookback, keys, lower, upper):
         self._call("last_tick")
@@ -345,13 +357,109 @@ class TickRangeTest(unittest.TestCase):
         self.assertEqual((report.status, store.writes, store.decisions), ("skipped", [], {}))
 
 
+class ProgressTest(unittest.TestCase):
+    """판정 행이 0건인 tick도 진행으로 친다(같은 runner = 서비스 스레드). 남은 tick이 없으면 대기 > 0."""
+
+    def rounds(self, store, model, state=None, limit=8):
+        runner = tr.TrendRunner(MagicMock(), None, store=store)
+        reports = []
+        with patch.object(tr, "pin_operational_state", MagicMock(return_value=state or pinned())), \
+                patch.object(tr, "resolve_model", MagicMock(return_value=model)):
+            for _ in range(limit):
+                reports.append(runner.run_round())
+                if reports[-1].wait_seconds > 0:
+                    break
+        return runner, reports
+
+    def test_zero_output_ticks_advance(self) -> None:
+        mismatched = ActiveModel(VERSION, "iforest", "trend")
+        cases = {
+            "failed, empty key table, quiet": (FakeStore(), round_model(mode=tr.MODE_FAILED, failure_code="artifact_invalid",
+                                                                       scorer=None, key_reference={})),
+            "run, empty key table, sparse": (FakeStore(rows=steady_rows(minutes=3)), round_model(key_reference={})),
+            "failed, sparse": (FakeStore(rows=steady_rows(minutes=3)),
+                               round_model(mode=tr.MODE_FAILED, failure_code="artifact_invalid", scorer=None, key_reference={})),
+            "mismatch, no fit, quiet": (FakeStore(), round_model(mode=tr.MODE_MISMATCH, model=mismatched, scorer=None,
+                                                                 key_reference={})),
+            "run, quiet source": (FakeStore(), round_model(key_reference={})),
+        }
+        for name, (store, model) in cases.items():
+            with self.subTest(name):
+                runner, reports = self.rounds(store, model)
+                # 60 tick 따라잡기 = 15 × 4회차, 그 뒤 대기
+                self.assertEqual([r.ticks for r in reports], [15, 15, 15, 15], name)
+                self.assertEqual([r.wait_seconds for r in reports[:3]], [0.0, 0.0, 0.0])
+                self.assertGreater(reports[-1].wait_seconds, 0)
+                self.assertEqual(runner.state.next_tick, ta.bin_of(T0) + 1)
+                # 서버 시각으로 닫힌 칸(08:00 tick의 마지막 칸 07:59)까지만 닫는다 — 대기 회차도 앞 칸을 미리 닫지 않는다
+                self.assertEqual(runner.state.window.finalized_through, ta.bin_of(T0) - 1)
+                with patch.object(tr, "pin_operational_state", MagicMock(return_value=pinned())), \
+                        patch.object(tr, "resolve_model", MagicMock(return_value=model)):
+                    again = runner.run_round()
+                self.assertEqual((again.ticks, again.status), (0, "idle"))
+                self.assertEqual(runner.state.window.finalized_through, ta.bin_of(T0) - 1)
+                self.assertGreater(again.wait_seconds, 0)
+        # 관측이 있던 경우는 마지막 tick들에 그 키 행이 남는다(실패 모델도 관측 키에 failed 행)
+        store, model = cases["failed, sparse"]
+        ticks = sorted({tick for (_, tick) in store.decisions})
+        self.assertEqual(ticks[-1], T0)
+        self.assertTrue(all(value["status"] == "failed" and value["evidence"]["lastBin"] is not None
+                            for value in store.decisions.values()))
+
+    def test_same_runner_reads_incrementally(self) -> None:
+        store = FakeStore(rows=steady_rows(minutes=80))
+        runner, reports = self.rounds(store, round_model())
+        reads = store.reads
+        # 첫 읽기 하한 = 첫 칸 시작 − 5분, 이후는 앞 읽기 끝 − 10초부터 칸 닫힘까지
+        self.assertEqual(reads[0][0], ta.bin_start(ta.bin_of(T0) - (tr.CATCHUP_TICKS_MAX - 1) - 15) - timedelta(minutes=5))
+        for (after, until), (_, previous) in zip(reads[1:], reads):
+            self.assertEqual((after, until - previous), (previous - timedelta(seconds=10), timedelta(minutes=1)))
+        total = sum(r.rows_read for r in reports)
+        self.assertEqual(total, sum(1 for r in store.source_rows if reads[0][0] < r["persisted_at"] <= reads[-1][1]))
+        # 닫힌 칸은 keep(=W) 만큼만 남는다
+        bins = {index for item in runner.state.window.closed.values() for index in item}
+        self.assertEqual(min(bins), ta.bin_of(T0) - 15)
+
+    def test_overlap_catches_late_commit_once(self) -> None:
+        store = FakeStore(rows=steady_rows(minutes=80))
+        runner, _ = self.rounds(store, round_model())
+        window = runner.state.window
+        cursor = window.cursor
+        # 앞 읽기 끝 5초 전에 저장 시각을 받았지만 읽은 뒤 커밋된 행(겹침 10초 안) + 이미 읽은 행의 재읽기
+        store.source_rows.append(row(start=cursor - timedelta(seconds=40), persisted=cursor - timedelta(seconds=5)))
+        before = window.rows_read
+        window.advance(store, window.finalized_through + 1)
+        self.assertEqual(window.rows_read - before, 1 + sum(1 for r in store.source_rows if cursor < r["persisted_at"] <= window.cursor))
+
+    def test_restart_probes_db(self) -> None:
+        store = FakeStore(rows=steady_rows(minutes=80))
+        _, first = self.rounds(store, round_model())
+        made = len(store.decisions)
+        _, second = self.rounds(store, round_model())  # 새 runner = 프로세스 재시작
+        self.assertEqual([r.ticks for r in second], [0])
+        self.assertEqual(len(store.decisions), made)
+
+    def test_capacity_limit_fails_round(self) -> None:
+        store = FakeStore(rows=steady_rows(minutes=80))
+        runner = tr.TrendRunner(MagicMock(), None, store=store)
+        with patch.object(tr, "pin_operational_state", MagicMock(return_value=pinned())), \
+                patch.object(tr, "resolve_model", MagicMock(return_value=round_model())), \
+                patch("detector.trend_bins.MEMORY_BUDGET_BYTES", 100), \
+                patch.object(tr, "BinWindow", lambda *a, **k: BinWindow(*a, memory_budget=100, **k)):
+            report = runner.run_round()
+        self.assertEqual(report.status, "failed")
+        self.assertTrue(report.reason.startswith("trend_capacity_exceeded:"))
+        self.assertIsNone(runner.state)
+        self.assertEqual(store.decisions, {})
+
+
 # ---------------------------------------------------------------- 사유·판정선·evidence
 
 class JudgeTickTest(unittest.TestCase):
     def judge(self, model, rows=None, tick=None):
         rows = steady_rows() if rows is None else rows
         tick = tick or ta.bin_of(T0)
-        return {item.key: item for item in tr.judge_tick(model, aggregate(rows, ta.bin_closes_at(tick - 1)), tick)}
+        return {item.key: item for item in tr.judge_tick(model, window_for(rows, tick, model.lookback), tick)}
 
     def test_reason_priority_and_detail(self) -> None:
         table = {ta.key_id("FILE", "P1"): reference(median=False), ta.key_id("DB", "P2"): reference("DB", "P2", expected=1.0)}
@@ -427,8 +535,17 @@ class JudgeTickTest(unittest.TestCase):
 
     def test_failures(self) -> None:
         found = self.judge(round_model(mode=tr.MODE_FAILED, failure_code="artifact_invalid", scorer=None))
-        self.assertEqual((found[KEY].cause, found[KEY].failure_code, found[KEY].evidence["summary"]),
-                         ("failure", "artifact_invalid", None))
+        self.assertEqual((found[KEY].cause, found[KEY].failure_code), ("failure", "artifact_invalid"))
+        # 집계 뒤 실패: summary·bins·lastBin 있음, features 없음(7절)
+        self.assertEqual(found[KEY].evidence["summary"]["arrivals"], 45)
+        self.assertEqual(len(found[KEY].evidence["bins"]["arrivals"]), 15)
+        self.assertEqual(found[KEY].evidence["lastBin"]["binStart"], "2026-11-30T07:59:00Z")
+        self.assertIsNone(found[KEY].evidence["features"])
+        # 실패한 모델도 키 표의 키(창 0건 포함)와 관측 키에 행을 남긴다
+        table = {ta.key_id("FILE", "P1"): reference(), ta.key_id("DB", "P2"): reference("DB", "P2")}
+        found = self.judge(round_model(mode=tr.MODE_FAILED, failure_code="artifact_invalid", scorer=None, key_reference=table))
+        self.assertEqual(set(found), {KEY, KEY2})
+        self.assertIsNone(found[KEY2].evidence["bins"])
         # 점수 비유한: 묶음 실패 뒤 하나씩 → 그 키만 invalid_score(features 있음)
         rows = steady_rows() + steady_rows(KEY2)
         table = {ta.key_id("FILE", "P1"): reference(), ta.key_id("DB", "P2"): reference("DB", "P2")}
@@ -444,8 +561,11 @@ class JudgeTickTest(unittest.TestCase):
         found = self.judge(round_model(scorer=Scorer(trend_model.TrendArtifactInvalid("invalid_model_artifact"))))
         self.assertEqual((found[KEY].failure_code, found[KEY].evidence["features"]), ("artifact_invalid", None))
         self.assertIsNotNone(found[KEY].evidence["summary"])
+        self.assertIsNotNone(found[KEY].evidence["bins"])
+        self.assertIsNotNone(found[KEY].evidence["lastBin"])
         found = self.judge(round_model(scorer=Scorer(RuntimeError("boom"))))
         self.assertEqual(found[KEY].failure_code, "exception")
+        self.assertIsNotNone(found[KEY].evidence["lastBin"])
         found = self.judge(round_model(scorer=Scorer(float("nan"))))
         self.assertEqual(found[KEY].failure_code, "invalid_score")
 

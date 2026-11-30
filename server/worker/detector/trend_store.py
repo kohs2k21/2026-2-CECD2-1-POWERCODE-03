@@ -11,12 +11,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 import uuid
 
 LOCK_CLASS = 81744
 LOCK_KEY = 0
 SAVEPOINT = "trend_tick"
+ROW_FETCH = 5000
 
 Key = tuple[str, str, str]
 
@@ -109,19 +110,31 @@ class TrendStore:
         found = self._rows("SELECT changed_at FROM ops_active_model_set_revisions WHERE revision = %s", (activated,))
         return found[0][0] if found else None
 
-    def process_rows(self, source_id: uuid.UUID, after: datetime, until: datetime) -> list[dict[str, Any]]:
-        """원본의 PROCESS 관측 중 `after < persisted_at ≤ until`. 색인 `data_observations_source_persisted_idx`
-        (source_id, persisted_at) 범위 + `data_processes` 기본 키 조회."""
-        rows = self._rows(
+    def process_rows(self, source_id: Any, after: datetime, until: datetime) -> Iterator[tuple]:
+        """원본의 PROCESS 관측 중 `after < persisted_at ≤ until`, 저장 시각 순. 필요한 열만 서버 쪽 커서로 나눠 받는다(한 번에 메모리에
+        올리지 않음). 색인 `data_observations_source_persisted_idx`(source_id, persisted_at) 범위 + `data_processes` 기본 키 조회.
+        튜플 = (관측 id, persisted_at, execution_id, revision_no, adapter_type, process_id, start_time_raw, end_time_raw, status)."""
+        with self.conn.cursor(name="trend_process_rows") as cur:
+            cur.itersize = ROW_FETCH
+            cur.execute(
+                """SELECT o.id, o.persisted_at, o.execution_id, o.revision_no,
+                          p.adapter_type, p.process_id, p.start_time_raw, p.end_time_raw, p.status
+                     FROM data_observations AS o
+                     JOIN data_processes AS p ON p.observation_id = o.id
+                    WHERE o.source_id = %s AND o.layer = 'P' AND o.persisted_at > %s AND o.persisted_at <= %s
+                    ORDER BY o.persisted_at""", (source_id, after, until))
+            yield from cur
+
+    def earlier_revisions(self, execution_id: Any, revision: int, after: datetime, until: datetime) -> list[tuple]:
+        """같은 실행의 앞 리비전(`revision_no < revision`, after < persisted_at ≤ until). 유일 키 (execution_id, revision_no) 색인."""
+        return self._rows(
             """SELECT o.id, o.persisted_at, o.execution_id, o.revision_no,
                       p.adapter_type, p.process_id, p.start_time_raw, p.end_time_raw, p.status
                  FROM data_observations AS o
                  JOIN data_processes AS p ON p.observation_id = o.id
-                WHERE o.source_id = %s AND o.layer = 'P' AND o.persisted_at > %s AND o.persisted_at <= %s""",
-            (source_id, after, until))
-        return [{"id": row[0], "persisted_at": row[1], "execution_id": row[2], "revision_no": row[3],
-                 "adapter_type": row[4], "process_id": row[5], "start_time_raw": row[6], "end_time_raw": row[7],
-                 "status": row[8]} for row in rows]
+                WHERE o.execution_id = %s AND o.revision_no < %s AND o.layer = 'P'
+                  AND o.persisted_at > %s AND o.persisted_at <= %s
+                ORDER BY o.revision_no""", (execution_id, revision, after, until))
 
     def last_tick(self, source_id: uuid.UUID, model_version_id: uuid.UUID, lookback: int, keys: Iterable[Key],
                   lower: datetime, upper: datetime) -> datetime | None:

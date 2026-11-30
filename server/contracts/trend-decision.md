@@ -1,5 +1,5 @@
 Created: 2026-11-30T17:24:23+09:00
-Updated: 2026-11-30T19:14:15+09:00
+Updated: 2026-11-30T19:40:06+09:00
 Author: Claude Code (Detector 세션 builder)
 Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API·화면은 후속 구현
 
@@ -249,7 +249,9 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
 
 ## 14. 한계
 
-- 칸 닫힘 직전에 저장 시각을 받고 판정 작업이 읽은 뒤 커밋된 행은 그 칸에 빠지고 지연 건수에도 잡히지 않을 수 있다(작업 알림 종료 시각과 같은 종류의 한계, 드묾)
+- 칸 닫힘 직전에 저장 시각을 받고 판정 작업이 읽은 뒤 커밋된 행은 그 칸에 빠지고 지연 건수에도 잡히지 않을 수 있다(작업 알림 종료 시각과 같은 종류의 한계, 드묾). 판정 작업은 칸 닫힘 + 2초에 읽고 앞 읽기 끝에서 10초를 겹쳐 다시 읽으므로(16절), 저장 시각을 받은 뒤 그보다 늦게(대략 10초 넘게) 커밋된 행만 빠진다
+- 같은 실행의 리비전이 칸 닫힘 뒤 다른 칸으로 옮겨 기한 안에 저장되면, 판정 작업은 이미 닫힌 앞 칸 값을 바꾸지 않는다(2절). 공용 `aggregate_rows`를 창 전체에 한 번에 돌리는 계산(시험·재계산)은 앞 칸에서 그 기여를 빼므로 이 경우만 값이 다르다. 저장 시각이 더 늦은데 리비전 번호가 더 낮은 행도 같은 실행의 기여로 바꾸지 않는다(드묾)
+- (키, tick)마다 savepoint 1개를 쓰므로 키가 64개를 넘는 tick은 한 트랜잭션 안의 subtransaction이 64개를 넘는다(PostgreSQL 세션 캐시 초과 — 같은 트랜잭션을 보는 다른 세션의 가시성 검사가 느려질 수 있음). 키가 많아지면 묶음 단위 savepoint로 바꾼다
 - 늦게 도착 판단은 PROCESS 판정 관측(리비전)의 저장 시각 기준이다. 같은 실행의 앞 리비전이 기한 안에 저장됐으면 칸에는 앞 리비전 값으로 들어가 있을 수 있다
 - `END_TIME`이 START와 다른 분인 행이 START 칸은 닫혔고 END 칸은 아직 닫히기 전에 저장되면, 완료 지표(END 칸)에는 들어가고 유입(START 칸)에서는 빠진다(지연 도착으로만 셈, 드묾). END가 없거나 해석할 수 없는 행은 두 지표가 같은 START 칸이라 생기지 않는다
 - `coverage_unknown` 최소판 미사용 동안 수집이 멈춘 구간의 0건은 확인된 0으로 보인다(2절)
@@ -266,25 +268,33 @@ Status: draft — 계약·DB(migration 035)·Detector 판정 작업 구현, API�
 
 ## 16. 판정 작업 [구현 — Detector]
 
-- 위치: `worker/detector/trend_runner.py`(회차·판정·evidence·구간 단계), `worker/detector/trend_store.py`(SQL). 공용 집계 `worker/trend_aggregation.py`·점수 `worker/trend_model.py`는 import만 한다
-- 실행: Detector 서비스(`detector.service`) 프로세스 안의 스레드 1개. compose 환경변수 `DETECTOR_TREND_ENABLED`(기본 켬, `infra/DOCKER_DEPLOYMENT.md`). 회차 예외는 로그 한 줄로 남기고 다음 회차에 다시 시도한다(연속 실패면 대기를 2배씩, 최대 300초). 행 판정 작업자에 영향 없음
-- 회차 하나만: 쓰기 트랜잭션은 모두 `pg_try_advisory_xact_lock(81744, 0)`을 먼저 잡고, 못 잡으면 그 회차를 쓰기 없이 건너뛴다. Detector 프로세스·컨테이너가 여럿이어도 쓰는 회차는 한 번에 하나다. tick 계획(아래 다음 tick)은 잠금을 잡은 트랜잭션 안에서 DB로 정하므로 프로세스가 번갈아 잡아도 같은 tick을 두 번 쓰지 않는다
+- 위치: `worker/detector/trend_runner.py`(회차·판정·evidence·구간 단계), `worker/detector/trend_bins.py`(칸 증분 집계), `worker/detector/trend_store.py`(SQL). 공용 집계 `worker/trend_aggregation.py`·점수 `worker/trend_model.py`는 import만 한다
+- 실행: Detector 서비스(`detector.service`) 프로세스 안의 스레드 1개. compose 환경변수 `DETECTOR_TREND_ENABLED`(기본 켬, `infra/DOCKER_DEPLOYMENT.md`). 회차 예외는 로그 한 줄로 남기고 다음 회차에 새 연결·새 상태로 다시 시도한다(연속 실패면 대기를 2배씩, 최대 300초). 행 판정 작업자에 영향 없음
+- 회차 하나만: 쓰기 트랜잭션은 모두 `pg_try_advisory_xact_lock(81744, 0)`을 먼저 잡고, 못 잡으면 그 회차를 쓰기 없이 건너뛴다. Detector 프로세스·컨테이너가 여럿이어도 쓰는 회차는 한 번에 하나다
 - 회차 순서
   1. 운영 상태 고정(5절, `pin_operational_state` — 행 판정과 같은 검사). 고정에 실패하면 쓰기 없이 회차 실패
-  2. 시계열 항목 없음·카탈로그에 없음·`executable.trend=false` → 4절(열린 구간 닫기만). 시계열 항목 2개 이상(저장 검증을 거치지 않은 집합) → 쓰기 없이 회차 실패
+  2. 시계열 항목 없음·카탈로그에 없음·`executable.trend=false` → 4절(열린 구간 존재 조회 1번, 있으면 잠금 아래 닫기만). 시계열 항목 2개 이상(저장 검증을 거치지 않은 집합) → 쓰기 없이 회차 실패
   3. 버전 행·산출물 확인: 이력 시작(3절), W(버전 행 `training_settings.windowSpec.lookbackMinutes`), 산출물 2개 경로·SHA-256(DB 값, `detector/artifacts.verified_artifact_path`, fit은 `.json`). 방어 검사 — `fit.json`·`windowSpec`의 칸 1분·120초·W 1~60·두 W 같음, 집계 규칙·레시피 이름이 공용 모듈과 같음, `sourceId`·`methodId`가 버전과 같음, 판정선 유한·방향 2종, `minTraffic` 유한 수. 어긋나면 `failure`/`artifact_invalid`, 적재 중 그 밖 오류는 `failure`/`exception`. 버전·이력 시작·W를 읽지 못하면 판정 행 없이 회차 실패(경고 로그)
-  4. tick마다 트랜잭션 1개: 잠금 → (회차 첫 트랜잭션만) 8절 (b) 정리 → 다음 tick 계획 → 관측 집계 → 키별 판정 → (키, tick)마다 savepoint(구간 단계 + 판정 INSERT, 0행이면 되돌림) → 끝 정리(그 모델의 열린 구간 중 마지막 T ≤ tick − 11분 닫기 — tick이 없는 키 포함) → COMMIT
-- 다음 tick: 그 모델(버전·W)이 판정 대상 키(키 표 ∪ 메모리의 관측 키)로 만든 마지막 tick + 1(키마다 유일 키 색인 1번 탐색). 범위 = [max(이력 시작 뒤 첫 분 경계, 닫힌 마지막 tick − 59), 닫힌 마지막 tick]. 닫힌 마지막 tick = ⌊(서버 시각 − 120초) / 1분⌋, 회차 처음 한 번 잰다(그 회차 안 tick은 고정 리비전 뒤에 닫힌 tick이 없다)
-- 따라잡기 상한 60 tick(1시간): 멈췄다 다시 시작하면 그보다 앞 tick은 만들지 않는다(만들지 않은 분은 구간 틈에 셈 — 8절, PROCESS 판정 연결은 "구간 판정 전"으로 남음). 이유: 다시 시작한 첫 회차의 관측 읽기를 W + 1시간(최대 2시간) 안에 두고, 한 시간보다 오래된 이상을 지금 시각(`opened_at`)의 새 알림으로 내지 않으며, 포함 규칙이 결정적이라 그 안의 tick은 늦게 만들어도 결과가 같기 때문. 회차당 15 tick까지 만들고 남으면 곧바로 다음 회차(운영 상태를 다시 고정)
-- 회차 간격: 다음 tick의 닫힘 시각(tick + 120초) + 2초에 맞춰 기다린다(최대 60초). 2초는 칸 닫힘 직전 저장 시각을 받은 관측의 커밋을 기다리는 여유(14절 첫 줄 한계를 줄임, 없애지는 못함)
-- 관측 읽기: `data_observations`(층 `P`) ⋈ `data_processes`, `source_id` = 버전 원본, `persisted_at` 범위(색인 `data_observations_source_persisted_idx`(source_id, persisted_at) 범위 + `data_processes` 기본 키). 범위 = (첫 tick − W분 − 5분, 마지막 tick의 `watermarkAt`]. 프로세스 메모리에 두고 다음 회차는 앞 읽기 끝 − 60초부터 증분으로 읽어 관측 id로 중복을 없앤다. tick마다 그 tick의 `watermarkAt` 이하 저장 행만 `aggregate_rows(apply_lateness=True)`에 넣는다(칸마다 그 칸 닫힘 이하 — 2절 포함 규칙). 원천 시각이 저장 시각보다 5분 넘게 앞선 행(시계 차이)은 읽지 않는다
-- evidence 크기: 파이썬 `json.dumps`(구분자 `", "`·`": "`, UTF-8) 바이트 수가 16,384 − 1,024를 넘으면 7절 규칙대로 `failure`/`exception`
+  4. 첫 트랜잭션: 잠금 → 8절 (b) 정리(그 모델과 다른 열린 구간 닫기, `frame_mismatch` 회차는 실행 불가와 같이 열린 구간을 모두 닫음) → 커서 맞추기. 그 뒤 tick마다 트랜잭션 1개: (잠금) → 칸 `tick − 1`까지 닫기 → 키별 판정 → (키, tick)마다 savepoint(구간 단계 + 판정 INSERT, 0행이면 되돌림) → 끝 정리(그 모델의 열린 구간 중 마지막 T ≤ tick − 11분 닫기 — tick이 없는 키 포함) → COMMIT
+- 판정 대상 키(1절): 키 표 ∪ 창 안 관측 키. 실패 회차(`failure`)도 같다 — 키 표는 `fit.json` hash가 맞고 읽을 수 있으면 그 표(방어 검사에서 실패했어도 읽은 표), 못 읽으면 빈 표(관측 키만). `frame_mismatch` 회차도 같은 방식으로 키 표를 읽는다
+- 진행(다음 tick): 모델(버전·W·원본·시간대)마다 메모리 커서를 두고 tick을 하나 처리할 때마다 하나 올린다. 판정 행이 0건인 tick(대상 키 0개 — 조용한 원본, 키 표 없는 실패 회차)도 진행이다. 새 프로세스·모델 변경·커서가 따라잡기 범위 밖이면 커서 = 범위 시작에서 상태를 새로 만들고, 범위 시작까지 칸을 채운 뒤 DB의 마지막 tick(판정 대상 키 = 키 표 ∪ 관측 키마다 유일 키 색인 1번 탐색)이 커서 이상이면 그 다음으로 옮긴다. 기존 상태도 회차마다 같은 탐색으로 다른 프로세스가 앞서 만든 tick을 건너뛴다. 범위 = [max(이력 시작 뒤 첫 분 경계, 닫힌 마지막 tick − 59), 닫힌 마지막 tick], 닫힌 마지막 tick = ⌊(서버 시각 − 120초) / 1분⌋(회차 처음 한 번). 키 표가 없고 관측도 없던 tick은 DB에 흔적이 없어 새 프로세스가 범위 시작부터 다시 돈다(판정 행이 없으므로 결과 같음)
+- 따라잡기 상한 60 tick(1시간): 멈췄다 다시 시작하면 그보다 앞 tick은 만들지 않는다(만들지 않은 분은 구간 틈에 셈 — 8절, PROCESS 판정 연결은 "구간 판정 전"으로 남음). 이유: 다시 시작한 첫 회차의 관측 읽기를 W + 1시간(최대 2시간) 안에 두고, 한 시간보다 오래된 이상을 지금 시각(`opened_at`)의 새 알림으로 내지 않으며, 포함 규칙이 결정적이라 그 안의 tick은 늦게 만들어도 결과가 같기 때문. 회차당 15 tick까지 만든다
+- 회차 간격: 남은 tick이 있으면 곧바로 다음 회차(운영 상태를 다시 고정), 없으면 다음 tick의 닫힘 시각(tick + 120초) + 2초에 맞춰 기다린다(1~60초). 잠금을 잃은 회차는 보통 간격. 2초는 칸 닫힘 직전 저장 시각을 받은 관측의 커밋을 기다리는 여유(14절)
+- 칸 증분 집계(`trend_bins.BinWindow`)
+  - 읽기: `data_observations`(층 `P`) ⋈ `data_processes`의 필요한 열 9개(관측 id·`persisted_at`·`execution_id`·`revision_no`·키·두 원천 시각·상태)만, `source_id` = 버전 원본, `persisted_at` 범위(색인 `data_observations_source_persisted_idx`(source_id, persisted_at) 범위 + `data_processes` 기본 키), 서버 쪽 커서로 5,000행씩. 칸 b를 닫기 전에 (앞 읽기 끝 − 10초, b 닫힘 시각]을 읽고(겹친 행은 관측 id로 한 번만), 첫 읽기는 첫 칸 시작 − 5분부터
+  - 행은 자기 칸(유입 = START 분, 완료 = END 분, END 없음·해석 실패면 START 분)의 열린 칸 누적값(건수, 완료 처리시간 값)에 더하고 버린다. 칸 닫힘 뒤 저장된 기여는 그 칸에 넣지 않고 지연 건수로만 센다(관측 리비전당 1). 원천 시각이 저장 시각보다 5분 넘게 앞선(미래) 칸 기여는 버린다(시계 차이 허용 폭, 메모리에 오래 남지 않게)
+  - 칸 b는 b 닫힘 시각까지 읽은 뒤 한 번 닫아 키별 칸 값(`trend_aggregation.bin_values`)과 정렬된 처리시간(numpy)으로 남기고, 창 W칸(짧은 창 5칸 이상)만 둔다. 닫힌 칸 값은 바꾸지 않는다
+  - 리비전: 실행마다 유입·완료 각각 기한 안 최신 리비전 1개(공용 규칙). 리비전 2 이상 행이 오면 그 실행의 앞 리비전을 DB에서 읽어(유일 키 (execution_id, revision_no) 색인) 열린 칸의 앞 기여를 빼고 바꾼다
+  - 공용 모듈과 같은 값: 칸 b 값 = `aggregate_rows(b 닫힘 이하 저장 행, apply_lateness=True)`의 칸 b, 지연 건수 = `late_rows`, 창 변수 = `window_values`(분위수는 같은 순서 통계량 2개를 numpy로 골라 같은 식으로 보간). 다른 점은 14절 둘째 줄 1개. 시험 `worker/tests/test_trend_bins.py`
+  - 메모리·CPU 경계: 메모리 = 열린 칸(약 2~3분)의 완료 처리시간 값(1개 약 40바이트) + 닫힌 W칸의 처리시간 값(1개 8바이트) + 겹침 읽기 id(10초분). 추정이 1.5GB(Detector 컨테이너 4GB 중 시계열 몫)를 넘으면 그 회차를 `failed`(`trend_capacity_exceeded:<추정 바이트>`)로 로그에 남기고 상태를 버린다(판정 행 없음). 행 1건은 읽을 때 한 번만 처리한다(소규모 측정 행당 약 5.5µs, DB 읽기 제외). tick마다 키별 창 변수는 닫힌 칸 값으로 계산(처리시간 값 1개당 약 24ns)
+- evidence: 집계 뒤 실패(`failure` — 산출물 오류·`exception`·`invalid_score`·쓰기 대체 행)는 `summary`·`bins`·`lastBin`을 싣는다(`invalid_score`는 `features`도). 크기 초과는 `summary`만. 크기는 파이썬 `json.dumps`(구분자 `", "`·`": "`, UTF-8) 바이트 수가 16,384 − 1,024를 넘는지로 잰다
 - 점수: 그 tick의 점수 낼 키를 한 번에 매긴다. 비유한 점수로 묶음이 실패하면 하나씩 다시 매겨 그 키만 `invalid_score`
-- 로그(회차마다 한 줄, JSON): `{"event":"trend_round","status","reason","keys","ticks","decisions","lateRows","closedEpisodes","rowsRead","elapsedMs"}` — 키 수(tick당 최대), tick 수, 저장한 판정 수, `lateRows` 합, 소요 ms
-- 시험: 단위 `worker/tests/test_trend_runner.py`(가짜 저장소), DB `worker/tests/integration_trend_decision.py`(migration 034·035 적용 DB)
+- 로그(회차마다 한 줄, JSON): `{"event":"trend_round","status","reason","keys","ticks","decisions","lateRows","closedEpisodes","rowsRead","elapsedMs"}` — 키 수(tick당 최대), tick 수, 저장한 판정 수, `lateRows` 합, 읽은 행 수, 소요 ms
+- 시험: 단위 `worker/tests/test_trend_runner.py`(가짜 저장소)·`worker/tests/test_trend_bins.py`(공용 모듈과 같은 값), DB `worker/tests/integration_trend_decision.py`(migration 034·035 적용 DB)
 
 ## 이력
 
+- 2026-11-30(판정 작업 검토 반영): 16절 칸 증분 집계(행을 한 번만 처리, 메모리 경계·상한), 진행 커서(판정 행 0건 tick도 진행), 실패 회차 대상 키·evidence(`summary`·`bins`·`lastBin`), 14절 한계 3줄(겹침 읽기 10초, 닫힌 칸 뒤 리비전, 키 64개 초과 savepoint)
 - 2026-11-30(판정 작업 구현): 16절 신설(판정 작업 위치·회차 하나만·따라잡기 상한 60·회차당 15·관측 증분 읽기·로그), 1·2·3·4·5·7·8·10절 표기 "구현: 판정 작업", `notReady.detail` 둘 다면 `reference`, evidence `notReady` 있음/없음, `minTraffic` = 산출물 값(1차 값 5), `method_id` 접두 미강제 이유, `frame` = 스냅샷 frame, 학습 쪽 늦은 행 문장
 - 2026-11-30(PR 대조 반영): `method_id` CHECK를 `ml:<key>` 형식으로 넓힘(시계열 방법 `ml:eif`·`frame_mismatch` 행), END 없는 행의 완료 칸 = START 분, `insufficient_history` 이력 시작(활성화 리비전 `changed_at`)·세부 `notReady.detail`, 판정선 `score ≥ threshold`, `insufficient_traffic` 두 조건, 구간·판정 키 일치는 작업이 보장, 예시 값 1차 값으로, savepoint 범위·`lateRows` 문장·시험 벡터·반올림 전제
 - 2026-11-30(재검토 반영): W 상한 120 → 60(migration 035 두 표 CHECK, 크기 실측 12,057바이트), 구간 시각 `clock_timestamp()` 고정·tick 단위 savepoint, 4절 닫기 문장, 예시 표시, `lateRows` 단위(관측 리비전), 학습 쪽 닫힘 검사 끔 참조

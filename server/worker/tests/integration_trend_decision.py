@@ -250,9 +250,9 @@ def main():
             model = tr.resolve_model(store, root, state.trend_models[0], 1, tr.method_for_key("trend-iforest"), False)
             conn.commit()
             tick = ta.bin_of(ticks[-1])
-            aggregation = ta.aggregate_rows(runner.cache.until(ta.bin_closes_at(tick - 1)), source_id=str(source_id),
-                                            apply_lateness=True, timezone_name=model.timezone_name)
-            outcomes = tr.judge_tick(model, aggregation, tick)
+            window = runner.state.window
+            assert window.finalized_through == tick - 1
+            outcomes = tr.judge_tick(model, window, tick)
             assert store.try_lock()
             assert tr.write_tick(store, model, tick, outcomes) == 0
             conn.commit()
@@ -260,11 +260,37 @@ def main():
                                   (source_id,)).fetchall()
             admin.commit()
             assert before == after
-            # 같은 결과를 다시 계산했는지(결정적 포함 규칙)
             stored = {row[0]: row for row in decisions if row[1] == ticks[-1]}
             for item in outcomes:
                 row = stored[item.key[1]]
                 assert (item.status, item.anomalous, item.evidence["summary"]) == (row[2], row[4], row[12]["summary"])
+            # 창 전체를 한 번에 다시 계산한 값(공용 aggregate_rows, watermarkAt 이하 저장 행)과 저장된 evidence가 같다
+            for when in (ticks[-1], ticks[len(ticks) // 2]):
+                tick = ta.bin_of(when)
+                watermark = ta.bin_closes_at(tick - 1)
+                raw = admin.execute(
+                    """SELECT p.adapter_type, p.process_id, p.start_time_raw, p.end_time_raw, p.status, o.persisted_at,
+                              o.execution_id, o.revision_no
+                         FROM data_observations o JOIN data_processes p ON p.observation_id = o.id
+                        WHERE o.source_id = %s AND o.layer = 'P' AND o.persisted_at <= %s""", (source_id, watermark)).fetchall()
+                admin.commit()
+                whole = ta.aggregate_rows([dict(zip(("adapter_type", "process_id", "start_time_raw", "end_time_raw", "status",
+                                                     "persisted_at", "execution_id", "revision_no"), item)) for item in raw],
+                                          source_id=str(source_id), apply_lateness=True, timezone_name=model.timezone_name)
+                for row in (row for row in decisions if row[1] == when):
+                    key = (str(source_id), row[0], KEYS[[k[0] for k in KEYS].index(row[0])][1])
+                    counts = whole.bins.get(key, {})
+                    values = [ta.bin_values(counts.get(index)) for index in range(tick - 15, tick)]
+                    expected = {"binCount": 15, "arrivals": sum(v["arrivals"] for v in values),
+                                "completions": sum(v["completions"] for v in values),
+                                "lateRows": ta.late_rows(whole, key, tick - 15, tick, watermark), "coverageUnknownBins": 0}
+                    assert row[12]["summary"] == expected, (row[12]["summary"], expected)
+                    assert row[12]["bins"]["arrivals"] == [v["arrivals"] for v in values]
+                    assert row[12]["bins"]["elapsedP95Ms"] == [v["elapsedP95Ms"] for v in values]
+                    if row[2] == "succeeded":
+                        recomputed = ta.window_values(ta.KeySeries(counts), tick, 15).values
+                        assert row[12]["features"]["values"]["elapsed_p95_w"] == ta.round_evidence(recomputed["elapsed_p95_w"])
+                        assert row[12]["features"]["values"]["arrivals_w"] == ta.round_evidence(recomputed["arrivals_w"])
 
             # 다른 연결이 잠금을 쥐면 회차를 건너뛴다(쓰기 없음)
             other.execute("SELECT pg_advisory_xact_lock(81744, 0)")

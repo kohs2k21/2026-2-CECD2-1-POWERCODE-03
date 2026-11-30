@@ -11,9 +11,12 @@
    판정 INSERT는 (키, tick)마다 savepoint 1개(`detector.trend_store`)
 5. 끝 정리: 마지막 T 뒤로 11분 이상 지난 그 모델의 열린 구간을 닫는다(tick이 없는 키 포함)
 
-관측 읽기: `data_observations`(PROCESS 층) `persisted_at` 범위를 증분으로 읽어 프로세스 메모리에 둔다(`RowCache`). tick마다 그 tick의
-`watermarkAt` 이하에 저장된 행만 공용 집계(`aggregate_rows(apply_lateness=True)`)에 넣는다 — 칸마다 그 칸 닫힘 시각 이하의
-`persisted_at`만 들어간다(2절 포함 규칙).
+관측 읽기·집계: `detector.trend_bins.BinWindow`가 칸 단위로 증분 집계한다. 칸 b는 b 닫힘 시각까지 저장된 행을 읽은 뒤 한 번 닫고
+(2절 포함 규칙), 행은 열린 칸 누적값에만 남는다. tick의 창 변수·evidence는 닫힌 칸 값으로 만든다.
+
+진행: 모델(버전·W·원본·시간대)마다 메모리 커서(다음 tick)를 두고, 판정 행이 0건인 tick(대상 키 0개)도 진행으로 친다. 프로세스를 새로
+띄웠거나 모델이 바뀌었을 때는 DB의 마지막 tick(키 표 ∪ 관측 키로 탐색)과 따라잡기 상한으로 커서를 정하고, 회차마다 DB의 마지막
+tick이 커서보다 앞서 있으면(다른 프로세스가 만듦) 커서를 그 뒤로 옮긴다.
 
 따라잡기 상한 `CATCHUP_TICKS_MAX` = 60(1시간): 멈췄다 다시 시작하면 지금부터 60 tick 앞까지만 만들고 그 전 tick은 만들지 않는다
 (만들지 않은 분은 구간 틈에 센다 — 8절). 이유: ① 다시 시작한 첫 회차의 관측 읽기 범위가 W + 60분(최대 2시간) 안에 머문다
@@ -36,6 +39,7 @@ import uuid
 import trend_aggregation as ta
 from detector.artifacts import verified_artifact_path
 from detector.operational_state import ActiveModel, pin_operational_state
+from detector.trend_bins import BinWindow, TrendCapacityExceeded
 from detector.trend_store import Episode, Key, ModelRow, TrendStore
 from methods.registry import MlMethod, method_for_key
 
@@ -45,8 +49,6 @@ CATCHUP_TICKS_MAX = 60
 TICKS_PER_ROUND_MAX = 15
 ROUND_SECONDS = 60.0
 SETTLE_SECONDS = 2.0  # 칸 닫힘 직후 커밋 중인 관측이 보이도록 조금 기다린다(14절 한계를 줄임)
-READ_OVERLAP_SECONDS = 60  # 증분 읽기 때 앞 읽기 끝에서 이만큼 겹쳐 다시 읽는다(늦게 커밋된 행, id로 중복 제거)
-EARLY_MARGIN_SECONDS = 300  # 원천 시각이 저장 시각보다 조금 앞선(시계 차이) 행까지 읽는 여유
 EVIDENCE_SAFE_BYTES = ta.EVIDENCE_MAX_BYTES - 1024  # 숫자 표기 차이(파이썬 json ↔ jsonb::text)에 대비한 여유
 INITIAL_DELAY_SECONDS = 2.0
 MAX_BACKOFF_SECONDS = 300.0
@@ -132,8 +134,8 @@ def check_fit(fit: Mapping[str, Any], settings: Any, *, source_id: uuid.UUID, me
             "key_reference": fit["keyReference"]}
 
 
-def _mismatch_reference(root: Path | None, row: ModelRow) -> Mapping[str, Any]:
-    """frame 불일치 회차의 판정 대상 키를 위한 키 표(읽을 수 있을 때만, sklearn 없이). 못 읽으면 관측 키만 쓴다."""
+def _fit_reference(root: Path | None, row: ModelRow) -> Mapping[str, Any]:
+    """판정 대상 키를 위한 키 표(`fit.json` hash가 맞고 읽을 수 있을 때만, sklearn 없이). 못 읽으면 빈 표 — 관측 키만 판정한다."""
     path = verified_artifact_path(root, row.fit_path, row.fit_hash, suffixes=(".json",))
     if path is None:
         return {}
@@ -162,9 +164,9 @@ def resolve_model(store: TrendStore, root: Path | None, model: ActiveModel, revi
         # 10절: W는 버전 행 training_settings.windowSpec.lookbackMinutes. 그것도 읽지 못하면 판정 행 없이 회차 실패.
         if settings_lookback is None:
             return "trend_lookback_unavailable"
-        return RoundModel(MODE_MISMATCH, lookback=settings_lookback, key_reference=_mismatch_reference(root, row), **base)
+        return RoundModel(MODE_MISMATCH, lookback=settings_lookback, key_reference=_fit_reference(root, row), **base)
     from trend_model import TrendArtifactInvalid
-    failure, checked, reference = None, None, None
+    failure, checked, reference, fit = None, None, None, None
     model_path = verified_artifact_path(root, row.model_path, row.model_hash) if row.model_key == model.model_key else None
     fit_path = verified_artifact_path(root, row.fit_path, row.fit_hash, suffixes=(".json",)) \
         if row.model_key == model.model_key else None
@@ -184,7 +186,10 @@ def resolve_model(store: TrendStore, root: Path | None, model: ActiveModel, revi
     if failure is not None:
         if settings_lookback is None:
             return "trend_lookback_unavailable"
-        return RoundModel(MODE_FAILED, lookback=settings_lookback, failure_code=failure, **base)
+        # 실패한 모델이라도 판정 대상 키(1절 — 키 표 ∪ 관측 키)에는 failed 행을 남긴다. 키 표는 읽을 수 있을 때만.
+        table = fit.get("keyReference") if isinstance(fit, Mapping) else None
+        table = table if isinstance(table, Mapping) else _fit_reference(root, row)
+        return RoundModel(MODE_FAILED, lookback=settings_lookback, failure_code=failure, key_reference=table, **base)
     return RoundModel(MODE_RUN, lookback=checked["lookback"], key_reference=checked["key_reference"], reference=reference,
                       threshold=checked["threshold"], direction=checked["direction"], min_traffic=checked["min_traffic"],
                       result_code=method.result_code, scorer=method.adapter.score, **base)
@@ -215,9 +220,9 @@ def evidence_bytes(value: Mapping[str, Any]) -> int:
     return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
 
 
-def bin_evidence(series: ta.KeySeries, first: int, tick: int, late: int) -> tuple[dict[str, Any], Any, dict[str, Any]]:
-    """(summary, bins, lastBin). 창 안 행이 0건이면 bins = null(최소판은 미확인 칸이 없다 — 2절)."""
-    values = [ta.bin_values(series.counts.get(index)) for index in range(first, tick)]
+def bin_evidence(window: BinWindow, key: Key, first: int, tick: int, late: int) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+    """(summary, bins, lastBin) — 닫힌 칸 값으로. 창 안 행이 0건이면 bins = null(최소판은 미확인 칸이 없다 — 2절)."""
+    values = [window.bin_value(key, index) for index in range(first, tick)]
     arrivals = sum(item["arrivals"] for item in values)
     completions = sum(item["completions"] for item in values)
     summary = {"binCount": tick - first, "arrivals": arrivals, "completions": completions, "lateRows": late,
@@ -253,9 +258,11 @@ class Outcome:
         return {STATUS_SUCCEEDED: ta.TICK_NORMAL, STATUS_NOT_READY: ta.TICK_NOT_READY}.get(self.status, ta.TICK_FAILED)
 
 
-def failure_outcome(key: Key, code: str, window: Mapping[str, Any], summary: Any = None, late: int = 0) -> Outcome:
-    """`failed`/`failure`. 집계 뒤 실패면 summary를 남기고 bins·lastBin·features는 null(7절 크기 초과 문장과 같음)."""
-    return Outcome(key, STATUS_FAILED, evidence(window, summary=summary), cause="failure", failure_code=code, late_rows=late)
+def failure_outcome(key: Key, code: str, window: Mapping[str, Any], summary: Any = None, bins: Any = None,
+                    last_bin: Any = None, late: int = 0) -> Outcome:
+    """`failed`/`failure`. 집계 뒤 실패면 summary·bins·lastBin을 싣고 features는 null(7절). 크기 초과만 summary만 싣는다."""
+    return Outcome(key, STATUS_FAILED, evidence(window, summary=summary, bins=bins, last_bin=last_bin), cause="failure",
+                   failure_code=code, late_rows=late)
 
 
 def _reference_keys(model: RoundModel) -> set[Key]:
@@ -268,36 +275,32 @@ def _reference_keys(model: RoundModel) -> set[Key]:
     return keys
 
 
-def target_keys(model: RoundModel, series: Mapping[Key, ta.KeySeries], first: int, tick: int) -> list[Key]:
+def target_keys(model: RoundModel, window: BinWindow, first: int, tick: int) -> list[Key]:
     """판정 대상 키 = 키 표의 키 ∪ 창 안 칸에 행이 하나라도 있는 키(1절)."""
-    observed = {key for key, item in series.items()
-                if item.total("arrivals", first, tick) + item.total("completions", first, tick) > 0}
-    return sorted(_reference_keys(model) | observed)
+    return sorted(_reference_keys(model) | window.observed(first, tick))
 
 
-def judge_tick(model: RoundModel, aggregation: ta.Aggregation, tick: int) -> list[Outcome]:
+def judge_tick(model: RoundModel, window: BinWindow, tick: int) -> list[Outcome]:
     """tick 하나의 키별 결과(3절 우선순위: frame_mismatch → failure → coverage_unknown(최소판 없음) → new_key →
-    insufficient_history → insufficient_traffic → 점수)."""
+    insufficient_history → insufficient_traffic → 점수). 칸 `tick − 1`까지 닫힌 `window`를 받는다."""
     from trend_model import TrendArtifactInvalid, TrendScoreInvalid
     first, watermark = tick - model.lookback, ta.bin_closes_at(tick - 1)
-    window = window_evidence(model, tick)
-    series = {key: ta.KeySeries(counts) for key, counts in aggregation.bins.items()}
-    keys = target_keys(model, series, first, tick)
+    frame = window_evidence(model, tick)
+    keys = target_keys(model, window, first, tick)
     if model.mode == MODE_MISMATCH:
-        return [Outcome(key, STATUS_FAILED, evidence(window), cause="frame_mismatch") for key in keys]
-    if model.mode == MODE_FAILED:
-        return [failure_outcome(key, model.failure_code, window) for key in keys]
-    empty = ta.KeySeries({})
+        return [Outcome(key, STATUS_FAILED, evidence(frame), cause="frame_mismatch") for key in keys]
     history_ok = ta.bin_start(first) >= model.history_start
     outcomes: dict[Key, Outcome] = {}
-    ready: list[tuple[Key, list[float], dict[str, Any], dict[str, Any], Any, dict[str, Any], int]] = []
+    ready: list[tuple[Key, list[float], dict[str, Any], Any, dict[str, Any], dict[str, Any], int]] = []
     for key in keys:
-        current = series.get(key, empty)
-        late = ta.late_rows(aggregation, key, first, tick, watermark)
+        late = window.late_rows(key, first, tick, watermark)
         try:
-            summary, bins, last_bin = bin_evidence(current, first, tick, late)
+            summary, bins, last_bin = bin_evidence(window, key, first, tick, late)
         except ValueError:
-            outcomes[key] = failure_outcome(key, FAILURE_EXCEPTION, window, late=late)
+            outcomes[key] = failure_outcome(key, FAILURE_EXCEPTION, frame, late=late)  # 칸 값을 evidence로 못 만듦
+            continue
+        if model.mode == MODE_FAILED:
+            outcomes[key] = failure_outcome(key, model.failure_code, frame, summary, bins, last_bin, late)
             continue
         reference = model.key_reference.get(ta.key_id(key[1], key[2]))
         reference = reference if isinstance(reference, Mapping) else None
@@ -305,27 +308,27 @@ def judge_tick(model: RoundModel, aggregation: ta.Aggregation, tick: int) -> lis
                                 arrivals_w=summary["arrivals"], min_traffic=model.min_traffic)
         if reason is not None:
             detail = {"detail": reason.detail} if reason.detail is not None else None
-            outcomes[key] = Outcome(key, STATUS_NOT_READY, evidence(window, summary=summary, bins=bins, last_bin=last_bin,
+            outcomes[key] = Outcome(key, STATUS_NOT_READY, evidence(frame, summary=summary, bins=bins, last_bin=last_bin,
                                                                     not_ready=detail), cause=reason.cause, late_rows=late)
             continue
         try:
-            values = ta.window_values(current, tick, model.lookback).values
+            values = window.window_values(key, tick, model.lookback)
             vector = ta.normalize(ta.transform(values), reference)
             features = ta.evidence_features(values, vector)
         except Exception:  # noqa: BLE001 - 창 변수·정규화 실패는 그 키만 exception
-            outcomes[key] = failure_outcome(key, FAILURE_EXCEPTION, window, summary, late)
+            outcomes[key] = failure_outcome(key, FAILURE_EXCEPTION, frame, summary, bins, last_bin, late)
             continue
         ready.append((key, vector, summary, bins, last_bin, features, late))
     for item, score in zip(ready, _scores(model, [entry[1] for entry in ready], TrendArtifactInvalid, TrendScoreInvalid)):
         key, _, summary, bins, last_bin, features, late = item
         if isinstance(score, str):
-            outcomes[key] = (Outcome(key, STATUS_FAILED, evidence(window, summary=summary, bins=bins, last_bin=last_bin,
+            outcomes[key] = (Outcome(key, STATUS_FAILED, evidence(frame, summary=summary, bins=bins, last_bin=last_bin,
                                                                   features=features),
                                      cause="failure", failure_code=score, late_rows=late) if score == FAILURE_SCORE
-                             else failure_outcome(key, score, window, summary, late))
+                             else failure_outcome(key, score, frame, summary, bins, last_bin, late))
             continue
         anomalous = score >= model.threshold if model.direction == "higher_is_anomaly" else score <= model.threshold
-        outcomes[key] = Outcome(key, STATUS_SUCCEEDED, evidence(window, summary=summary, bins=bins, last_bin=last_bin,
+        outcomes[key] = Outcome(key, STATUS_SUCCEEDED, evidence(frame, summary=summary, bins=bins, last_bin=last_bin,
                                                                 features=features),
                                 anomalous=anomalous, score=score, threshold=model.threshold, direction=model.direction,
                                 code=model.result_code if anomalous else None, late_rows=late)
@@ -337,8 +340,8 @@ def judge_tick(model: RoundModel, aggregation: ta.Aggregation, tick: int) -> lis
         except ValueError:
             size = ta.EVIDENCE_MAX_BYTES + 1
         if size > EVIDENCE_SAFE_BYTES:
-            # 7절: 넘으면 failed/failure/exception(bins·lastBin·features null)
-            outcome = failure_outcome(key, FAILURE_EXCEPTION, window, outcome.evidence.get("summary"), outcome.late_rows)
+            # 7절: 넘으면 failed/failure/exception(bins·lastBin·features null, summary만)
+            outcome = failure_outcome(key, FAILURE_EXCEPTION, frame, outcome.evidence.get("summary"), late=outcome.late_rows)
         result.append(outcome)
     return result
 
@@ -436,7 +439,8 @@ def write_tick(store: TrendStore, model: RoundModel, tick: int, outcomes: Sequen
             store.rollback_to_savepoint()
             after = episodes.get(outcome.key)
             fallback = failure_outcome(outcome.key, FAILURE_EXCEPTION, outcome.evidence["window"],
-                                       outcome.evidence.get("summary"), outcome.late_rows)
+                                       outcome.evidence.get("summary"), outcome.evidence.get("bins"),
+                                       outcome.evidence.get("lastBin"), outcome.late_rows)
             store.savepoint()
             try:
                 decision_id = store.insert_decision(_decision_row(model, tick_at, fallback, None))
@@ -455,40 +459,14 @@ def write_tick(store: TrendStore, model: RoundModel, tick: int, outcomes: Sequen
     return inserted
 
 
-# ---------- 관측 읽기 ----------
+# ---------- 진행 상태 ----------
 
-class RowCache:
-    """원본 1개의 PROCESS 관측(저장 시각 범위)을 메모리에 둔다. 범위 앞쪽은 버리고 뒤쪽은 증분으로 읽는다."""
-
-    def __init__(self) -> None:
-        self.source: uuid.UUID | None = None
-        self.low: datetime | None = None
-        self.cursor: datetime | None = None
-        self.rows: dict[Any, dict[str, Any]] = {}
-
-    def ensure(self, store: TrendStore, source: uuid.UUID, low: datetime, high: datetime) -> int:
-        """(low, high] 저장 행이 메모리에 있게 한다. 읽은 행 수."""
-        if self.source != source or self.low is None or self.cursor is None or low < self.low:
-            self.rows, self.source, self.low = {}, source, low
-            fetched = store.process_rows(source, low, high)
-        else:
-            fetched = store.process_rows(source, max(self.low, self.cursor - timedelta(seconds=READ_OVERLAP_SECONDS)), high)
-        for row in fetched:
-            self.rows[row["id"]] = row
-        self.cursor = high if self.cursor is None else max(self.cursor, high)
-        if low > self.low:
-            self.rows = {key: row for key, row in self.rows.items() if row["persisted_at"] > low}
-            self.low = low
-        return len(fetched)
-
-    def until(self, high: datetime) -> list[dict[str, Any]]:
-        return sorted((row for row in self.rows.values() if row["persisted_at"] <= high),
-                      key=lambda row: (row["persisted_at"], str(row["id"])))
-
-    def keys(self) -> set[Key]:
-        return {(str(self.source), row["adapter_type"], row["process_id"]) for row in self.rows.values()
-                if isinstance(row.get("adapter_type"), str) and row["adapter_type"].strip() not in ("", "\\N")
-                and isinstance(row.get("process_id"), str) and row["process_id"].strip() not in ("", "\\N")}
+@dataclass
+class TickState:
+    """모델(버전·W·원본·시간대) 하나의 메모리 상태: 칸 증분 집계와 다음 tick 커서."""
+    identity: tuple
+    window: BinWindow
+    next_tick: int
 
 
 # ---------- 회차 ----------
@@ -521,13 +499,18 @@ class TrendRunner:
         self.conn = conn
         self.root = root
         self.store = store or TrendStore(conn)
-        self.cache = RowCache()
+        self.state: TickState | None = None
 
     def run_round(self) -> RoundReport:
         started = time.monotonic()
         report = RoundReport()
         try:
             self._round(report)
+        except TrendCapacityExceeded as exc:
+            # 열린 칸 행이 메모리 상한을 넘음: OOM 대신 그 회차를 실패로 남기고 상태를 버린다(쓰기 없음 — 그 tick 트랜잭션은 되돌림)
+            self.store.rollback()
+            self.state = None
+            report.status, report.reason = "failed", str(exc)
         finally:
             report.elapsed_ms = (time.monotonic() - started) * 1000
         return report
@@ -574,55 +557,81 @@ class TrendRunner:
         self.store.commit()
         report.status = "closed"
 
+    def _tick_state(self, model: RoundModel, lower: int) -> TickState:
+        """모델(버전·W·원본·시간대)이 같고 커서가 따라잡기 범위 안이면 기존 상태, 아니면 `lower`에서 새로 시작한다."""
+        identity = (model.model.config_version_id, model.lookback, model.source_id, model.timezone_name)
+        state = self.state
+        if state is None or state.identity != identity or state.next_tick < lower:
+            keep = max(model.lookback, ta.SHORT_WINDOW_BINS)
+            state = self.state = TickState(identity, BinWindow(model.source_id, model.timezone_name, keep, lower - keep), lower)
+        return state
+
     def _ticks(self, model: RoundModel, report: RoundReport) -> None:
-        store, source = self.store, model.source_id
-        first_transaction, t_max, now, now_clock = True, None, None, 0.0
-        lower = 0
-        while report.ticks < TICKS_PER_ROUND_MAX:
-            if not store.try_lock():
-                store.rollback()
-                if report.ticks == 0:
-                    report.status = "skipped"
-                break
-            if first_transaction:
-                first_transaction = False
-                now, now_clock = store.now(), time.monotonic()
-                # 8절 (b): 그 회차 모델(버전·W)과 다른 열린 구간을 닫는다. 불일치 회차는 실행 불가와 같이 모두 닫는다.
-                report.closed_episodes += store.close_open_episodes(None if model.mode == MODE_MISMATCH else model.keep)
-                t_max = math.floor((now.timestamp() - ta.ALLOWED_LATENESS_SEC) / 60)
-                lower = max(math.ceil(model.history_start.timestamp() / 60), t_max - CATCHUP_TICKS_MAX + 1)
-                if lower > t_max:
-                    store.commit()
-                    break
-                low = ta.bin_start(lower - model.lookback) - timedelta(seconds=EARLY_MARGIN_SECONDS)
-                report.rows_read += self.cache.ensure(store, source, low, ta.bin_closes_at(t_max - 1))
-            last = store.last_tick(source, model.model.config_version_id, model.lookback,
-                                   _reference_keys(model) | self.cache.keys(), ta.bin_start(lower), ta.bin_start(t_max))
-            tick = lower if last is None else max(lower, ta.bin_of(last) + 1)
-            if tick > t_max:
-                if last is not None:
-                    report.closed_episodes += store.expire_open_episodes(
-                        *model.keep, ta.bin_start(ta.bin_of(last) - ta.EPISODE_GAP_MINUTES - 1))
-                store.commit()
-                break
-            aggregation = ta.aggregate_rows(self.cache.until(ta.bin_closes_at(tick - 1)), source_id=str(source),
-                                            apply_lateness=True, timezone_name=model.timezone_name)
-            outcomes = judge_tick(model, aggregation, tick)
-            inserted = write_tick(store, model, tick, outcomes)
-            if inserted:
+        store = self.store
+        if not store.try_lock():
+            store.rollback()
+            report.status = "skipped"
+            return
+        now, now_clock = store.now(), time.monotonic()
+        # 8절 (b): 그 회차 모델(버전·W)과 다른 열린 구간을 닫는다. 불일치 회차는 실행 불가와 같이 모두 닫는다.
+        report.closed_episodes += store.close_open_episodes(None if model.mode == MODE_MISMATCH else model.keep)
+        t_max = math.floor((now.timestamp() - ta.ALLOWED_LATENESS_SEC) / 60)
+        lower = max(math.ceil(model.history_start.timestamp() / 60), t_max - CATCHUP_TICKS_MAX + 1)
+        if lower > t_max:
+            store.commit()
+            report.wait_seconds = _wait(t_max, now, now_clock)
+            return
+        state = self._tick_state(model, lower)
+        window = state.window
+        read_before = window.rows_read
+        lock_lost = False
+        try:
+            # 커서: 새 상태면 lower까지 칸을 채운 뒤(관측 키를 알게 됨) DB의 마지막 tick으로 맞추고, 기존 상태도 다른 프로세스가
+            # 앞서 만든 tick이 있으면 그 뒤로 옮긴다(같은 tick을 다시 쓰지 않게 — 다시 써도 ON CONFLICT로 바뀌지 않는다).
+            # 닫을 수 있는 칸은 서버 시각으로 닫힌 칸(t_max − 1)까지다 — 그 뒤 칸은 아직 행이 더 올 수 있다
+            window.advance(store, min(state.next_tick, t_max) - 1)
+            last = store.last_tick(model.source_id, model.model.config_version_id, model.lookback,
+                                   _reference_keys(model) | window.keys(), ta.bin_start(lower), ta.bin_start(t_max))
+            if last is not None:
+                state.next_tick = max(state.next_tick, ta.bin_of(last) + 1)
+            in_transaction = True
+            while state.next_tick <= t_max and report.ticks < TICKS_PER_ROUND_MAX:
+                if not in_transaction:
+                    if not store.try_lock():
+                        store.rollback()
+                        lock_lost = True
+                        break
+                    in_transaction = True
+                tick = state.next_tick
+                window.advance(store, tick - 1)
+                outcomes = judge_tick(model, window, tick)
+                inserted = write_tick(store, model, tick, outcomes)
                 report.closed_episodes += store.expire_open_episodes(
                     *model.keep, ta.bin_start(tick - ta.EPISODE_GAP_MINUTES - 1))
-            store.commit()
-            report.status = "completed"
-            report.ticks += 1
-            report.keys = max(report.keys, len(outcomes))
-            report.decisions += inserted
-            report.late_rows += sum(item.late_rows for item in outcomes)
-        if report.ticks >= TICKS_PER_ROUND_MAX:
-            report.wait_seconds = 0.0  # 남은 tick이 있을 수 있다: 곧바로 다음 회차(운영 상태를 다시 고정)
-        elif t_max is not None and now is not None:
-            due = (t_max + 1) * 60 + ta.ALLOWED_LATENESS_SEC + SETTLE_SECONDS
-            report.wait_seconds = min(ROUND_SECONDS, max(1.0, due - now.timestamp() - (time.monotonic() - now_clock)))
+                store.commit()
+                in_transaction = False
+                # 판정 행이 0건인 tick(대상 키 0개)도 진행으로 친다
+                state.next_tick = tick + 1
+                report.status = "completed"
+                report.ticks += 1
+                report.keys = max(report.keys, len(outcomes))
+                report.decisions += inserted
+                report.late_rows += sum(item.late_rows for item in outcomes)
+            if in_transaction:
+                # 새 tick이 없는 회차: 마지막 tick 기준 끝 정리(tick이 없는 키의 열린 구간)
+                report.closed_episodes += store.expire_open_episodes(
+                    *model.keep, ta.bin_start(state.next_tick - 1 - ta.EPISODE_GAP_MINUTES - 1))
+                store.commit()
+        finally:
+            report.rows_read += window.rows_read - read_before
+        # 대기: 실제로 남은 tick이 있을 때만 곧바로 다음 회차(운영 상태를 다시 고정). 잠금을 잃었으면 보통 간격.
+        report.wait_seconds = 0.0 if state.next_tick <= t_max and not lock_lost else _wait(t_max, now, now_clock)
+
+
+def _wait(t_max: int, now: datetime, now_clock: float) -> float:
+    """다음 tick(`t_max + 1`)의 닫힘 시각 + `SETTLE_SECONDS`까지(1~60초)."""
+    due = (t_max + 1) * 60 + ta.ALLOWED_LATENESS_SEC + SETTLE_SECONDS
+    return min(ROUND_SECONDS, max(1.0, due - now.timestamp() - (time.monotonic() - now_clock)))
 
 
 # ---------- 서비스 스레드 ----------

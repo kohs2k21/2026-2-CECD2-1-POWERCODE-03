@@ -1460,7 +1460,8 @@ Table ops_user_notification_settings {
   updated_at timestamptz [not null, default: `clock_timestamp()`]
   window_days integer [not null, default: 7]
   include_jobs boolean [not null, default: true]
-  Note: '022. 알림 설정(사용자당 1행, 행 없음 = 기본값 interim·info·true·7·true). decision_basis interim|final_any|final_complete, min_risk_level info|warning|critical. actor_id = 인증 계정 id 문자열(1~128자). 026 window_days = 알림 조회 기간(일, 1~30, 기본 7). 028 include_jobs = 작업 알림 켜기(관리자만 적용).'
+  include_trend boolean [not null, default: true]
+  Note: '022. 알림 설정(사용자당 1행, 행 없음 = 기본값 interim·info·true·7·true). decision_basis interim|final_any|final_complete, min_risk_level info|warning|critical. actor_id = 인증 계정 id 문자열(1~128자). 026 window_days = 알림 조회 기간(일, 1~30, 기본 7). 028 include_jobs = 작업 알림 켜기(관리자만 적용). 035 include_trend = 시계열 알림 켜기(모든 사용자, include_unrated=true일 때만 보임).'
 }
 
 Table ops_user_widget_layouts {
@@ -1479,7 +1480,8 @@ Table ops_user_notification_cursors {
   read_through bigint [not null]
   updated_at timestamptz [not null, default: `clock_timestamp()`]
   jobs_read_through timestamptz
-  Note: '022. 모두 읽음 순번(run_decision_events.id 기준, ≥ 0). 알림 순번이 이 값 이하인 항목은 읽음. 028 jobs_read_through = 작업 알림 모두 읽음 경계(종료 시각, NULL = 없음).'
+  trend_read_through timestamptz
+  Note: '022. 모두 읽음 순번(run_decision_events.id 기준, ≥ 0). 알림 순번이 이 값 이하인 항목은 읽음. 028 jobs_read_through = 작업 알림 모두 읽음 경계(종료 시각, NULL = 없음). 035 trend_read_through = 시계열 알림 모두 읽음 경계(구간 opened_at, NULL = 없음).'
 }
 
 Table ops_user_notification_reads {
@@ -1628,6 +1630,71 @@ Table ops_email_deliveries {
   Note: '033. 메일 발송 1건(알림 대상·위험 단계·받는 사람). kind incident|decision|test, status queued|sending|sent|retrying|failed|unknown|suppressed. alert_id NULL = 시험 발송 또는 정리된 알림 대상(ON DELETE SET NULL). payload = 메일에 넣을 사실 스냅숏(원문 로그·비밀 없음).'
 }
 
+// 035_trend_decisions. Trend (time-series frame) decisions, contracts/trend-decision.md. Detector writes, API reads; trend notification read marks API only.
+Table run_trend_episodes {
+  id bigint [pk, increment]
+  source_id uuid [not null]
+  adapter_type text [not null]
+  process_id text [not null]
+  method_id text [not null]
+  model_version_id uuid [not null]
+  lookback_minutes integer [not null]
+  opened_at timestamptz [not null, default: `clock_timestamp()`]
+  first_tick_at timestamptz [not null]
+  last_anomalous_tick_at timestamptz [not null]
+  status text [not null]
+  closed_at timestamptz
+  anomalous_ticks integer [not null]
+  not_ready_minutes integer [not null, default: 0]
+  max_score float8 [not null]
+  indexes {
+    (opened_at, id) [name: 'run_trend_episodes_recent_idx', note: 'opened_at DESC, id DESC; 알림·시계열 이상 목록']
+    (source_id, adapter_type, process_id, opened_at) [name: 'run_trend_episodes_key_idx', note: 'opened_at DESC; 키별 목록']
+    (source_id, adapter_type, process_id) [unique, name: 'run_trend_episodes_open_idx', note: 'partial: WHERE status = open']
+  }
+  Note: '035. 시계열 이상 구간(목록 1행 = 구간 1개 = 알림 1건). status open|closed(closed ⇔ closed_at 있음), 키당 열린 구간 최대 1. opened_at = INSERT 트랜잭션 clock_timestamp()(알림 시각). method_id ml:<key>(틀 접두는 강제하지 않음 — frame_mismatch 행·ml:eif), lookback_minutes 1~60, anomalous_ticks ≥ 1, max_score 유한. GENERATED ALWAYS identity(SSE trend 순번), Detector가 advisory lock(81744,0) 아래에서 써 id 순서 = 커밋 순서.'
+}
+
+Table run_trend_decisions {
+  id bigint [pk, increment]
+  source_id uuid [not null]
+  adapter_type text [not null]
+  process_id text [not null]
+  tick_at timestamptz [not null]
+  lookback_minutes integer [not null]
+  method_id text [not null]
+  model_version_id uuid [not null]
+  frame text [not null]
+  active_model_set_revision bigint [not null]
+  status text [not null]
+  anomalous boolean
+  code text
+  cause text
+  failure_code text
+  score float8
+  threshold float8
+  direction text
+  episode_id bigint
+  evidence jsonb [not null]
+  decided_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (source_id, adapter_type, process_id, tick_at) [unique, name: 'run_trend_decisions_key']
+    (episode_id) [name: 'run_trend_decisions_episode_idx', note: 'partial: WHERE episode_id IS NOT NULL']
+  }
+  Note: '035. 키 × 1분 tick 판정 1행, 창 [tick_at − lookback_minutes분, tick_at). frame trend, status succeeded|not_ready|failed. not_ready cause coverage_unknown|new_key|insufficient_history|insufficient_traffic, failed cause frame_mismatch|failure(+ failure_code artifact_invalid|invalid_score|exception). anomalous·score·threshold·direction은 succeeded만, code(카탈로그 resultCode)·episode_id는 이상 tick만. evidence 객체 16KB 이하. 런타임 역할은 INSERT만(과거 판정 불변).'
+}
+
+Table ops_user_trend_notification_reads {
+  actor_id text [not null]
+  episode_id bigint [not null]
+  read_through timestamptz [not null]
+  read_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (actor_id, episode_id) [pk]
+  }
+  Note: '035. 시계열 알림 항목별 읽음(028 작업 알림 읽음과 같은 모양, FK 없음 — API가 정리). 그 구간의 opened_at이 read_through 이하이면 읽음.'
+}
+
 Table run_recheck_runs {
   id uuid [pk]
   seq bigint [not null, unique, increment]
@@ -1738,3 +1805,10 @@ Ref: ops_response_code_changes.code > ops_response_codes.code
 // 033 refs
 Ref: ops_email_alert_incidents.alert_id > ops_email_alerts.id [delete: cascade]
 Ref: ops_email_deliveries.alert_id >? ops_email_alerts.id [delete: set null]
+// 035 refs
+Ref: run_trend_episodes.source_id > ops_sources.id
+Ref: run_trend_episodes.model_version_id > ml_config_versions.id
+Ref: run_trend_decisions.source_id > ops_sources.id
+Ref: run_trend_decisions.model_version_id > ml_config_versions.id
+Ref: run_trend_decisions.active_model_set_revision > ops_active_model_set_revisions.revision
+Ref: run_trend_decisions.episode_id >? run_trend_episodes.id

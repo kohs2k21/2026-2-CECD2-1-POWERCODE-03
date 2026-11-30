@@ -1,5 +1,5 @@
 Created: 2026-10-12T02:06:03+09:00
-Updated: 2026-11-21T14:25:00+09:00
+Updated: 2026-11-30T18:00:02+09:00
 Author: contracts_page_reviewer
 Status: current
 
@@ -7,7 +7,7 @@ Status: current
 
 - Issue #32 기준: 최신 PostgreSQL·공통 규약·LLM 기획 반영. `schema.dbml`은 최종 목표 구조의 시각화, 실행 원본은 migration SQL
 - 목표 구조(Issue #32 당시): public 28테이블 + `powercode_queue` 기존 물리 큐 2테이블. 기존 public 24테이블 보존, BODY·BODY 연결·불변 입력·LLM 결과 4테이블만 추가
-- 현재 `schema.dbml`: 001~023 전체 + 024 [제안] + 025·026 반영(024·025·026 절) + 027 `job_kind` 값 1개(확정 11/14) + 028 + 029(014 표에 열 1개) + 030(002·009 표 열·인덱스, 새 표 1개) + 031(004 표 CHECK 2개, DBML Note만) + 032(014 표에 열 2개·자기 참조 FK 2개·부분 UNIQUE 색인 1개) + 033(새 표 5개), public 80테이블 + `powercode_queue` 5테이블(DBML 파싱 기준, 033 전 75). 004_feature_pipeline·005~009 추가분 24테이블 보강, 011 3테이블·012 1테이블·014 3테이블·015 3테이블·019 4테이블·022 4테이블·023 2테이블·024 1테이블·025 2테이블 추가, 026은 022 표에 열 1개 추가. 013(#82)은 함수 설정만 바꿔 DBML 변경 없음
+- 현재 `schema.dbml`: 001~023 전체 + 024 [제안] + 025·026 반영(024·025·026 절) + 027 `job_kind` 값 1개(확정 11/14) + 028 + 029(014 표에 열 1개) + 030(002·009 표 열·인덱스, 새 표 1개) + 031(004 표 CHECK 2개, DBML Note만) + 032(014 표에 열 2개·자기 참조 FK 2개·부분 UNIQUE 색인 1개) + 033(새 표 5개) + 035(새 표 3개·022 표 열 2개), public 83테이블 + `powercode_queue` 5테이블(DBML 파싱 기준, 033 전 75·035 전 80). 004_feature_pipeline·005~009 추가분 24테이블 보강, 011 3테이블·012 1테이블·014 3테이블·015 3테이블·019 4테이블·022 4테이블·023 2테이블·024 1테이블·025 2테이블 추가, 026은 022 표에 열 1개 추가. 013(#82)은 함수 설정만 바꿔 DBML 변경 없음
 - 기존 001/002 불변. 003/004는 서버 미적용; ERD 등록·SQL 검수와 실제 운영 적용 구분
 - PostgreSQL 17.11 실제 public24+queue2 존재 확인 기록과 정합. 서버 schema/version 이력 및 완전 DDL 일치는 별도 사전 확인 필요
 
@@ -197,7 +197,7 @@ SELECT r.rolname,
 - 읽기 기준(DB 강제 아님): 실행별 최신 판정 = `PARTITION BY d.execution_id ORDER BY o.revision_no DESC NULLS LAST, d.decided_at DESC, d.event_sequence DESC`. 해제·구성원 수는 읽을 때 계산
 - append-only: 4표 모두 `BEFORE UPDATE OR DELETE OR TRUNCATE FOR EACH STATEMENT` 트리거(004 `erd_v03_immutable()` 재사용, 015 방식. 006 행 단위보다 TRUNCATE·0행 문장까지 넓게 거부) + 권한 SELECT·INSERT만. 신뢰 경계는 015와 같음
 - 권한: `powercode_detector` 4표 SELECT·INSERT + `run_incident_events_id_seq` USAGE(006 `run_decision_events`와 같은 형식), `powercode_api` 4표 SELECT. Trainer·LLM·Collector 권한 없음
-- advisory lock 분류(코드 grep 확인): 81732 Trainer 카탈로그, 81733 파이프라인 관측, 81734 API `jobRoutes.ts` LLM 재사용 키, 81735 Collector 원천·창 감시와 API `preparedDatasetRoutes.ts` 준비 CSV, 81736 판정 이벤트, 81737 데모 실행, 81738 Collector input_store, 81739 룰 세트·활성 집합·정책 저장, 81740 Detector manifest, 81741 장애 묶음(019), 81742 관계 규칙 재판정 탐색(024 [제안]), 81743 API 메일 알림 주기 작업(0)·시험 발송(1)(033), 94732 API ruleRepository
+- advisory lock 분류(코드 grep 확인): 81732 Trainer 카탈로그, 81733 파이프라인 관측, 81734 API `jobRoutes.ts` LLM 재사용 키, 81735 Collector 원천·창 감시와 API `preparedDatasetRoutes.ts` 준비 CSV, 81736 판정 이벤트, 81737 데모 실행, 81738 Collector input_store, 81739 룰 세트·활성 집합·정책 저장, 81740 Detector manifest, 81741 장애 묶음(019), 81742 관계 규칙 재판정 탐색(024 [제안]), 81743 API 메일 알림 주기 작업(0)·시험 발송(1)(033), 81744 Detector 시계열 판정 쓰기(035), 94732 API ruleRepository
 - 시험(`erd-v03-incidents.mjs`, `erd-v03.mjs`가 호출): `erd019`(001~018 + 019 한 문자열, 제약·partial UNIQUE·지연 FK·트리거 카탈로그, 역할 5개 권한 정확 일치, 실제 LOGIN Detector 쓰기·읽기와 API 읽기·INSERT 거부, 실행 행 마지막 커밋 성공·실행 행 없음 COMMIT 23503, 중복 판정 ON CONFLICT 0행·일반 INSERT 23505, 병합 2회·자기 대상·대상 없음, 이어짐 중복·자기 참조, 시각 기준 값, 커서 역순, 비객체 기준, 런타임 역할 UPDATE·DELETE 42501, 소유자 UPDATE·DELETE·TRUNCATE P0001). 함께 바꾼 기존 시험: 015 시점에 역할 스크립트를 적용하는 `erd110_fresh`는 019 GRANT 블록을 빼고 적용, 017·018 문장 단위 DB(`erd124_upgrade`·`erd124_rollback`·`erd124_single`·`erd129_upgrade`)는 parity 전에 이후 파일까지 적용, `prepare-runtime-db.py` 목록에 019 추가
 
 ## 020 룰 세트 hash 버전 3 허용
@@ -377,6 +377,20 @@ SELECT r.rolname,
 - 되돌림: `feature_set_id`가 NULL인 행이 생기기 전에만 CHECK를 지우고 NOT NULL을 다시 건다
 - 시험(`erd-v03-trend-model.mjs`, `erd-v03.mjs`가 호출): `erd034_upgrade`(001~033 + 피처셋 있는 행 → 034 한 문자열: 열 NULL 허용·CHECK 1개만 추가·검증됨, 기존 행 그대로, `feature_set_id` NULL + `frame` row·키 없음 23514, NULL + trend 허용, 재실행 같은 카탈로그·같은 판정, 남은 migration 뒤 DBML parity). 아직 실행하지 않음 — 버리는 PostgreSQL 컨테이너에서 실행할 대상. 함께 바꾼 기존 파일: `prepare-runtime-db.py` `later` 묶음에 034 추가, `schema.dbml` `ml_config_models.feature_set_id` NULL 허용
 
+## 035 시계열 판정
+
+- 파일 `035_trend_decisions.sql`, 033까지 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 기존 표 소유자로 실행. 034와 의존 없음(어느 쪽을 먼저 적용해도 같음). 이어서 DBA가 `scripts/database-roles.sql` 재적용(035 GRANT 블록). 새 표 3개·색인, 022 표 2개에 열 1개씩. 함수·트리거·enum 없음, 단일 BEGIN..COMMIT. 자동 down migration 없음(되돌리기 = 새 표 3개 DROP + 두 열 DROP COLUMN, 이전 Detector·API는 이 표·열을 읽지 않음). 다시 실행하면 이미 있는 표에서 42P07로 실패해 전체 ROLLBACK
+- 왜: 이상 ML 시계열 틀의 판정(키 × 1분 tick)·이상 구간·시계열 알림 읽음을 저장(`contracts/trend-decision.md`). PROCESS 판정 표(`run_process_decisions`)·v12 시간창 표(`run_window_decisions`)는 바꾸지 않고 재사용하지 않음
+- 표(Detector 쓰기·API 읽기): `run_trend_decisions`((source_id, adapter_type, process_id, tick_at) UNIQUE, 상태 `succeeded`|`not_ready`|`failed`와 사유·점수·결과 코드·구간 연결 열의 조건 CHECK, evidence 객체 16KB 이하), `run_trend_episodes`(구간 1개 = 알림 1건, identity id = SSE 순번, 키당 열린 구간 최대 1개 partial UNIQUE, 목록 색인 `(opened_at DESC, id DESC)`·`(source_id, adapter_type, process_id, opened_at DESC)`). FK: 키 원본 → `ops_sources`, 모델 버전 → `ml_config_versions`, 판정의 활성 집합 리비전 → `ops_active_model_set_revisions`, 판정 → 구간
+- 표·열(API만 읽고 씀, 028과 같은 모양): `ops_user_notification_settings.include_trend boolean NOT NULL DEFAULT true`, `ops_user_notification_cursors.trend_read_through timestamptz NULL`, 새 표 `ops_user_trend_notification_reads(actor_id, episode_id, read_through, read_at)`(PK (actor_id, episode_id), FK 없음 — 구간 표를 잠그지 않고 행은 API가 정리)
+- 잠금: FK 생성이 `ops_sources`·`ml_config_versions`·`ops_active_model_set_revisions`에 짧은 SHARE ROW EXCLUSIVE(019와 같음), 022 설정·순번 표에 ACCESS EXCLUSIVE를 잠깐(상수 DEFAULT·NULL 열이라 행 재작성 없음). 작업자를 멈출 필요 없음
+- 불변: `run_trend_decisions`는 런타임 역할에 INSERT만(UPDATE·DELETE 없음). 트리거로 막지 않아 보존 기간 정리(뒤로 미룸)는 소유자 작업으로 할 수 있음. `run_trend_episodes`는 열려 있는 동안 Detector가 갱신(마지막 이상 tick·건수·최댓값, 닫기)
+- 직렬화: Detector가 tick 쓰기 트랜잭션을 `pg_try_advisory_xact_lock(81744, 0)` 아래에서 함(못 잡으면 그 회차 건너뜀) → 구간 id 순서 = 커밋 순서. 이 migration은 잡지 않음
+- 권한: `powercode_detector` 판정 표 SELECT·INSERT, 구간 표 SELECT·INSERT·UPDATE, 두 identity 시퀀스 USAGE. `powercode_api` 두 표 SELECT, 읽음 표 SELECT·INSERT·UPDATE·DELETE. 두 열은 022 표 단위 GRANT가 그대로 덮음. Collector·Trainer·LLM 권한 없음
+- **배포 순서: migration 035 → 역할 스크립트 재적용 → Detector·API**. 이전 Detector·API는 새 표·열을 읽지 않아 먼저 적용해도 안전. 이 열을 모르는 이전 API의 설정 upsert는 `include_trend` 저장값을 건드리지 않음
+- 시험(2026-11-30, 1회): 버리는 PostgreSQL 17.11 컨테이너(네트워크 없음·tmpfs)에서 001~033 + 035(36개)·역할 스크립트 적용, 실제 역할(SET ROLE)로 Detector 구간 열기·갱신·닫기와 판정 5종(이상·정상·`not_ready`·`frame_mismatch`·`failure`) INSERT, 같은 tick `ON CONFLICT DO NOTHING` 첫 결과 유지, API 읽기·설정/경계 열·읽음 upsert·정리 DELETE, 거절 34건(CHECK 22·UNIQUE 2·FK 1·권한 9 — 사유·코드 NULL, 분 경계, frame·방법 id, W 상한 초과, 무한·NaN 점수, evidence 크기·형식, 열린 구간 중복, 런타임 역할 UPDATE·DELETE·다른 역할 접근), 역할 5개 권한·시퀀스 USAGE 일치, 새 표 트리거 0, 열·FK가 DBML과 같음, 035 재실행 42P07 거절. W 상한을 60으로 내린 뒤 다시 1회: 두 표 `lookback_minutes` 60 통과·61 거절, W=60·피처 64개 최악 evidence `octet_length(evidence::text)` = 12,057바이트로 저장 통과, 한 트랜잭션에서 구간 닫기(`clock_timestamp()`) 뒤 같은 키 새 구간 열기 통과. `method_id` CHECK를 `ml:<key>` 형식으로 넓힌 뒤 다시 1회: `ml:iforest` `frame_mismatch` 판정 행·`ml:eif` 구간 행 통과, 접두 없음·대문자·빈 키·공백 id 거절(23514), `notReady`를 넣은 최악 evidence 12,094바이트. `erd-v03.mjs` 전용 시나리오는 아직 없음(판정 작업 구현과 함께 추가)
+- 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 뒤에 035 한 줄, `erd-v03.mjs`에 `rolesBefore035`(035 블록을 뺀 역할 스크립트)을 두고 033 시점에 역할 스크립트를 다시 적용하는 `emailAlerts033`에 넘김(`rolesBefore030`·`rolesBefore033`은 035 블록도 함께 뺌)
+
 ## 큐와 소유권
 
 - 001의 `detection_logs/training_jobs`는 기존 물리 큐. 기존 Python helper의 payload·물리 lease 경로 보존
@@ -427,7 +441,7 @@ SELECT r.rolname,
 
 ## DBML과 SQL 대응
 
-- DBML은 001~033(024 [제안] 포함) 적용 후 최종 구조(컬럼·nullability·unique·FK·enum 순서). 물리 큐 5개도 명시. enum 순서는 PostgreSQL 추가 순서(`job_kind`의 `import_csv`는 explain 뒤)
+- DBML은 001~033(024 [제안] 포함)·035 적용 후 최종 구조(컬럼·nullability·unique·FK·enum 순서). 물리 큐 5개도 명시. enum 순서는 PostgreSQL 추가 순서(`job_kind`의 `import_csv`는 explain 뒤)
 - nullable FK는 `>?`, unique FK는 부모 `-` 자식 방향, nullable unique FK는 부모 `?-` 자식 방향으로 표시. 실제 FK 방향은 SQL/파싱 대응 시험으로 확인
 - attempt의 복합 FK 3개는 DBML의 exact-composite index 판정 한계로 `>`/`>?` 표시. 자식의 개별 PK/unique가 실제 1:1 제약을 보장한다는 주석 유지; 그림 경고를 없애려고 SQL 중복 인덱스를 추가하지 않음
 - `@dbml/core`는 현재 문법의 `dbmlv2` parser 사용. deprecated `dbml` parser는 optional 관계 문법을 지원하지 않음

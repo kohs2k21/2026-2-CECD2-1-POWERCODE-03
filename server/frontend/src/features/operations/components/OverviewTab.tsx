@@ -45,7 +45,6 @@ import {
   type WidgetSize,
 } from "../data/widgetLayout";
 import { useMySettings, useSaveMySettings } from "@/features/notifications/useNotifications";
-import { HttpError } from "@/services/api/client";
 import { DASH } from "../format";
 import { WidgetBody, useObservationFreshness, widgetAccents, type SourceState } from "./OverviewWidgets";
 import { StatusDot } from "./OverviewVisuals";
@@ -56,11 +55,9 @@ import { WidgetMiniature } from "./WidgetMiniature";
 /** 개요 위젯 편집 중 배치는 화면 초안(draftStore, /operations)으로 둔다 → 탭 이동 유지, 이탈 시 확인. */
 const draftPath = paths.operations;
 /**
- * 격자 수치(react-grid-layout 설정값): 행 높이·간격 px. 위젯 영역 너비가 GRID_MIN_WIDTH 미만이면 격자 대신 읽는 순서 배치
- * (넓으면 2열·좁으면 1열, 높이는 내용만큼, 끌기·크기 조절 없음, 키보드 이동). 2칸 카드가 약 320px 미만이면 판정 추이 표가
- * 가로로 넘치므로 1000px(화면 약 1064px 이상에서 격자).
+ * 격자 수치(react-grid-layout 설정값): 한 줄 = 카드 한 장 높이 248px, 간격 16px. 위젯 영역 1000px 이상 6열, 600px 이상 4열,
+ * 그보다 좁거나 폭을 재기 전에는 읽는 순서 배치(@2xl 이상 2열·그 밖 1열, 높이는 내용만큼, 끌기 없음, 키보드 이동).
  */
-/** 한 줄 = 카드 한 장 높이(기존 72px × 3 + 간격 2 = 248px). 위젯 영역 1000px 이상 6열, 600px 이상 4열, 그보다 좁으면 읽는 순서 한 줄 배치. */
 const ROW_HEIGHT = 248;
 const GAP = 16;
 const GRID_MIN_WIDTH = 1000;
@@ -77,16 +74,20 @@ type Ghost = { id: WidgetId; x: number; y: number; width: number; height: number
  * - 운영 관측 조회(GET /api/operations/overview) 실패: 응답이 없으면(네트워크) "서버 연결 끊김", 서버가 오류로 답하면 "운영 관측 조회 실패"
  * - 조회 성공: 관측 신선도(observedAt + maxAgeMs)가 지나지 않았으면 "서버 연결됨", 지났으면 "운영 관측 오래됨", 서버 시각이 앞서면 "운영 상태 확인 불가"
  * - 첫 조회 중 "서버 연결 확인 중"
- * 실시간 판정 연결(decision-stream-hub)은 구독 커서가 필요해 이 줄에서는 쓰지 않았다(보고서 참고).
+ * - 응답 없음은 네트워크 오류(fetch의 TypeError)만. 응답은 왔으나 형식이 틀린 경우(JSON 아님·필수 필드 없음)도 조회 실패로 본다
+ * 실시간 판정 연결(decision-stream-hub)은 구독 커서가 필요해 이 줄의 근거로 쓰지 않는다(operations-ui.md "상태 줄").
  */
 type ConnectionState = "connected" | "stale" | "down" | "checking";
 export const connectionOf = (overview: { data?: unknown; isPending: boolean; isError: boolean; error: unknown }, freshness: string): { state: ConnectionState; label: string } => {
-  if (overview.isError) return { state: "down", label: overview.error instanceof HttpError ? "운영 관측 조회 실패" : "서버 연결 끊김" };
+  if (overview.isError) return { state: "down", label: overview.error instanceof TypeError ? "서버 연결 끊김" : "운영 관측 조회 실패" };
   if (overview.isPending && !overview.data) return { state: "checking", label: "서버 연결 확인 중" };
   if (freshness === "fresh") return { state: "connected", label: "서버 연결됨" };
   if (freshness === "stale") return { state: "stale", label: "운영 관측 오래됨" };
   return { state: "checking", label: "운영 상태 확인 불가" };
 };
+
+/** 빈칸에 들어갈 수 있는 크기(큰 것부터): 격자 폭 전체면 한 줄, 2칸 이상이면 2x1, 그리고 1x1. 접근성 이름에 쓴다. */
+export const gapSizes = (gap: GridGap, cols: number): WidgetSize[] => [...(gap.w >= cols ? [GRID_COLUMNS as WidgetSize] : []), ...(gap.w >= 2 ? [2 as WidgetSize] : []), 1];
 
 /** 편집 중 흔들림 각도(--wiggle-angle): 칸 수에 반비례(1x1 0.25° 기준) — 카드 끝이 크기와 상관없이 같은 만큼(약 0.5px) 움직인다(사용자 12/01). */
 export const wiggleClass = (size: WidgetSize) => (size === 1 ? "[--wiggle-angle:0.25deg]" : size === 2 ? "[--wiggle-angle:0.12deg]" : "[--wiggle-angle:0.04deg]");
@@ -136,7 +137,7 @@ const GapMarks = ({ gaps, width, cols, onPick }: { gaps: GridGap[]; width: numbe
           key={`${gap.x}-${gap.y}`}
           type="button"
           data-gap={`${gap.x},${gap.y},${gap.w}`}
-          aria-label={`위젯 추가 · ${sizeLabels[gap.w >= GRID_COLUMNS ? GRID_COLUMNS : gap.w >= 2 ? 2 : 1]}`}
+          aria-label={`위젯 추가 · ${gapSizes(gap, cols).map((size) => sizeLabels[size]).join(" · ")}`}
           onClick={() => onPick(gap)}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1, left: gap.x * (column + GAP), top: gap.y * (ROW_HEIGHT + GAP), width: gap.w * column + (gap.w - 1) * GAP, height: ROW_HEIGHT }}
@@ -246,7 +247,7 @@ const WidgetCard = ({
         </CardHeader>
         {/* 내용 영역: 위젯 본문(Body)이 세로 가운데 맞춤·그래프에 남는 높이를 준다. */}
         <CardContent className={cn("flex min-h-0 flex-1 flex-col gap-4 px-5", grid && "overflow-auto")}>
-          <WidgetBody id={id} size={size} source={source} collectHref={collectHref} />
+          <WidgetBody id={id} size={size} source={source} collectHref={collectHref} editing={editing} />
         </CardContent>
       </Card>
     </motion.div>
@@ -254,9 +255,9 @@ const WidgetCard = ({
 };
 
 /**
- * 운영 현황 개요: 현재 운영 줄 + 위젯 격자(react-grid-layout, #100 이전 홈 위젯 방식).
- * 편집: 끌어서 이동·모서리로 크기 조절(다른 위젯은 부드럽게 다시 배치), 위젯 추가 목록(끌어 놓기·추가 버튼), 제거 배지,
- * 키보드 대안(앞으로/뒤로·제거 버튼), 배치 저장·기본 배치로 초기화·편집 취소. 좁은 화면은 한 줄 배치.
+ * 운영 현황 개요: 서버 연결 상태 줄 + 빈칸 없는 위젯 격자(react-grid-layout wrapCompactor, 순서 + 크기로 채움 — data/widgetLayout.ts).
+ * 편집: 끌어서 순서 바꾸기(나머지가 당겨 채움), 머리 줄의 크기 메뉴·앞으로/뒤로, 제거 배지, 빈칸 '+'와 위젯 추가 목록(끌어 놓기·추가 버튼),
+ * 배치 저장·기본 배치로 초기화·편집 취소. 좁은 화면은 읽는 순서 배치.
  * 배치는 계정별 서버 저장(GET·PUT /api/me/settings). 불러오기 전에는 위젯을 그리지 않고, 불러오지 못하면 기본 배치로 보이되 편집·저장은 막는다
  * (저장된 배치를 모르는 채 덮어쓰지 않음). 저장에 실패하면 편집 중 배치를 그대로 두고 다시 저장할 수 있다.
  */

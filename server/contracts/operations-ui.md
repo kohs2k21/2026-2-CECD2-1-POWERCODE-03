@@ -23,11 +23,11 @@ Status: current
 - 수치: 유한·0 이상, Percent 항목 100 이하
 - 현재 제공: `collectorEps` = 최근 60초 저장 관측 수/60(전 계층). `queueWaitP95Ms` = 전체 원천 detect 작업 생성 → 첫 시도 시작 최근 1시간 p95(표본 없으면 생략). 알림 전달률은 계측 없음 → 키 생략
 - 자원([collector-metrics.md](collector-metrics.md) 4.3, migration 030 표본기): 신선 = `measured_at`이 DB 시계 −180초 ~ +5초. `cpuPercent` = 신선한 최신 `ops_resource_measurements` 행이 `cpu_status='measured'`일 때 `cpu_percent`, `memoryPercent` = 같은 행이 `memory_status='measured'`일 때 `memory_used_bytes/memory_total_bytes×100`, `diskPercent` = `storage_key='database_data'`(`target_kind='filesystem'`) 최신 행이 신선하고 `measured`일 때 `used/(used+available)×100`(`artifacts`로 대신하지 않음, 최신 행이 측정 불가·오래됨이면 이전 measured 행으로 거슬러 가지 않음). 그 밖은 키 생략. 화면: 저장공간 위젯의 CPU·메모리 고리(12/01, 키가 없으면 그 고리만 빈 고리 `—` · `측정 불가`, 개요 조회 실패는 고리 아래 한 줄 `운영 관측` 조회 실패). `diskPercent`·`collectorEps`·`alertDeliverySuccessPercent`는 화면 자리가 없어 API만
-- `endToEndLatencyMs`: ESB 로그 발생 → 판정 저장 실측(전체 원천 최근 1시간 `latency_status=measured` 판정의 `source_latency_ms` 중 0 이상만의 중앙값); API 수신 시각 기준 재기산 금지. Detector는 [detection-decision.md](detection-decision.md) 18절 조건(관측 `clock_status` offset·verified_tz·assumed_tz(KST로 해석한 시각) ∧ 출처 `live` ∧ 첫 revision ∧ 재판정 아님 ∧ 원천 시각 있음)일 때만 `measured`로 저장하고 그 밖은 `unavailable`. 음수 표본(원천 시계가 DB 시계보다 앞섬)은 분위수에서 뺀다(개수는 latency `endToEnd.skewCount`). 0 이상 `measured` 판정이 없으면 키 생략 = 화면 `원천 발생 → 판정: 측정 불가`
+- `endToEndLatencyMs`: ESB 로그 발생 → 판정 저장 실측(전체 원천 최근 1시간 `latency_status=measured` 판정의 `source_latency_ms` 중 0 이상만의 중앙값); API 수신 시각 기준 재기산 금지. Detector는 [detection-decision.md](detection-decision.md) 18절 조건(관측 `clock_status` offset·verified_tz·assumed_tz(KST로 해석한 시각) ∧ 출처 `live` ∧ 첫 revision ∧ 재판정 아님 ∧ 원천 시각 있음)일 때만 `measured`로 저장하고 그 밖은 `unavailable`. 음수 표본(원천 시계가 DB 시계보다 앞섬)은 분위수에서 뺀다(개수는 latency `endToEnd.skewCount`). 0 이상 `measured` 판정이 없으면 키 생략 = 화면 단계 흐름 위젯의 `원천 발생 → 판정` 값 `측정 불가`
 - `activeConfiguration`: `ops_system_state` 운영 포인터. 없으면 `null`(운영 구성 없음). 객체 `configVersionId`, `sourceId`, `revision`, `changedAt`, `detectionMode`(`configuration_spec.detectionPolicy.mode`), `ruleCount`(`ml_config_rules`), `ruleSeverityCounts`(info/warning/critical), `models[]`(`modelKey`, `adapterName`, 추가 `methodName`·`frame` — 아래 모델 이름표). #94 룰 세트·활성 모델 집합 구현 후 그 기준으로 교체
-- `operationalState`: 구성 없이(v04) 운영되는 기준 — `ops_operational_state` 뷰(한 문장 = 한 스냅샷) `ruleSetRevision`, `activeModelSetRevision`, `models[]`(활성 집합 `modelKey` + 추가 `methodName`·`frame`). 뷰 행이 없으면 `null`(확인 불가). 화면: `activeConfiguration`이 `null`이고 룰 세트 버전이 있으면 머리 `현재 운영: 룰 버전 N · <모델 줄>`, 현재 운영 위젯 `룰 · 버전 N` + 모델 줄. 구성이 있으면 `룰 N개` + 모델 줄, 둘 다 없으면 `운영 구성 없음`
+- `operationalState`: 구성 없이(v04) 운영되는 기준 — `ops_operational_state` 뷰(한 문장 = 한 스냅샷) `ruleSetRevision`, `activeModelSetRevision`, `models[]`(활성 집합 `modelKey` + 추가 `methodName`·`frame`). 뷰 행이 없으면 `null`(확인 불가). 화면(12/01부터): 룰 버전·룰 수는 개요 화면에 보이지 않는다(상태 줄은 연결 상태·최근 관측만). `models[]`는 룰·모델 작동 상태 위젯의 모델 칸 이름에 쓴다(아래 "개요 위젯·배치")
 - 모델 이름표(추가 필드, 11/28): `activeConfiguration.models[]`·`operationalState.models[]` 항목에 `methodName`(카탈로그 방법 `displayName` — 알고리즘 이름) · `frame`(`row`|`trend`, 카탈로그 방법 `frame` 그대로). 카탈로그에 없는 키는 둘 다 `null`(지어내지 않음). 기존 키·의미는 그대로이고 추가 키만 늘었다 — 기존 소비자에 영향 없음. 틀 이름 문자열(행 단위 모델 등)은 응답에 넣지 않는다(화면 한 곳 [ui.md](ui.md) 틀 용어)
-- 모델 줄(화면): 모든 운영 모델의 `methodName`·`frame`을 알면 틀별 한 줄 — 머리 `행 단위 모델 <이름|없음> · 시계열 모델 <이름|없음>`, 위젯 `<틀> · <이름|없음>` 두 줄(운영 모델이 없으면 두 틀 모두 `없음`). 하나라도 모르면(옛 서버·카탈로그에 없는 키) 지금 표시 `머신러닝 모델 <키>`·`머신러닝 모델 · <키>` 그대로
+- 모델 이름(화면, 12/01): 룰·모델 작동 상태 위젯의 모델 칸 이름 = `<틀 이름> · <methodName>`(틀을 모르면 `머신러닝 모델`, `methodName`이 없으면 `modelKey`). 운영 모델이 없으면 모델 칸 없이 규칙 칸만
 - `stages` 선택 키: `collector`, `redaction`, `observationQueue`, `detector`, `judgmentStore`
 - 단계 선택 필드: `state` healthy/degraded/stopped/unknown, `pendingCount` 0 이상 정수, `oldestWaitMs` 0 이상 ms, `lastProcessedAt` ISO 시각
 - 단계 의미: Collector 수집 → 민감 필드 제거 → 관측 저장·ID 큐 등록 → Detector 조회·추론 → 판정 저장
@@ -161,8 +161,8 @@ Status: current
 | 조회 성공 · 신선 | `서버 연결됨` | 초록 + 맥박(`--animate-status-pulse`, 동작 줄이기면 멈춤) |
 | 조회 성공 · 오래됨 | `운영 관측 오래됨` | 노랑 |
 | 조회 성공 · 서버 시각이 앞섬 | `운영 상태 확인 불가` | 회색 |
-| 조회 실패 · 응답 없음(네트워크) | `서버 연결 끊김`(원문 오류 문구를 보이지 않는다) | 빨강 |
-| 조회 실패 · 서버 오류 응답(예: 503) | `운영 관측 조회 실패` | 빨강 |
+| 조회 실패 · 응답 없음(네트워크 오류만) | `서버 연결 끊김`(원문 오류 문구를 보이지 않는다) | 빨강 |
+| 조회 실패 · 그 밖(서버 오류 응답 503 등, 응답 형식 오류) | `운영 관측 조회 실패` | 빨강 |
 
 - 실시간 판정 연결(`decision-stream-hub`)은 구독 커서가 필요해 이 줄의 근거로 쓰지 않는다. `운영 관측 새로고침`은 그대로(아이콘이 조회 중 회전)
 
@@ -178,7 +178,7 @@ Status: current
 
 - `위젯 편집` → 편집 줄(`위젯 추가`·`기본 배치로 초기화`·`편집 취소`·`배치 저장`). 카드 머리 줄 한 줄(모든 크기 같음): 아이콘·제목(좁으면 말줄임) | 크기 메뉴(지원 크기가 둘 이상일 때, 지금 크기 단추 → `1x1`·`2x1`·`한 줄` 목록) · `‹` 앞으로 · `›` 뒤로. 제거 배지는 왼쪽 위 모서리. 자유 크기 조절 손잡이 없음
 - 끌어서 순서 바꾸기(나머지가 실시간으로 당겨 채움), 키보드 대안 앞으로/뒤로·제거(초점 이동 규칙은 이전과 같음). 편집 중 흔들림 각도는 칸 수에 반비례(1x1 0.25° · 2x1 0.12° · 한 줄 0.04°, 카드 끝이 크기와 상관없이 같은 만큼), 끌 때 들림, 동작 줄이기면 멈춤
-- 편집 중 빈칸은 점선 칸 + `+`(접근성 이름 `위젯 추가 · <칸 크기>`)로 보인다. 누르면 그 칸에 들어가는 크기를 가진 위젯만 추가 목록에 나오고, 넣으면 그 칸 자리(그 칸 앞 위젯 수 = 순서 위치)에 들어가는 가장 큰 크기로 들어간다. 목록 항목 옆 배지 = 넣을 크기. 목록에서 끌어 격자에 놓으면 놓은 칸 앞 위젯 수 자리
+- 편집 중 빈칸은 점선 칸 + `+`(접근성 이름 `위젯 추가 · <들어갈 수 있는 크기들>`, 예: 3칸 빈칸 `위젯 추가 · 2x1 · 1x1`)로 보인다. 누르면 그 칸에 들어가는 크기를 가진 위젯만 추가 목록에 나오고, 넣으면 그 칸 자리(그 칸 앞 위젯 수 = 순서 위치)에 들어가는 가장 큰 크기로 들어간다. 목록 항목 옆 배지 = 넣을 크기. 목록에서 끌어 격자에 놓으면 놓은 칸 앞 위젯 수 자리
 - 격자 전환은 편집 중과 편집을 끝낸 뒤 250ms만(ui.md "움직임"). 편집 중 배치는 화면 초안(`draftStore`, `/operations`) → 탭 이동 유지, 이탈 확인
 
 ### 저장(계정별 서버, `PUT /api/me/settings` `widgetLayout`, notifications.md — 서버는 형식만 검사)
@@ -194,16 +194,16 @@ Status: current
 | 위젯 | 크기별 그림 | 올리면 | 누르면 |
 |---|---|---|---|
 | 판정 추이 | 1x1·2x1: 3일 막대(파랑, 과거 옅게·오늘 진하게), 2x1은 그날 비율 한 줄 / 한 줄: 기본 30일 막대 + 아래 이상 신호 비율 선(노랑, 보이는 구간 최저~최고 눈금, 범위 글자), 범례 | 그날 `판정`·`이상 신호`·`정상 여부 미확인` | 없음(날짜 조건으로 이상 분석 목록을 여는 주소가 없다) |
-| 판정 추이 한 줄 기간 | 휠로 7일까지 줄이기·넓히기(ui.md "그래프 조작"). 불러온 범위보다 넓히면 1.5배씩 더 불러와(`days` 45 → 68 → 90) 90일 상한. 두 번 누르거나 `0` = 기본 30일 | | |
+| 판정 추이 한 줄 기간 | 휠로 7일까지 줄이기·불러온 범위 안에서 넓히기(ui.md "그래프 조작"). 불러온 범위보다 더 넓히기(1.5배씩 더 불러와 `days` 45 → 68 → 90, 90일 상한)는 그래프를 누르거나 Tab으로 초점을 준 뒤의 휠·`−` 키로만(페이지를 내리려던 휠이 조회를 일으키지 않게). 넓히기 조회가 실패하면 마지막으로 받은 기간 그래프를 그대로 두고 실패를 한 줄로 알린다. 2x1·1x1에서 한 줄로 바꾸면 30일이 도착한 뒤 기본 30일 구간. 두 번 누르거나 `0` = 기본 30일 | | |
 | 이상 신호 / 정상 여부 미확인(1x1) | 3일 비율 막대(파랑) + 마지막 날 값 | 날짜 툴팁 | 이상 분석 목록 `category=anomaly` / `category=undetermined` |
 | 단계 흐름 | 값 한 줄 `원천 발생 → 판정` + 다섯 단계 점 잇기(정지된 선). 점 = 기록 있음(파랑)·없음(빈 점), 범례 `기록 있음`·`기록 없음`. 시각은 시:분:초(날짜는 툴팁) | 단계 · 날짜까지 붙은 시각 | `수집` → 수집 탭, `저장` → 이상 분석 |
-| 최근 판정 | 최근 20건(`/api/pipeline/decisions?limit=20`) 카드 안 스크롤(ScrollArea, 끝에서 휠은 페이지로), 결과 색 점, 범례 `이상 확인`·`선택 경로 정상`·`정상 여부 미확인` — 범례를 누르면 그 결과만 걸러 보기 | | 줄 = 판정 상세 `/analysis/d/:id` |
-| 룰·모델 작동 상태(이름 12/01 변경) | `켜진 규칙 N개`·`처리 시간 p95`(켜진 규칙 p95 최댓값) + 상태별 비율 막대 + 규칙·모델마다 한 칸(색 = 상태: 정상 초록·주의 노랑·점검 필요 빨강·첫 실행 대기/모름 회색). 범례 = 상태 이름 + 칸 수, 누르면 그 상태만 걸러 보기 | 이름(규칙은 룰 세트 이름)·방법 코드·상태(사유)·실행·미판정·처리 시간 p95 | 관리자만 탐지 설정 › 운영 설정 |
+| 최근 판정 | 최근 20건(`/api/pipeline/decisions?limit=20`) 카드 안 스크롤(ScrollArea, 끝에서 휠은 페이지로), 결과 색 점, 범례 `이상 확인`·`선택 경로 정상`·`정상 여부 미확인` — 범례를 누르면 그 결과만 걸러 보기(0건이면 이상 분석 목록과 같은 `검색 또는 분류 조건에 맞는 판정이 없습니다.`) | | 줄 = 판정 상세 `/analysis/d/:id` |
+| 룰·모델 작동 상태(이름 12/01 변경) | `켜진 규칙 N개`·`처리 시간 p95`(켜진 규칙 p95 최댓값) + 상태별 비율 막대 + 규칙·모델마다 한 칸(색 = 상태: 정상 초록·주의 노랑·점검 필요 빨강·첫 실행 대기 회색·상태 모름 점선 빈 칸). 범례 = 상태 이름 + 칸 수(`상태 —`는 있을 때만), 누르면 그 상태만 걸러 보기 | 이름(규칙은 룰 세트 이름)·방법 코드·상태(사유)·실행·미판정(시계열은 판정 실패)·처리 시간 p95 | 관리자만 탐지 설정 › 운영 설정 |
 | 큐 적체 | 값 한 줄 `판정 큐 대기` + 두 대기 시간(`가장 오래된 대기`·`큐 → Detector p95`)을 같은 눈금 가로 막대(노랑)로 견줌 | 값 | 수집 탭 |
-| 수집 요약 | 입력 모드 배지 · `PROCESS 누적`(작게) · 수집 탭 + 시간별 트랜잭션 양(hourly 24시간) 면적 그래프(초록). 휠 확대·축소, 끌어서 구간 선택 → `<시작> ~ <끝> · N건`(합계, Esc·한 번 누르기로 해제) | 그 시간 · 건수 | 수집 탭 링크 |
+| 수집 요약 | 입력 모드 배지 · `PROCESS 누적`(작게) · 수집 탭 + 시간별 트랜잭션 양(hourly 24시간) 면적 그래프(초록). 휠 확대·축소, 끌어서 구간 선택 → `<첫 칸 시작> ~ <끝 칸의 끝 시각> · N건`(더한 칸과 표기 범위가 같다. Esc·한 번 누르기·확대·이동으로 해제, 편집 중에는 선택 안 함) | 그 시간 · 건수 | 수집 탭 링크 |
 | 저장공간 | 2x1: 고리 셋(데이터 마운트 초록 · CPU 파랑 · 메모리 노랑) + PostgreSQL 줄 / 1x1: 데이터 마운트 고리 하나 | 데이터 마운트 `사용 · 여유 · 전체 · 측정`, CPU·메모리 = 백분율 · 최근 관측 | 없음 |
 
-- 룰·모델 작동 상태가 읽는 값: `GET /api/operations/method-status?period=1h`(user·admin, 운영 설정과 같은 집계 — 상태 기준도 `methodBadge` 그대로, 시계열 모델은 행 판정 집계에 실행이 잡히지 않아 상태 없음) + `GET /api/rule-set`(로그인 사용자 읽기, 하드룰 `displayName`·소프트룰 `name`; 실패하면 방법 이름표 또는 방법 ID) + 개요의 운영 모델(`operationalState.models` 또는 `activeConfiguration.models`, 틀·`methodName`). 조회 이름은 운영 설정 화면과 나눈다(`operations-method-status`·`operations-rule-set`, 새로고침 대상)
+- 룰·모델 작동 상태가 읽는 값: `GET /api/operations/method-status?period=1h`(user·admin, 운영 설정과 같은 집계·상태 기준 — 규칙·행 단위 모델 = `methodBadge`, 서버 항목이 `frame: "trend"`인 시계열 모델 = `trendMethodBadge`(판정 실패 비율만, 위 method-status 절의 시계열 집계). 시계열 자리 모델인데 서버 항목에 `frame`이 없거나 항목이 없으면 `상태 —`(운영 설정 화면과 같은 처리), 범례에서 `적용됨 · 첫 실행 대기`와 따로 센다) + `GET /api/rule-set`(로그인 사용자 읽기, 하드룰 `displayName`·소프트룰 `name`; 실패하면 방법 이름표 또는 방법 ID) + 개요의 운영 모델(`operationalState.models` 또는 `activeConfiguration.models`, 틀·`methodName`). 조회 이름은 운영 설정 화면과 나눈다(`operations-method-status`·`operations-rule-set`, 새로고침 대상)
 - 수집 요약이 읽는 값: 수집 현황 응답의 `input.mode`·P 계층 `storedCount`·`hourly.items`(수집 탭 막대와 같은 값)
 - 배치된 위젯만 조회한다. 미제공 집계의 고정값·성공률·미리보기 가짜 운영 상태 금지
 

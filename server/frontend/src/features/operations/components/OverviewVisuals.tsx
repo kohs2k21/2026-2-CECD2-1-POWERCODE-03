@@ -164,7 +164,7 @@ export const Ring = ({ ratio, label, center, caption, tip, stroke, size = "md" }
 
 export type BarItem = { key: string; label: string; value: number; tip: ReactNode; tipLabel: string };
 /**
- * 작은 막대(날짜별 값, 2x1·1x1): 단색, 과거 옅게·마지막(오늘) 진하게(fill = bg-* 색). 아래에서 자라며 나타남. 막대마다 올림·초점 툴팁, onOpen이면 누름 이동.
+ * 작은 막대(날짜별 값, 2x1·1x1): 단색, 과거 옅게·마지막(오늘) 진하게(fill = fill-* 색). 아래에서 자라며 나타남. 막대마다 올림·초점 툴팁, onOpen이면 누름 이동.
  */
 export const Bars = ({ items, label, className, fill, onOpen }: { items: BarItem[]; label: string; className?: string; fill: { past: string; current: string }; onOpen?: () => void }) => {
   const reduce = Boolean(useReducedMotion());
@@ -174,14 +174,19 @@ export const Bars = ({ items, label, className, fill, onOpen }: { items: BarItem
       {items.map((item, index) => {
         const current = index === items.length - 1;
         return (
-          <Tip key={item.key} tip={item.tip} label={item.tipLabel} onClick={onOpen} className="grid h-full min-w-0 grid-rows-[1fr_auto] items-end gap-1">
-            <div className="flex h-full flex-col justify-end">
-              <motion.div
-                className={cn("w-full rounded-t-sm transition-opacity hover:opacity-80", current ? fill.current : fill.past)}
-                initial={reduce ? false : { height: "0%" }}
-                animate={{ height: `${Math.max(3, (item.value / max) * 100)}%` }}
+          <Tip key={item.key} tip={item.tip} label={item.tipLabel} onClick={onOpen} className="grid h-full min-w-0 grid-rows-[minmax(0,1fr)_auto] items-end gap-1">
+            {/* 막대 높이는 SVG 속성(y·height, viewBox 단위)으로 — 인라인 style 없음. 자라기는 Motion이 속성을 움직인다. */}
+            <div className="relative h-full min-h-0">
+            <svg viewBox="0 0 10 100" preserveAspectRatio="none" className="absolute inset-0 size-full overflow-visible" aria-hidden="true">
+              <motion.rect
+                x={0}
+                width={10}
+                className={cn("transition-opacity hover:opacity-80", current ? fill.current : fill.past)}
+                initial={reduce ? false : { y: 100, height: 0 }}
+                animate={{ y: 100 - Math.max(3, (item.value / max) * 100), height: Math.max(3, (item.value / max) * 100) }}
                 transition={{ ...DRAW, delay: reduce ? 0 : index * 0.05 }}
               />
+            </svg>
             </div>
             <span className={cn("truncate text-center text-xs tabular-nums", current ? "font-semibold" : "text-muted-foreground")} aria-hidden="true">
               {item.label}
@@ -201,8 +206,25 @@ export const Bars = ({ items, label, className, fill, onOpen }: { items: BarItem
  */
 export const ZOOM_IN = 0.7;
 export const zoomSpan = (span: number, factor: number, min: number, n: number) => Math.max(Math.min(min, n), Math.min(n, Math.round(span * factor)));
+/** 기본 구간: 끝(최근)에서 initial개. */
+export const startView = (count: number, initial: number) => [Math.max(0, count - Math.min(initial, count)), count] as [number, number];
+/**
+ * 자료 길이가 before → n으로 바뀐 뒤의 구간:
+ * - 넓히기를 기다리던 중(waiting = 원한 폭)이면 끝에 맞춘 그 폭
+ * - 일부 구간을 보던 중이고 자료가 앞(과거)으로 늘었으면 같은 날짜 구간을 유지(위치만 옮김)
+ * - 전체를 보던 중이거나(예: 2x1 3일 → 한 줄 30일로 크기를 바꿔 30일이 도착) 자료가 줄었으면 기본 구간
+ */
+export const nextView = (view: [number, number], before: number, n: number, initial: number, waiting: number | null): [number, number] => {
+  if (waiting !== null) {
+    const span = Math.min(n, waiting);
+    return [n - span, n];
+  }
+  const [a, b] = view;
+  const whole = a <= 0 && b >= before;
+  return n > before && !whole && b <= before ? [a + n - before, b + n - before] : startView(n, initial);
+};
 export const useZoomWindow = (n: number, { min, initial = n, onWiden }: { min: number; initial?: number; onWiden?: () => boolean }) => {
-  const start = (count: number) => [Math.max(0, count - Math.min(initial, count)), count] as [number, number];
+  const start = (count: number) => startView(count, initial);
   const [view, setView] = useState<[number, number]>(() => start(n));
   const seen = useRef(n);
   const waiting = useRef<number | null>(null);
@@ -210,22 +232,18 @@ export const useZoomWindow = (n: number, { min, initial = n, onWiden }: { min: n
     const before = seen.current;
     seen.current = n;
     if (before === n) return;
-    if (waiting.current !== null) {
-      const span = Math.min(n, waiting.current);
-      waiting.current = null;
-      setView([n - span, n]);
-      return;
-    }
-    // 자료가 앞으로 늘면(과거를 더 불러옴) 보던 구간을 그대로, 줄거나 처음이면 기본 구간.
-    setView(([a, b]) => (n > before && b <= before ? [a + n - before, b + n - before] : start(n)));
-    // start는 initial만 읽는다(렌더마다 바뀌는 함수라 의존성에서 뺀다).
+    const wanted = waiting.current;
+    waiting.current = null;
+    setView((view) => nextView(view, before, n, initial, wanted));
+    // initial은 그래프마다 고정이라 의존성에서 뺀다.
   }, [n]); // eslint-disable-line react-hooks/exhaustive-deps
   const [a, b] = [Math.min(view[0], Math.max(0, n - 1)), Math.min(view[1], n)];
-  const zoom = (factor: number, anchor: number) => {
+  /** wide = 불러온 범위 밖으로 넓혀도 되는가(그래프에 초점이 있을 때·키보드만, ui.md "그래프 조작"). */
+  const zoom = (factor: number, anchor: number, wide = true) => {
     const span = b - a;
     const next = zoomSpan(span, factor, min, n);
     if (next === span) {
-      if (factor > 1 && span === n && onWiden?.()) {
+      if (wide && factor > 1 && span === n && onWiden?.()) {
         waiting.current = Math.round(span / ZOOM_IN);
         return true;
       }
@@ -262,7 +280,8 @@ const useChartControls = (box: RefObject<HTMLDivElement | null>, control: Return
         const delta = deltaX || deltaY;
         if (delta) used = c.pan(delta > 0 ? 1 : -1);
       } else if (deltaY) {
-        used = c.zoom(deltaY < 0 ? ZOOM_IN : 1 / ZOOM_IN, at(clientX) ?? c.to - 1);
+        // 초점이 없는 그래프 위의 휠(페이지를 내리려던 휠일 수 있음)은 불러온 범위 안에서만 — 더 불러오기는 그래프를 누르거나 Tab으로 초점을 준 뒤.
+        used = c.zoom(deltaY < 0 ? ZOOM_IN : 1 / ZOOM_IN, at(clientX) ?? c.to - 1, document.activeElement === element);
       }
       if (used) event.preventDefault();
     };
@@ -315,13 +334,14 @@ const ChartTip = ({ left, children }: { left: boolean; children: ReactNode }) =>
   </div>
 );
 
-export type SeriesPoint = { key: string; tick: string; title: string; value: number };
+/** title = 칸 시작 표기, until = 칸 끝 표기(구간 합계는 시작 칸의 title ~ 끝 칸의 until — 더한 칸과 표기 범위가 같다). */
+export type SeriesPoint = { key: string; tick: string; title: string; until: string; value: number };
 /**
  * 시간별 면적 그래프(수집 요약): 올리면 세로 안내선·점 + 그 시간·값, 휠 확대·축소(useZoomWindow), 끌어서 구간 선택(합계 표시, Esc·한 번 누르기로 해제).
  * 키보드: 초점 뒤 ←→ · +/− · 0.
  */
-export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, className }: {
-  points: SeriesPoint[]; stroke: string; fill: string; dot: string; label: string; unit: string; sumLabel: (from: SeriesPoint, to: SeriesPoint, sum: number) => ReactNode; className?: string;
+export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, selectable = true, className }: {
+  points: SeriesPoint[]; stroke: string; fill: string; dot: string; label: string; unit: string; sumLabel: (from: SeriesPoint, to: SeriesPoint, sum: number) => ReactNode; selectable?: boolean; className?: string;
 }) => {
   const reduce = Boolean(useReducedMotion());
   const id = useId().replace(/:/g, "");
@@ -331,6 +351,11 @@ export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, 
   const { from: a, to: b } = control;
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<{ start: number; end: number; active: boolean } | null>(null);
+  // 구간을 바꾸면(확대·이동) 선택을 지운다 — 선택 띠가 보이는 구간 밖에 그려지지 않게.
+  useEffect(() => setDrag(null), [a, b]);
+  useEffect(() => {
+    if (!selectable) setDrag(null);
+  }, [selectable]);
   const shown = points.slice(a, b);
   const max = Math.max(1, ...shown.map((p) => p.value));
   const xOf = (i: number) => (shown.length > 1 ? ((i - a) / (shown.length - 1)) * 100 : 50);
@@ -359,7 +384,8 @@ export const SeriesChart = ({ points, stroke, fill, dot, label, unit, sumLabel, 
         onPointerDown={(event: PointerEvent<HTMLDivElement>) => {
           if (event.button !== 0) return;
           const index = indexAt(event.clientX);
-          if (index !== null) setDrag({ start: index, end: index, active: true });
+          // 편집 중(카드 끌기)에는 구간 선택을 하지 않는다.
+          if (index !== null && selectable) setDrag({ start: index, end: index, active: true });
         }}
         onPointerMove={(event: PointerEvent<HTMLDivElement>) => {
           const index = indexAt(event.clientX);
@@ -455,6 +481,7 @@ export const TrendChart = ({ points, label, initial, min, onWiden, ratioLabel, r
         tabIndex={0}
         role="group"
         aria-label={`${label} · ←→ 날짜, +/− 기간 줄이기·늘리기, 0 기본 기간`}
+        title={onWiden ? "누른 뒤 휠로 넓히면 더 불러옵니다" : undefined}
         data-trend-chart=""
         data-view={`${a}-${b}`}
         onPointerMove={(event: PointerEvent<HTMLDivElement>) => setHover(indexAt(event.clientX))}
@@ -517,9 +544,10 @@ export const StatusDot = ({ state }: { state: "connected" | "stale" | "down" | "
   />
 );
 
-export type StatusTone = "success" | "warning" | "critical" | "secondary";
+/** 상태 칸 색: 정상·주의·점검 필요 = 운영 설정 배지 기준, secondary = 적용됨 · 첫 실행 대기, unknown = 집계 항목이 없어 상태를 모름(`상태 —`). */
+export type StatusTone = "success" | "warning" | "critical" | "secondary" | "unknown";
 export type StatusCell = { key: string; tone: StatusTone; tip: ReactNode; tipLabel: string };
-export const toneFill: Record<StatusTone, string> = { success: "bg-success", warning: "bg-warning", critical: "bg-destructive", secondary: "bg-subtle/50" };
+export const toneFill: Record<StatusTone, string> = { success: "bg-success", warning: "bg-warning", critical: "bg-destructive", secondary: "bg-subtle/50", unknown: "border border-dashed border-subtle bg-card" };
 /** 방법별 상태 칸(규칙·모델 하나에 한 칸). 걸러 보기(only)면 다른 상태 칸은 흐리게. 칸마다 올림·초점 툴팁, 누르면 onOpen. */
 export const StatusCells = ({ cells, label, only, onOpen }: { cells: StatusCell[]; label: string; only?: StatusTone | null; onOpen?: () => void }) => (
   <div className="flex flex-wrap gap-1" role="group" aria-label={label}>
@@ -532,8 +560,8 @@ export const StatusCells = ({ cells, label, only, onOpen }: { cells: StatusCell[
 );
 /** 상태별 비율 막대(한 줄): 칸 수 비율을 SVG 사각형으로(정상·주의·점검 필요·대기 순). */
 export const StatusShare = ({ cells }: { cells: StatusCell[] }) => {
-  const order: StatusTone[] = ["success", "warning", "critical", "secondary"];
-  const fills: Record<StatusTone, string> = { success: "fill-success", warning: "fill-warning", critical: "fill-destructive", secondary: "fill-subtle/50" };
+  const order: StatusTone[] = ["success", "warning", "critical", "secondary", "unknown"];
+  const fills: Record<StatusTone, string> = { success: "fill-success", warning: "fill-warning", critical: "fill-destructive", secondary: "fill-subtle/50", unknown: "fill-muted" };
   const total = Math.max(1, cells.length);
   let x = 0;
   return (

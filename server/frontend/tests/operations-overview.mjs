@@ -123,7 +123,7 @@ assert.deepEqual(parseStoredLayout({ version: 3, items: [{ i: "bogus", x: 0, y: 
 
 // 2b) 화면 규칙(순수 함수): 연결 상태 판단, 흔들림 각도, 휠 확대·축소 한계, 판정 추이 기간 넓히기.
 {
-  const { connectionOf, wiggleClass } = await import("../src/features/operations/components/OverviewTab.tsx");
+  const { connectionOf, wiggleClass, gapSizes } = await import("../src/features/operations/components/OverviewTab.tsx");
   const { HttpError: Http } = await import("../src/services/api/client.ts");
   assert.deepEqual(connectionOf({ isPending: true, isError: false, error: null }, "unknown"), { state: "checking", label: "서버 연결 확인 중" });
   assert.deepEqual(connectionOf({ data: {}, isPending: false, isError: false, error: null }, "fresh"), { state: "connected", label: "서버 연결됨" });
@@ -131,14 +131,26 @@ assert.deepEqual(parseStoredLayout({ version: 3, items: [{ i: "bogus", x: 0, y: 
   assert.deepEqual(connectionOf({ data: {}, isPending: false, isError: false, error: null }, "unknown"), { state: "checking", label: "운영 상태 확인 불가" });
   assert.deepEqual(connectionOf({ isPending: false, isError: true, error: new TypeError("Failed to fetch") }, "unknown"), { state: "down", label: "서버 연결 끊김" }, "network failure never shows the raw message");
   assert.deepEqual(connectionOf({ data: {}, isPending: false, isError: true, error: new Http("x", 503, "operations_storage_unavailable") }, "fresh"), { state: "down", label: "운영 관측 조회 실패" }, "server error answer");
+  assert.deepEqual(connectionOf({ isPending: false, isError: true, error: new Error("운영 관측 응답을 확인할 수 없습니다.") }, "unknown"), { state: "down", label: "운영 관측 조회 실패" },
+    "a malformed answer is a failed read, not a lost connection (only fetch TypeError is)");
+  // 빈칸 '+'의 접근성 이름: 들어갈 수 있는 크기들(3칸 빈칸은 2x1·1x1, 4열의 한 줄 빈칸은 한 줄까지).
+  assert.deepEqual(gapSizes({ x: 3, y: 1, w: 3 }, GRID_COLUMNS), [2, 1]);
+  assert.deepEqual(gapSizes({ x: 0, y: 1, w: 1 }, GRID_COLUMNS), [1]);
+  assert.deepEqual(gapSizes({ x: 0, y: 1, w: 4 }, COMPACT_COLUMNS), [FULL, 2, 1]);
   // 흔들림 각도: 칸 수에 반비례(1x1 0.25° 기준) — 카드 끝 이동이 크기와 상관없이 비슷하다.
   assert.deepEqual([wiggleClass(1), wiggleClass(2), wiggleClass(FULL)], ["[--wiggle-angle:0.25deg]", "[--wiggle-angle:0.12deg]", "[--wiggle-angle:0.04deg]"]);
-  const { zoomSpan, ZOOM_IN } = await import("../src/features/operations/components/OverviewVisuals.tsx");
+  const { zoomSpan, ZOOM_IN, nextView, startView } = await import("../src/features/operations/components/OverviewVisuals.tsx");
   assert.equal(ZOOM_IN, 0.7);
   assert.equal(zoomSpan(24, ZOOM_IN, 4, 24), 17, "zoom in by 0.7");
   assert.equal(zoomSpan(4, ZOOM_IN, 4, 24), 4, "cannot zoom in past the minimum (wheel goes to the page)");
   assert.equal(zoomSpan(24, 1 / ZOOM_IN, 4, 24), 24, "cannot zoom out past the loaded range");
   assert.equal(zoomSpan(3, ZOOM_IN, 7, 3), 3, "minimum never exceeds the data");
+  // 자료 길이가 바뀐 뒤의 구간: 크기 전환(2x1 3일 → 한 줄, 3일 자리표시 뒤 30일 도착)은 기본 30일 구간 — 3일 구간을 뒤로 옮기지 않는다.
+  assert.deepEqual(startView(30, 30), [0, 30]);
+  assert.deepEqual(nextView([0, 3], 3, 30, 30, null), [0, 30], "size switch: whole 3-day view becomes the default 30-day view");
+  assert.deepEqual(nextView([0, 30], 30, 45, 30, 43), [2, 45], "a pending widen applies its span at the end");
+  assert.deepEqual(nextView([10, 20], 30, 45, 30, null), [25, 35], "a zoomed view keeps the same days when older days are prepended");
+  assert.deepEqual(nextView([0, 30], 30, 3, 30, null), [0, 3], "shrinking data resets to the default view");
   const { TREND_WIDE, widenDays } = await import("../src/features/operations/components/OverviewWidgets.tsx");
   assert.deepEqual(TREND_WIDE, { initial: 30, min: 7, max: 90 });
   assert.deepEqual([widenDays(30), widenDays(45), widenDays(68), widenDays(90)], [45, 68, 90, 90], "widening loads 1.5x more days up to the API limit");
@@ -491,7 +503,17 @@ bodies["/api/operations/overview"] = { ...overviewBody, activeConfiguration: nul
   operationalState: { ruleSetRevision: 1, activeModelSetRevision: 1, models: [{ modelKey: "iforest", methodName: "Isolation Forest", frame: "row" }, { modelKey: "trend-iforest", methodName: "Isolation Forest", frame: "trend" }] } };
 view = await renderAs("user", "/operations");
 await wait(() => view.renderer.root.findAll((node) => node.props?.["aria-label"] === "행 단위 모델 · Isolation Forest 점검 필요").length > 0, "labeled row model cell");
-assert(view.renderer.root.findAll((node) => node.props?.["aria-label"] === "시계열 모델 · Isolation Forest 상태 —").length > 0, "trend model has no row-decision status");
+assert(view.renderer.root.findAll((node) => node.props?.["aria-label"] === "시계열 모델 · Isolation Forest 상태 —").length > 0, "trend slot without a frame:'trend' item has unknown status");
+assert(view.text().includes("상태 —") && !view.text().includes("적용됨 · 첫 실행 대기"), "unknown status is its own legend entry, not first-run wait");
+await act(async () => view.renderer.unmount());
+// 시계열 집계가 있는 서버(method-status 항목 frame:"trend"): 운영 설정과 같은 trendMethodBadge — 판정 실패 30% → 점검 필요.
+const methodBody = bodies["/api/operations/method-status"];
+bodies["/api/operations/method-status"] = { ...methodBody, methods: [...methodBody.methods,
+  { methodId: "ml:trend-iforest", category: "ml", frame: "trend", modelVersionId: "t", enabledSince: "2026-11-01T00:00:00Z", runs: 720, succeeded: 504, notReady: 0, failed: 216, anomalous: 9, timeouts: 0, causes: [], lastRunAt: "2026-11-03T00:59:00Z", elapsedP95Ms: null }] };
+view = await renderAs("user", "/operations");
+await wait(() => view.renderer.root.findAll((node) => node.props?.["aria-label"] === "시계열 모델 · Isolation Forest 점검 필요").length > 0, "trend model status follows trendMethodBadge");
+assert(view.text().includes("점검 필요"), "legend counts the trend model under 점검 필요");
+bodies["/api/operations/method-status"] = methodBody;
 await act(async () => view.renderer.unmount());
 bodies["/api/operations/overview"] = overviewBody;
 

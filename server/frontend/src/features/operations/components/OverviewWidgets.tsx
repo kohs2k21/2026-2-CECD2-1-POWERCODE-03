@@ -12,7 +12,7 @@ import { Bars, CountText, Legend, Ring, SeriesChart, StatusCells, StatusShare, T
 import type { RuleSetState } from "@/features/detection/rules/ruleSetApi";
 import { defaultListParams, listSearch } from "@/features/analysis/data/analysisApi";
 import { methodLabel } from "@/features/analysis/labels";
-import { methodBadge, ratioText as ratioTextOf, undecided } from "@/features/detection/operations/methodStatus";
+import { methodBadge, ratioText as ratioTextOf, trendMethodBadge, undecided } from "@/features/detection/operations/methodStatus";
 import type { MethodStatus, MethodStatusReport } from "@/features/detection/operations/operationsApi";
 import { resultCodeLabel } from "@/features/analysis/labels";
 import { useAuthSession } from "@/services/auth/AuthSessionProvider";
@@ -96,7 +96,7 @@ const ratioText = (value: number | null) => (value === null ? DASH : percentText
 
 /**
  * 단계 흐름: 값 한 줄(원천 발생 → 판정) + 다섯 단계 점 잇기(정지된 선). 점: 기록이 있으면 채움, 없으면(`—`) 빈 점 — 범례로 알린다.
- * 올리면 단계·날짜까지 붙은 시각, 수집 점은 수집 탭, 큐 점은 수집 탭(입력·적재 상태), 저장 점은 이상 분석으로. 1x1은 이름·값을 툴팁으로만.
+ * 올리면 단계·날짜까지 붙은 시각, 누르면 수집 점은 수집 탭, 저장 점은 이상 분석(다른 점은 이동 없음). 1x1은 이름·값을 툴팁으로만.
  */
 const FlowWidget = ({ size, collectHref }: { size: WidgetSize; collectHref: string }) => {
   const query = useOperationsQuery();
@@ -178,9 +178,11 @@ const RecentWidget = () => {
       {(rows) => {
         if (!rows.length) return <EmptyState>저장된 판정이 없습니다.</EmptyState>;
         const shown = only ? rows.filter((decision) => resultTone(decision) === only) : rows;
+        // 걸러서 0건이면 이상 분석 목록과 같은 문구(DecisionListView).
         return (
           <Body className="justify-start">
-            <ScrollArea className="min-h-0 flex-1" data-recent-scroll="">
+            {!shown.length && <p className="text-sm text-muted-foreground">검색 또는 분류 조건에 맞는 판정이 없습니다.</p>}
+            <ScrollArea className={cn("min-h-0 flex-1", !shown.length && "hidden")} data-recent-scroll="">
               <ul className="grid gap-1.5 pr-3 text-sm">
                 {shown.map((decision) => (
                   <li key={decision.id}>
@@ -251,7 +253,7 @@ const dayTip = (item: TrendItem) => (
 );
 const dayTipLabel = (item: TrendItem) =>
   `${dayText(item.day)} 판정 ${numberText(item.decisionCount)}, 이상 신호 ${ratioText(item.anomalySignalRatio)}, 정상 여부 미확인 ${ratioText(item.unavailableRatio)}`;
-const BLUE_BARS = { past: "bg-link/25", current: "bg-link" };
+const BLUE_BARS = { past: "fill-link/25", current: "fill-link" };
 /** 판정 추이 한 줄판 기간: 기본 30일, 휠로 7일까지 줄이고, 불러온 범위보다 넓히면 1.5배씩 더 불러와 90일(API 상한)까지. */
 export const TREND_WIDE = { initial: 30, min: 7, max: 90 } as const;
 export const widenDays = (days: number) => Math.min(TREND_WIDE.max, Math.round(days * 1.5));
@@ -267,6 +269,19 @@ const TrendWidget = ({ size }: { size: WidgetSize }) => {
   const wide = size === FULL;
   const [days, setDays] = useState<number>(TREND_WIDE.initial);
   const query = useTrendQuery(true, wide ? days : 3);
+  // 넓히기 조회가 실패하면 마지막으로 받은 기간으로 돌아가 그 그래프를 그대로 두고, 실패만 한 줄로 알린다.
+  const [loaded, setLoaded] = useState<number>(TREND_WIDE.initial);
+  const [widenError, setWidenError] = useState<unknown>(null);
+  useEffect(() => {
+    if (!wide || !query.isSuccess || query.isPlaceholderData) return;
+    setLoaded(days);
+    setWidenError(null);
+  }, [wide, days, query.isSuccess, query.isPlaceholderData]);
+  useEffect(() => {
+    if (!wide || !query.isError || days === loaded) return;
+    setWidenError(query.error);
+    setDays(loaded);
+  }, [wide, days, loaded, query.isError, query.error]);
   return (
     <QueryState query={query} what="판정 추이">
       {(trend) => {
@@ -307,6 +322,7 @@ const TrendWidget = ({ size }: { size: WidgetSize }) => {
                 ratioText={(value) => percentText(value)}
                 onWiden={() => {
                   if (days >= TREND_WIDE.max || query.isFetching) return false;
+                  setWidenError(null);
                   setDays(widenDays(days));
                   return true;
                 }}
@@ -322,6 +338,7 @@ const TrendWidget = ({ size }: { size: WidgetSize }) => {
                 items={trend.items.map((item) => ({ key: item.day, label: dayText(item.day), value: item.decisionCount, tip: dayTip(item), tipLabel: dayTipLabel(item) }))}
               />
             )}
+            {wide && widenError !== null && <p className="text-xs text-destructive-text" role="status">{errorTitle(widenError, "판정 추이")}</p>}
             <div className="sr-only">
               <TrendTable items={trend.items} />
             </div>
@@ -368,12 +385,16 @@ const RatioTile = ({ field }: { field: "anomalySignalRatio" | "unavailableRatio"
 /** 규칙 표시 이름: 룰 세트 응답(하드룰 displayName · 소프트룰 name), 없으면 방법 이름표, 그것도 없으면 방법 ID. */
 export const ruleNameOf = (methodId: string, rules: RuleSetState | undefined) =>
   rules?.hardRules.find((rule) => rule.id === methodId)?.displayName ?? rules?.softRules.find((rule) => rule.id === methodId)?.name ?? methodLabel(methodId) ?? methodId;
-/** 방법 하나의 상태 칸(methodBadge 기준, 운영 설정과 같음). 시계열 모델은 행 판정 집계에 실행이 잡히지 않아 상태 없음(회색). */
-const cellOf = (method: MethodStatus | undefined, name: string, report: MethodStatusReport, now: number, trend = false): StatusCell => {
-  if (!method || trend)
-    return { key: name, tone: "secondary", tipLabel: `${name} 상태 ${DASH}`, tip: <><strong>{name}</strong><span>상태 {DASH}</span></> };
-  const badge = methodBadge(method, report.firstRunWaitMs, now);
-  const undecidedRatio = method.runs ? ratioTextOf(undecided(method) / method.runs) : DASH;
+/**
+ * 방법 하나의 상태 칸 — 운영 설정 화면(OperationsOverview StatCells)과 같은 판단: 서버 항목이 시계열(`frame: "trend"`)이면 판정 실패 비율만 보는
+ * trendMethodBadge, 그 밖은 methodBadge. 시계열 자리 모델인데 서버 항목에 `frame`이 없으면(시계열 집계 전 서버) 항목이 없을 때처럼 `상태 —`(unknown).
+ */
+const cellOf = (method: MethodStatus | undefined, name: string, report: MethodStatusReport, now: number, trendSlot = false): StatusCell => {
+  if (!method || (trendSlot && method.frame !== "trend"))
+    return { key: name, tone: "unknown", tipLabel: `${name} 상태 ${DASH}`, tip: <><strong>{name}</strong><span>상태 {DASH}</span></> };
+  const trend = method.frame === "trend";
+  const badge = (trend ? trendMethodBadge : methodBadge)(method, report.firstRunWaitMs, now);
+  const undecidedRatio = method.runs ? ratioTextOf((trend ? method.failed : undecided(method)) / method.runs) : DASH;
   return {
     key: method.methodId,
     tone: badge.tone,
@@ -382,13 +403,13 @@ const cellOf = (method: MethodStatus | undefined, name: string, report: MethodSt
       <>
         <strong>{name}</strong>
         <span>{badge.label}{badge.why ? ` · ${badge.why}` : ""}</span>
-        <span>실행 {numberText(method.runs)} · 미판정 {undecidedRatio}</span>
+        <span>실행 {numberText(method.runs)} · {trend ? "판정 실패" : "미판정"} {undecidedRatio}</span>
         <span>처리 시간 p95 {method.elapsedP95Ms === null ? DASH : msText(method.elapsedP95Ms)}</span>
       </>
     ),
   };
 };
-const toneNames: [StatusTone, string][] = [["success", "정상"], ["warning", "주의"], ["critical", "점검 필요"], ["secondary", "적용됨 · 첫 실행 대기"]];
+const toneNames: [StatusTone, string][] = [["success", "정상"], ["warning", "주의"], ["critical", "점검 필요"], ["secondary", "적용됨 · 첫 실행 대기"], ["unknown", `상태 ${DASH}`]];
 
 /**
  * 룰·모델 작동 상태(12/01 이름 변경, 룰 버전 대신 작동 상태).
@@ -452,14 +473,14 @@ const ActiveWidget = ({ size }: { size: WidgetSize }) => {
               active={only}
               onToggle={(key) => setOnly((current) => (current === key ? null : (key as StatusTone)))}
               items={toneNames
-                .filter(([tone]) => tone !== "secondary" || cells.some((cell) => cell.tone === "secondary"))
+                .filter(([tone]) => (tone !== "secondary" && tone !== "unknown") || cells.some((cell) => cell.tone === tone))
                 .map(([tone, name]) => ({
                   key: tone,
                   swatch: toneFill[tone],
                   shape: "square" as const,
                   label: (
                     <>
-                      {size === 1 && tone === "secondary" ? DASH : name} <strong className="text-foreground tabular-nums">{cells.filter((cell) => cell.tone === tone).length}</strong>
+                      {name} <strong className="text-foreground tabular-nums">{cells.filter((cell) => cell.tone === tone).length}</strong>
                     </>
                   ),
                 }))}
@@ -537,7 +558,13 @@ const sourceIdOf = (source: SourceState) => (source.status === "ready" ? source.
  * 수집 요약: 시간별 트랜잭션 양(hourly, 24시간) 그래프(초록)가 주인공. 올리면 그 시간·건수, 휠로 구간 확대·축소, 끌어서 구간 선택하면 그 구간 합계.
  * 위 한 줄: 입력 모드 배지 · PROCESS 누적(작게) · 수집 탭.
  */
-const CollectWidget = ({ size, source, collectHref }: { size: WidgetSize; source: SourceState; collectHref: string }) => {
+/** 시간 칸의 끝 표기: 시작 + 1시간. 시작과 같은 날이면 시:분, 날이 바뀌면 월/일 시:분(stampText). */
+const untilText = (hourStart: string) => {
+  const end = new Date(Date.parse(hourStart) + 3_600_000);
+  const sameDay = new Date(hourStart).getDate() === end.getDate();
+  return sameDay ? stampText(end.toISOString()).slice(6) : stampText(end.toISOString());
+};
+const CollectWidget = ({ size, source, collectHref, editing }: { size: WidgetSize; source: SourceState; collectHref: string; editing: boolean }) => {
   const query = useCollectionQuery(sourceIdOf(source));
   if (source.status === "loading") return <LoadingState />;
   if (source.status === "error") return <ErrorState title={source.title} onRetry={source.retry} />;
@@ -577,12 +604,17 @@ const CollectWidget = ({ size, source, collectHref }: { size: WidgetSize; source
                 dot="fill-success"
                 unit="건"
                 label={`시간별 트랜잭션 양 · 최근 24시간 · 최대 ${numberText(max)}건 · 현재 시간 ${numberText(data.hourly.at(-1)?.count ?? 0)}건`}
+                selectable={!editing}
                 sumLabel={(from, to, sum) => (
                   <span>
-                    {from.title} ~ {to.title} · <strong className="tabular-nums">{numberText(sum)}건</strong>
+                    {from.title} ~ {to.until} · <strong className="tabular-nums">{numberText(sum)}건</strong>
                   </span>
                 )}
-                points={data.hourly.map((item) => ({ key: item.hourStart, tick: hourLabel(item.hourStart), title: stampText(item.hourStart), value: item.count }))}
+                points={data.hourly.map((item) => ({
+                  key: item.hourStart, tick: hourLabel(item.hourStart), title: stampText(item.hourStart),
+                  // 칸 끝 = 시작 + 1시간(시간별 칸). 같은 날이면 시:분만.
+                  until: untilText(item.hourStart), value: item.count,
+                }))}
               />
             ) : (
               <p className="text-xs text-muted-foreground">PROCESS 누적 {process?.storedCount == null ? DASH : numberText(process.storedCount)}</p>
@@ -679,7 +711,7 @@ const StorageWidget = ({ size }: { size: WidgetSize }) => {
 };
 
 /** 위젯 본문(크기별 내용). 배치에 있는 위젯만 렌더되므로 조회도 배치된 위젯만 한다. */
-export const WidgetBody = ({ id, size, source, collectHref }: { id: WidgetId; size: WidgetSize; source: SourceState; collectHref: string }) => {
+export const WidgetBody = ({ id, size, source, collectHref, editing = false }: { id: WidgetId; size: WidgetSize; source: SourceState; collectHref: string; editing?: boolean }) => {
   switch (id) {
     case "flow":
       return <FlowWidget size={size} collectHref={collectHref} />;
@@ -692,7 +724,7 @@ export const WidgetBody = ({ id, size, source, collectHref }: { id: WidgetId; si
     case "queue":
       return <QueueWidget collectHref={collectHref} />;
     case "collect":
-      return <CollectWidget size={size} source={source} collectHref={collectHref} />;
+      return <CollectWidget size={size} source={source} collectHref={collectHref} editing={editing} />;
     case "storage":
       return <StorageWidget size={size} />;
     case "anomaly":

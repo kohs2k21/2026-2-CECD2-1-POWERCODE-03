@@ -50,7 +50,8 @@ const Shell = ({ panel, active = false, title, actions, children, ...attrs }: {
 export const RecommendationUnconnected = ({ reason, panel = false, onRetry }: { reason: string; panel?: boolean; onRetry?: () => void }) =>
   panel ? (
     <Shell
-      panel role="status" data-rec-state="unconnected" title={`모델 교체 추천 미연결 · ${reason}`}
+      // 패널 모양은 다른 추천 패널과 같은 이름 붙은 영역(region): 안에 [다시 조회] 버튼이 있어 짧은 알림용 status보다 맞다.
+      panel role="region" aria-label="모델 교체 추천" data-rec-state="unconnected" title={`모델 교체 추천 미연결 · ${reason}`}
       actions={onRetry && <Button size="sm" variant="outline" onClick={onRetry}>다시 조회</Button>}
     >{null}</Shell>
   ) : (

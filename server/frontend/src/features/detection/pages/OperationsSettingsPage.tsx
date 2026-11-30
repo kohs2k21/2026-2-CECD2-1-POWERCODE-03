@@ -111,6 +111,8 @@ export const OperationsSettingsPage = () => {
   const replaceButton = <Button asChild size="sm"><Link to={paths.detectionReplace} state={replaceState}>모델 교체</Link></Button>;
   const loading = state.isPending || rules.isPending;
   const failed = state.isError ? `운영 상태 조회 실패 · ${errorCode(state.error)}` : rules.isError ? `현재 운영 룰 조회 실패 · ${errorCode(rules.error)}` : null;
+  // 조회 실패는 이전 값이 남아 있어도(제외·복원 뒤 다시 읽기 실패, 다시 들어왔을 때 실패) 늘 보인다 — 데이터가 있으면 운영 버전 상태 카드 안 맨 위.
+  const failure = failed && <ErrorState title={failed} onRetry={() => { void state.refetch(); void rules.refetch(); }} retryLabel="다시 조회" />;
   return (
     <div className="grid gap-6">
       <ScreenTitle>운영 설정</ScreenTitle>
@@ -121,12 +123,13 @@ export const OperationsSettingsPage = () => {
         <OperationsOverview
           state={state.data} rules={rules.data} fields={fields.data ?? []} methods={methods} frames={frames} onRetire={setRetiring}
           replaceAction={replaceButton}
+          notice={failure}
         />
       ) : (
         // 운영 상태·룰을 아직 못 읽었거나 실패: 같은 카드 자리에 조회 중·실패를 보이고, 모델 교체는 카드 제목 줄에서 계속 누를 수 있다(이전처럼 늘 보임).
         <SectionCard id={detectionSections.operationsStatus.id} title={detectionSections.operationsStatus.label} action={replaceButton}>
           {loading && <LoadingState>운영 상태 조회 중…</LoadingState>}
-          {failed && <ErrorState title={failed} onRetry={() => { void state.refetch(); void rules.refetch(); }} retryLabel="다시 조회" />}
+          {failure}
         </SectionCard>
       )}
       {banner?.at === "history" && <ActiveSetBannerView banner={banner.banner} />}

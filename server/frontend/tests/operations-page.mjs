@@ -118,6 +118,9 @@ globalThis.fetch = async (url, options = {}) => {
   const target = new URL(String(url), "http://local.test");
   requested.push({ path: target.pathname, search: target.search, method: options.method ?? "GET", body: options.body ? JSON.parse(options.body) : undefined });
   if (target.pathname === "/api/auth/me") return json({ user: currentUser });
+  // 비교 목록 응답을 상태 코드로 바꾸는 시험용 덮어쓰기(routes의 `GET /api/comparisons`가 있으면 그것이 먼저).
+  const comparisonsOverride = target.pathname === "/api/comparisons" && routes[`GET /api/comparisons`];
+  if (comparisonsOverride) return comparisonsOverride(target, options);
   const evaluation = evaluationResponse(sample, fake, options.method ?? "GET", target, options.body ? JSON.parse(options.body) : undefined);
   if (evaluation) return evaluation;
   const handler = routes[`${options.method ?? "GET"} ${target.pathname}`];
@@ -165,7 +168,9 @@ const mount = async (path, { up = true, state } = {}) => {
     router.dispose();
     client.clear();
   };
-  return { renderer, router, shown, button, click, link, go, row, cleanup };
+  /** 조회가 모두 끝났다(진행 중인 조회 없음). */
+  const idle = () => client.isFetching() === 0;
+  return { renderer, router, shown, button, click, link, go, row, idle, cleanup };
 };
 const elements = (node) => (Array.isArray(node) ? node.flatMap(elements) : React.isValidElement(node) ? [node, ...elements(node.props.children)] : []);
 const openDialog = (app) => app.renderer.root.findAllByType(Dialog).find((node) => node.props.open);
@@ -259,6 +264,34 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   assert.deepEqual(posts(`/api/configurations/${V_ACTIVE}/applications`).at(-1).body, { operation: "retire", expectedRevision: 7, confirmRetire: true });
   await wait(() => app.shown().includes("운영 중인 머신러닝 모델이 없습니다. 룰만으로 판정합니다."), "reloaded state");
   await app.cleanup();
+
+  // 제외는 성공했지만 다시 읽기(GET /api/operational-state)가 실패: 이전 값이 남아 있어도 실패 표시와 [다시 조회]가 운영 버전 상태 카드 안 맨 위에 보인다.
+  operational = freshState();
+  let stateDown = false;
+  routes = baseRoutes({
+    "GET /api/operational-state": () => (stateDown ? json({ code: "internal_error" }, 500) : json(operational)),
+    "POST /api/configurations/4d2f7c10-6b1e-4e39-9a44-1c0e7b85d2a6/applications": () => {
+      stateDown = true;
+      return json({ revision: 8, previousRevision: 7, models: [], changes: [{ type: "retired", configVersionId: V_ACTIVE, modelKey: "iforest" }], changedAt: iso(0), appliesFrom: "next_decision" });
+    },
+  });
+  const stale = await mount("/detection/operations", { up: false });
+  await wait(() => stale.button("운영에서 제외"), "retire button");
+  await stale.click("운영에서 제외");
+  await wait(() => openDialog(stale), "retire dialog");
+  await approveDialog(stale);
+  await pressDialog(stale, "운영에서 제외");
+  await wait(() => stale.shown().includes("제외됨") && stale.shown().includes("운영 상태 조회 실패 · internal_error"), "failure shown with the kept values");
+  const statusCard = stale.renderer.root.findAll((node) => node.type === "div" && node.props.id === "operations-status")[0];
+  assert.ok(text(statusCard.children).includes("운영 상태 조회 실패 · internal_error"), "failure sits in the status card");
+  assert.ok(statusCard.findAll((node) => node.type === "button" && text(node.children) === "다시 조회").length === 1, "retry is offered");
+  assert.ok(statusCard.findAll((node) => node.type === "div" && node.props["data-summary"] === "models").length === 1, "the earlier values stay visible");
+  const reads = requested.filter((call) => call.path === "/api/operational-state").length;
+  stateDown = false;
+  // 맨 위 추천 미연결 패널에도 [다시 조회]가 있어(up: false) 카드 안의 버튼을 누른다.
+  await act(async () => statusCard.findAll((node) => node.type === "button" && text(node.children) === "다시 조회")[0].props.onClick());
+  await wait(() => requested.filter((call) => call.path === "/api/operational-state").length > reads && !stale.shown().includes("운영 상태 조회 실패"), "retry clears the failure");
+  await stale.cleanup();
 
   operational = freshState();
   routes = baseRoutes({ [`POST /api/configurations/${V_ACTIVE}/applications`]: () => json({ code: "active_set_revision_conflict", currentRevision: 8 }, 409) });
@@ -461,7 +494,8 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   const latestRow = saved[1];
   const settle = async (app, id) => {
     await wait(() => requested.some((call) => call.path === `/api/comparisons/${id}`), `detail ${id} read`);
-    await wait(() => app.row("ml:iforest").includes("1,440 ms") && !app.shown().includes("모델 교체 추천 조회 중"), "card settled");
+    // 추천은 조회 중에 아무것도 그리지 않으므로(사용자 11/30) 문구 대신 진행 중인 조회가 없을 때까지 기다린다.
+    await wait(() => app.row("ml:iforest").includes("1,440 ms") && app.idle(), "card settled");
   };
 
   sample.comparisons.push(latestRow);
@@ -495,6 +529,23 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   assert.ok(!keep.shown().includes("모델 교체 추천") && !keep.shown().includes("현재 유지"), "no card for keep_current");
   await keep.cleanup();
   sample.comparisons.splice(0, sample.comparisons.length, ...saved);
+
+  // 추천 조회 미연결(503) = 회색 패널 + [다시 조회], 오류 표시 없음. 그 밖의 실패(500) = 오류 표시(사용자 11/30 승인).
+  const errorBoxes = (app) => app.renderer.root.findAll((node) => typeof node.type === "string" && node.props.role === "alert" && text(node.children).includes("모델 교체 추천"));
+  routes = baseRoutes({ "GET /api/comparisons": () => json({ code: "service_unavailable" }, 503) });
+  const down = await mount("/detection/operations");
+  await wait(() => down.shown().includes("모델 교체 추천 미연결 · service_unavailable") && down.idle(), "unconnected panel");
+  const grey = down.renderer.root.findAll((node) => typeof node.type === "string" && node.props["data-rec-state"] === "unconnected")[0];
+  assert.ok(grey.props.className.includes("bg-muted") && grey.props["data-rec-panel"] === "", "grey panel");
+  assert.ok(grey.findAll((node) => node.type === "button" && text(node.children) === "다시 조회").length === 1, "retry in the panel");
+  assert.equal(errorBoxes(down).length, 0, "no error box for an unconnected service");
+  await down.cleanup();
+  routes = baseRoutes({ "GET /api/comparisons": () => json({ code: "internal_error" }, 500) });
+  const broken = await mount("/detection/operations");
+  await wait(() => broken.shown().includes("모델 교체 추천 조회 실패 · internal_error") && broken.idle(), "error shown");
+  assert.equal(errorBoxes(broken).length, 1, "a real failure is an error box");
+  assert.equal(broken.renderer.root.findAll((node) => node.props?.["data-rec-panel"] === "").length, 0, "no panel for a real failure");
+  await broken.cleanup();
 }
 
 console.log("operations page tests passed: status badges, overview, retire, restore, replace 3 steps, stale, production block");

@@ -108,12 +108,12 @@ const Part = ({ title, action, children }: { title: string; action?: ReactNode; 
   </section>
 );
 
-const NameCell =({ name, note }: { name: ReactNode; note: string }) => (
+const NameCell = ({ name, note }: { name: ReactNode; note: string }) => (
   <TableCell className="whitespace-normal"><span className="grid"><span>{name}</span><span className="text-xs text-muted-foreground">{note}</span></span></TableCell>
 );
 
 /** 운영 버전 상태(사용자 9.6 운영 버전 overview): 지금 운영 중인 룰·모델과 방법별 작동 상태. 판정 정책은 보이지 않는다. */
-export const OperationsOverview = ({ state, rules, fields, methods, frames, onRetire, replaceAction }: {
+export const OperationsOverview = ({ state, rules, fields, methods, frames, onRetire, replaceAction, notice }: {
   state: OperationalState;
   rules: RuleSetState;
   fields: SoftRuleField[];
@@ -123,6 +123,8 @@ export const OperationsOverview = ({ state, rules, fields, methods, frames, onRe
   onRetire: (model: ActiveModel) => void;
   /** `현재 운영 머신러닝 모델` 구역 제목 줄 오른쪽 명령(모델 교체, 사용자 11/30). */
   replaceAction?: ReactNode;
+  /** 카드 안 맨 위 안내(운영 상태·룰 다시 읽기 실패: 이전 값을 보이는 동안에도 실패와 [다시 조회]를 보인다). */
+  notice?: ReactNode;
 }) => {
   const location = useLocation();
   const [period, setPeriod] = useState<MethodPeriod>("1h");
@@ -153,6 +155,7 @@ export const OperationsOverview = ({ state, rules, fields, methods, frames, onRe
       )}
     >
       {/* 4칸(휴대폰 폭 2칸): 덧붙임이 긴 룰 버전·판정 없이 실패는 2칸 — 1줄 = 룰 버전·이상 규칙·이상 징후 규칙, 2줄 = 운영 모델·판정·판정 없이 실패 */}
+      {notice}
       <dl className="grid grid-cols-2 gap-2 md:grid-cols-4" aria-label="운영 버전 요약">
         <SummaryBox
           wide

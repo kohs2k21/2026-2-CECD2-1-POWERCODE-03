@@ -18,7 +18,7 @@ import { resultCodeLabel } from "@/features/analysis/labels";
 import { useAuthSession } from "@/services/auth/AuthSessionProvider";
 import type { ProcessDecision } from "@/services/api/pipeline.api";
 import { frameLabels } from "@/features/detection/models/modelFrames";
-import { operationsFreshness, type OperationsOverview } from "../data/operations";
+import { operationsFreshness, operationsFreshUntil, type OperationsOverview } from "../data/operations";
 import {
   useCollectionQuery,
   useMethodStatusQuery,
@@ -56,13 +56,13 @@ const QueryState = <T,>({
   );
 };
 
-/** 서버 신선도(observedAt + maxAgeMs)가 지나면 다시 그린다. */
+/** 신선도(operationsFreshness)가 오래됨으로 바뀌는 때(받은 시각 + maxAgeMs) 다시 그린다. */
 export const useObservationFreshness = (data: OperationsOverview | undefined) => {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     setNow(Date.now());
     if (!data) return;
-    const delay = Date.parse(data.observedAt) + data.maxAgeMs - Date.now() + 1;
+    const delay = operationsFreshUntil(data) - Date.now() + 1;
     if (delay <= 0) return;
     const timer = window.setTimeout(() => setNow(Date.now()), Math.min(delay, 2_147_483_647));
     return () => window.clearTimeout(timer);

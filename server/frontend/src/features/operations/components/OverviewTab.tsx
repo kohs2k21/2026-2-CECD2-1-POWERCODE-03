@@ -72,7 +72,8 @@ type Ghost = { id: WidgetId; x: number; y: number; width: number; height: number
 /**
  * 서버 연결 상태(개요 탭 바로 아래 한 줄). 근거:
  * - 운영 관측 조회(GET /api/operations/overview) 실패: 응답이 없으면(네트워크) "서버 연결 끊김", 서버가 오류로 답하면 "운영 관측 조회 실패"
- * - 조회 성공: 관측 신선도(observedAt + maxAgeMs)가 지나지 않았으면 "서버 연결됨", 지났으면 "운영 관측 오래됨", 서버 시각이 앞서면 "운영 상태 확인 불가"
+ * - 조회 성공: 신선도(operationsFreshness — 받은 뒤 화면 시계로 maxAgeMs, 서버·화면 시계 차이 5분까지 허용)가 신선이면 "서버 연결됨", 지났거나 받을 때 이미 5분 넘게 지난 관측이면
+ *   "운영 관측 오래됨", 서버 시각이 화면보다 5분 넘게 앞서면 "운영 상태 확인 불가"
  * - 첫 조회 중 "서버 연결 확인 중"
  * - 응답 없음은 네트워크 오류(fetch의 TypeError)만. 응답은 왔으나 형식이 틀린 경우(JSON 아님·필수 필드 없음)도 조회 실패로 본다
  * 실시간 판정 연결(decision-stream-hub)은 구독 커서가 필요해 이 줄의 근거로 쓰지 않는다(operations-ui.md "상태 줄").
@@ -473,7 +474,7 @@ export const OverviewTab = ({ collectHref }: { collectHref: string }) => {
     <TooltipProvider>
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        {/* 서버 연결 상태 + 최근 관측(룰 버전·모델 이름은 뺌). 판단: 운영 관측 조회 결과 + 관측 신선도(observedAt + maxAgeMs). */}
+        {/* 서버 연결 상태 + 최근 관측(룰 버전·모델 이름은 뺌). 판단: 운영 관측 조회 결과 + 관측 신선도(받은 시각 + maxAgeMs, 시계 차이 5분 허용). */}
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm" role="status" data-connection={connection.state}>
           <p className="flex min-w-0 items-center gap-2 rounded-full border bg-card px-3 py-1.5 shadow-xs">
             <StatusDot state={connection.state} />

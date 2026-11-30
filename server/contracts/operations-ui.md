@@ -33,7 +33,7 @@ Status: current
 - 단계 의미: Collector 수집 → 민감 필드 제거 → 관측 저장·ID 큐 등록 → Detector 조회·추론 → 판정 저장
 - 현재 출처: collector `lastProcessedAt` = 최신 `data_observations.persisted_at`; observationQueue `pendingCount`·`oldestWaitMs` = `detection_logs` pending 수·최장 대기; detector `pendingCount` = leased(처리 중) 수, `lastProcessedAt` = 최신 detector 계측 시각; judgmentStore `lastProcessedAt` = 최신 `decided_at`. `redaction`(별도 기록 없음)·모든 `state`(건강 판정 근거 없음)는 생략
 - 누락: — 확인 불가; 0 대기량은 실제 제공 시에만 0 표시
-- 신선도: 현재 시각 - observedAt > maxAgeMs 시 오래됨; 미래 관측은 확인 불가; 조회 실패·오래됨에 정상 배지 금지
+- 신선도(12/01 정정 — 서버·화면 시계 차이): `observedAt`은 서버(DB 시계)가 응답을 만든 시각이라 화면은 응답을 받은 화면 시각(`receivedAt`)부터 경과를 잰다 — 받은 뒤 `maxAgeMs`가 지나면 오래됨. 시계 차이 `observedAt − receivedAt`는 ±5분까지 정상(PC 시계는 서버와 몇 초~몇 분 어긋나는 것이 보통, 5분은 흔한 시계 어긋남 허용 기준). +5분보다 크면(서버가 크게 앞섬) 확인 불가, −5분보다 작으면(받을 때 이미 5분 넘게 지난 관측 — 캐시·재전송 응답이거나 화면 시계가 크게 빠름) 오래됨. 조회 실패·오래됨에 정상 배지 금지. 파이프라인이 멈춘 것은 `observedAt`이 아니라 단계별 `lastProcessedAt`(단계 흐름 위젯)으로 보인다
 - 이전값: 재조회 실패·오래됨 시 최근 관측 시각과 상태를 함께 보존
 - 실시간 연결: 운영 현황 화면은 판정 이벤트 연결(SSE)을 쓰지 않는다. 상태 줄의 `서버 연결됨`은 운영 관측 조회 성공 + 관측 신선도 뜻이며 Collector·큐·Detector가 건강하다는 증거가 아니다(아래 "상태 줄")
 
@@ -158,9 +158,9 @@ Status: current
 | 조건 | 문구 | 점 |
 |---|---|---|
 | 첫 조회 중 | `서버 연결 확인 중` | 회색 |
-| 조회 성공 · 신선 | `서버 연결됨` | 초록 + 맥박(`--animate-status-pulse`, 동작 줄이기면 멈춤) |
-| 조회 성공 · 오래됨 | `운영 관측 오래됨` | 노랑 |
-| 조회 성공 · 서버 시각이 앞섬 | `운영 상태 확인 불가` | 회색 |
+| 조회 성공 · 신선(받은 뒤 `maxAgeMs` 안, 시계 차이 ±5분 안) | `서버 연결됨` | 초록 + 맥박(`--animate-status-pulse`, 동작 줄이기면 멈춤) |
+| 조회 성공 · 오래됨(받은 뒤 `maxAgeMs` 지남, 또는 받을 때 이미 5분 넘게 지난 관측) | `운영 관측 오래됨` | 노랑 |
+| 조회 성공 · 서버 시각이 화면보다 5분 넘게 앞섬 | `운영 상태 확인 불가` | 회색 |
 | 조회 실패 · 응답 없음(네트워크 오류만) | `서버 연결 끊김`(원문 오류 문구를 보이지 않는다) | 빨강 |
 | 조회 실패 · 그 밖(서버 오류 응답 503 등, 응답 형식 오류) | `운영 관측 조회 실패` | 빨강 |
 

@@ -13,6 +13,8 @@ export type OperationStage = {
 export type OperationsOverview = {
   observedAt: string;
   maxAgeMs: number;
+  /** 화면이 응답을 받은 시각(화면 시계 ms, readOperationsOverview가 붙임). 신선도는 이 시각부터 잰다(서버·화면 시계 차이와 무관). */
+  receivedAt?: number;
   stages: Partial<Record<OperationStageId, OperationStage>>;
   activeConfigurationVersion?: string;
   endToEndLatencyMs?: number;
@@ -108,15 +110,36 @@ const parseOperationalState = (value: Record<string, unknown>): OperationalState
   }
   return result;
 };
+/**
+ * 서버·화면 시계 차이 허용 폭(5분). PC 시계는 서버와 몇 초~몇 분 어긋나는 것이 보통이라(시간 동기화 주기 사이 드리프트) 그만큼은 정상으로 본다.
+ * 5분은 시계 어긋남을 오류로 보는 흔한 기준(Kerberos 기본 허용 폭)과 같고, 그보다 크면 화면 시계를 믿을 수 없어 판단하지 않는다.
+ */
+export const CLOCK_SKEW_TOLERANCE_MS = 5 * 60_000;
+/**
+ * 운영 관측 신선도(operations-ui.md "상태 줄"). `observedAt`은 서버(DB 시계)가 응답을 만든 시각이다.
+ * - 받은 시각(receivedAt)이 있으면: 신선도 = 화면 시계로 잰 받은 뒤 경과(maxAgeMs 넘으면 오래됨) — 두 시계의 차이가 끼지 않는다.
+ *   시계 차이(observedAt − receivedAt)가 +허용 폭보다 크면(서버가 크게 앞섬) 확인 불가, −허용 폭보다 작으면(받을 때 이미 허용 폭 넘게 지난 관측 —
+ *   캐시·재전송된 응답이거나 화면 시계가 크게 빠름) 오래됨
+ * - 받은 시각이 없으면(직접 만든 값): observedAt 기준 경과, 허용 폭 안에서 앞선 것은 신선
+ */
 export const operationsFreshness = (data: OperationsOverview | undefined, now = Date.now()) => {
   if (!data) return "unknown";
-  const age = now - Date.parse(data.observedAt);
-  return age < 0 ? "unknown" : age > data.maxAgeMs ? "stale" : "fresh";
+  const observed = Date.parse(data.observedAt);
+  if (data.receivedAt === undefined) {
+    const age = now - observed;
+    return age < -CLOCK_SKEW_TOLERANCE_MS ? "unknown" : age > data.maxAgeMs ? "stale" : "fresh";
+  }
+  const skew = observed - data.receivedAt;
+  if (skew > CLOCK_SKEW_TOLERANCE_MS) return "unknown";
+  if (skew < -CLOCK_SKEW_TOLERANCE_MS) return "stale";
+  return now - data.receivedAt > data.maxAgeMs ? "stale" : "fresh";
 };
+/** 신선 → 오래됨으로 바뀌는 화면 시각(다시 그릴 때). 받은 시각이 있으면 receivedAt + maxAgeMs, 없으면 observedAt + maxAgeMs. */
+export const operationsFreshUntil = (data: OperationsOverview) => (data.receivedAt ?? Date.parse(data.observedAt)) + data.maxAgeMs;
 export const readOperationsOverview = async (signal?: AbortSignal) => {
   const token = getStoredToken();
   const value = await httpClient.get<unknown>("/api/operations/overview", { signal });
   if (signal?.aborted || token !== getStoredToken()) throw new DOMException("Session changed", "AbortError");
-  return parseOperationsOverview(value);
+  return { ...parseOperationsOverview(value), receivedAt: Date.now() };
 };
 export const operationsReadUnavailable = (error: unknown) => error instanceof HttpError && [404, 503].includes(error.status);

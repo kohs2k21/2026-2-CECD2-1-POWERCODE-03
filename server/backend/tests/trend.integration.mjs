@@ -293,7 +293,79 @@ try {
   assert.ok(Math.abs(trendEntry.elapsedP95Ms - 1500) < 1, `p95 ${trendEntry.elapsedP95Ms}`);
   assert.equal((await ok(`/api/analysis/decisions/${D.normal}/trend`)).trendModelActive, true, 'active trend model');
 
-  console.log('trend API integration passed: list, detail, decision link, notifications (job + trend read rows), method status with an active trend model, API role');
+  // 8) 실시간(SSE, API 역할로 띄운 서버): 화면과 같은 include=interims,trend로 1회 연결 → 연결 뒤 연 구간 1개가 `event: trend` 1건으로 오고,
+  //    겹쳐 읽기(60초)로 다시 읽혀도 같은 구간은 다시 오지 않으며, 연결은 오류로 끊기지 않는다(구간 읽기 SQL이 실패하면 스트림이 끝난다).
+  const { rows: [{ seq }] } = await pool.query('SELECT coalesce(max(id),0)::text AS seq FROM run_decision_events');
+  const controller = new AbortController();
+  const stream = await fetch(`${base}/api/pipeline/events?include=interims,trend`, { headers: { Authorization: `Bearer ${user}`, 'Last-Event-ID': seq },
+    signal: controller.signal });
+  assert.equal(stream.status, 200);
+  const reader = stream.body.getReader();
+  const decoder = new TextDecoder();
+  let streamText = '';
+  let ended = false;
+  let pendingRead = null;
+  const pump = async (until, ms) => {
+    const deadline = Date.now() + ms;
+    while (!ended && !until() && Date.now() < deadline) {
+      pendingRead ??= reader.read();
+      const chunk = await Promise.race([pendingRead, new Promise((resolve) => setTimeout(() => resolve(null), Math.max(1, deadline - Date.now())))]);
+      if (chunk === null) break;
+      pendingRead = null;
+      if (chunk.done) { ended = true; break; }
+      streamText += decoder.decode(chunk.value, { stream: true });
+    }
+  };
+  const trendFrames = () => streamText.split('\n\n').filter((frame) => frame.startsWith('event: trend\n'))
+    .map((frame) => JSON.parse(frame.slice(frame.indexOf('data: ') + 'data: '.length)));
+  try {
+    await pump(() => streamText.includes(': keepalive'), 5000);
+    assert.ok(streamText.includes(': keepalive') && !ended, `connected: ${streamText.slice(0, 200)}`);
+    assert.equal(trendFrames().length, 0, 'episodes opened before the connection are not sent');
+    const { rows: [fresh] } = await pool.query(`INSERT INTO run_trend_episodes(source_id,adapter_type,process_id,method_id,model_version_id,lookback_minutes,
+        first_tick_at,last_anomalous_tick_at,status,anomalous_ticks,max_score)
+      VALUES($1,'SSE','P30','ml:trend-iforest',$2,$3,$4,$4,'open',1,0.8) RETURNING id::text AS id,
+        to_char(opened_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "openedAt"`, [sourceId, trendVersion, W, tick(90)]);
+    await pump(() => trendFrames().length >= 1, 8000);
+    assert.deepEqual(trendFrames(), [{ episodeId: fresh.id, sourceId, adapterType: 'SSE', processId: 'P30', openedAt: fresh.openedAt }]);
+    // 구간 읽기는 1초에 한 번: 3초 더 읽어 겹쳐 읽기 범위 안에서 두세 번 다시 읽힌 뒤에도 1건.
+    await pump(() => false, 3000);
+    assert.equal(trendFrames().length, 1, 'the same episode is not sent again');
+    assert.equal(ended, false, 'the stream stays open');
+  } finally {
+    controller.abort();
+    await reader.cancel().catch(() => {});
+  }
+
+  // 9) 구간 상세 tick 범위의 경계(키 FILE·P20): X = 닫힌 구간(이상 tick 60, closed_at = 63분 20초 — 마지막 이상 + 11분보다 이르다),
+  //    Y = 그 뒤 같은 키·같은 버전으로 다시 연 구간(첫 이상 tick 63). tick 62는 다른 모델 버전.
+  //    X = [60, least(71, 63)] 중 같은 버전·Y에 붙지 않은 tick = 60·61. Y = [63, 마지막 판정 tick] = 63·64.
+  const otherVersion = id();
+  await pool.query(`INSERT INTO ml_config_versions(id,source_id,configuration_spec,explanation_spec,content_hash,created_by_actor_id,created_at)
+    VALUES($1,$2,'{}','{}',$3,'trend-fixture',clock_timestamp())`, [otherVersion, sourceId, sha(otherVersion)]);
+  const { rows: [{ rev }] } = await pool.query('SELECT max(revision) AS rev FROM ops_active_model_set_revisions');
+  const edgeEpisode = async ({ first, status, closedAt = null }) => (await pool.query(`INSERT INTO run_trend_episodes(source_id,adapter_type,process_id,method_id,
+      model_version_id,lookback_minutes,opened_at,first_tick_at,last_anomalous_tick_at,status,closed_at,anomalous_ticks,max_score)
+    VALUES($1,'FILE','P20','ml:trend-iforest',$2,$3,$4,$5,$5,$6,$7,1,0.7) RETURNING id::text AS id`,
+  [sourceId, trendVersion, W, new Date(tick(first).getTime() + 125_000), tick(first), status, closedAt])).rows[0].id;
+  const edgeDecide = (minutes, { version = trendVersion, episode = null }) => pool.query(`INSERT INTO run_trend_decisions(source_id,adapter_type,process_id,tick_at,
+      lookback_minutes,method_id,model_version_id,frame,active_model_set_revision,status,anomalous,code,score,threshold,direction,episode_id,evidence,decided_at)
+    VALUES($1,'FILE','P20',$2,$3,'ml:trend-iforest',$4,'trend',$5,'succeeded',$6,$7,$8,0.58,'higher_is_anomaly',$9,$10::jsonb,$11)`,
+  [sourceId, tick(minutes), W, version, rev, episode !== null, episode !== null ? 'ML_TREND_IFOREST' : null, episode !== null ? 0.7 : 0.3, episode,
+    JSON.stringify(evidence(minutes)), new Date(tick(minutes).getTime() + 121_500)]);
+  const X = await edgeEpisode({ first: 60, status: 'closed', closedAt: new Date(tick(63).getTime() + 20_000) });
+  await edgeDecide(60, { episode: X });
+  await edgeDecide(61, {});
+  await edgeDecide(62, { version: otherVersion });
+  const Y = await edgeEpisode({ first: 63, status: 'open' });
+  await edgeDecide(63, { episode: Y });
+  await edgeDecide(64, {});
+  const ticksOf = async (episodeId) => (await ok(`/api/analysis/trend-episodes/${episodeId}`)).ticks.map((t) => [t.tickAt, t.episodeId]);
+  assert.deepEqual(await ticksOf(X), [[micros(60), X], [micros(61), null]],
+    'closed early: ends at the closed_at minute, other model version and the next episode\'s tick are left out');
+  assert.deepEqual(await ticksOf(Y), [[micros(63), Y], [micros(64), null]], 'open: from its first tick to the last decision tick of the key');
+
+  console.log('trend API integration passed: list, detail (range edges), decision link, notifications (job + trend read rows), method status with an active trend model, SSE trend events, API role');
 } finally {
   child?.kill();
   await pool.end();

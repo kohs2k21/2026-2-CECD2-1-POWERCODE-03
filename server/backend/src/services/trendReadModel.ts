@@ -139,7 +139,8 @@ export function trendSeries(ticks: { tickAt: string; evidence: Record<string, un
 /**
  * 구간 상세 tick 범위의 끝(포함). 닫힌 구간 = least(last_anomalous_tick_at + 11분, closed_at의 분 경계) — 마지막 이상 tick 뒤 틈 10분(EPISODE_GAP_MINUTES)을
  * 넘긴 첫 tick(+11분)에서 닫히므로 그 tick까지가 구간의 판정이다(trend-decision.md 구간 규칙). 진행 중 구간 = NULL(그 키의 마지막 판정 tick까지 — 같은 키에
- * 열린 구간은 하나뿐이라 first_tick_at 뒤 판정은 모두 이 구간 몫). 따라잡기(8절 (a))로 +11분 tick이 다음 구간을 연 T일 수 있어, 다른 구간에 붙은 tick은 뺀다.
+ * 열린 구간은 하나뿐이라 first_tick_at 뒤 판정은 모두 이 구간 몫). 다른 구간에 붙은 tick은 뺀다: 모델 불일치·활성 모델 없음 회차가 열린 구간을
+ * 모두 닫은 뒤(8절 (b), closed_at이 마지막 이상 + 11분보다 이를 수 있음) 같은 버전이 다시 돌아 같은 키에 새 구간을 열면, 그 이상 tick이 앞 구간 범위 안에 들 수 있다.
  */
 const EPISODE_TICK_END = (alias: string) => `CASE WHEN ${alias}.status='closed' THEN least(${alias}.last_anomalous_tick_at+interval '11 minutes',
   date_trunc('minute',${alias}.closed_at,'UTC')) END`;

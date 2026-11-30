@@ -1,5 +1,5 @@
 Created: 2026-10-12T02:06:03+09:00
-Updated: 2026-11-30T21:07:38+09:00
+Updated: 2026-11-30T21:18:01+09:00
 Author: contracts_page_reviewer
 Status: current
 
@@ -400,6 +400,7 @@ SELECT r.rolname,
 - 잠금: 생성 동안 `run_trend_decisions`에 SHARE. 읽기는 막지 않고 Detector 시계열 tick 트랜잭션의 판정 INSERT는 기다렸다 진행된다(거부되지 않음). 열린 tick 트랜잭션이 있으면 생성이 먼저 그 COMMIT을 기다린다. 시간은 표 크기에 비례(작성 시점 운영 행 0). 표가 커져 쓰기를 몇 초도 기다리게 할 수 없으면 그때 `CONCURRENTLY`로 다시 본다
 - 배포 순서: 035 → 036. 이전·현재 Detector·API 모두 036 전후로 그대로 동작(색인만 추가)
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 뒤에 036 한 줄. `erd-v03.mjs`는 migration 폴더를 읽어 번호 순서로 적용하므로 변경 없음
+- 시험(2026-11-30, 1회): 버리는 PostgreSQL 17.11 컨테이너(네트워크 없음·tmpfs)에서 `prepare-runtime-db.py` 순서로 001~036(38개)을 `psql -v ON_ERROR_STOP=1 -f`로 적용·역할 스크립트 적용, 색인 정의 `(model_version_id, decided_at)` btree·`indisvalid` 참, 036 재실행 42P07 거절(색인 수 그대로 4개). 같은 컨테이너에 worker 이미지로 `worker/tests/integration_trend_decision.py` 1회 통과(판정 76행), 그 DB에서 모델 버전 + 최근 1시간 상태별 집계가 이 색인 Index Scan(순차 탐색을 끈 계획 확인 — 행이 적어 실제 비용 비교는 아님)
 
 ## 큐와 소유권
 

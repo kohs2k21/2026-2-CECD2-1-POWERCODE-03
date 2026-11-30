@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { SectionCard } from "@/components/layout/SectionCard";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -24,10 +24,15 @@ export const changeText = (change: ActiveChange) =>
 export const modelsText = (models: ActiveModel[]) => (models.length ? models.map((model) => label(model.configVersionId, model.displayName)).join(", ") : "모델 없음");
 
 /** 모델 교체 이력(활성 집합 리비전 이력, append-only). 한 리비전에 변경이 여러 개면 변경마다 한 줄. */
-export const ActiveHistoryCard = ({ history, methods }: { history: ReturnType<typeof useActiveHistory>; methods: CatalogMethod[] | undefined }) => {
+export const ActiveHistoryCard = ({ history, methods, action }: {
+  history: ReturnType<typeof useActiveHistory>;
+  methods: CatalogMethod[] | undefined;
+  /** 제목 줄 오른쪽 명령(운영 설정의 복원, 사용자 11/30). */
+  action?: ReactNode;
+}) => {
   const { first, items } = history;
   return (
-    <SectionCard id={detectionSections.operationsHistory.id} title={detectionSections.operationsHistory.label}>
+    <SectionCard id={detectionSections.operationsHistory.id} title={detectionSections.operationsHistory.label} action={action}>
       {first.isPending && <LoadingState>모델 교체 이력 조회 중…</LoadingState>}
       {first.isError && <ErrorState title={`모델 교체 이력 조회 실패 · ${errorCode(first.error)}`} onRetry={() => void first.refetch()} retryLabel="다시 조회" />}
       {first.data && items.length === 0 && <EmptyState>모델 교체 이력이 없습니다.</EmptyState>}

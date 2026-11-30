@@ -4,6 +4,8 @@ import { paths } from "@/app/routes";
 import { SectionCard } from "@/components/layout/SectionCard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
+import { cn } from "@/lib/utils";
 import { ErrorState, LoadingState } from "@/components/ui/feedback";
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { methodName, versionLabel } from "@/features/detection/models/VersionList";
@@ -83,12 +85,35 @@ const EmptySlotRow = ({ frame, name, methods }: { frame: ModelFrame; name: strin
   </TableRow>
 );
 
-const NameCell = ({ name, note }: { name: ReactNode; note: string }) => (
+/**
+ * 요약 상자 하나(사용자 11/30: 줄글 요약을 이름 + 값의 작은 둥근 상자로 나눔). 이름(작게·흐리게) 위, 값(섹션 제목 크기) 아래, 덧붙일 말은 그 아래 작게.
+ * 새 색·글자 크기 없이 기존 테두리·토큰만 쓴다.
+ */
+const SummaryBox = ({ name, value, note, wide = false, ...data }: { name: ReactNode; value: ReactNode; note?: ReactNode; wide?: boolean } & { [key: `data-${string}`]: string | boolean }) => (
+  <div className={cn("grid content-start gap-0.5 rounded-lg border px-3 py-2", wide && "col-span-2")} {...data}>
+    <dt className="text-xs text-muted-foreground">{name}</dt>
+    <dd className="text-section-title tabular-nums">{value}</dd>
+    {note && <dd className="text-xs text-muted-foreground">{note}</dd>}
+  </div>
+);
+
+/** 카드 안 구역(제목 줄 + 본문). 구역 사이는 구분선(Separator)으로 나눈다. */
+const Part = ({ title, action, children }: { title: string; action?: ReactNode; children?: ReactNode }) => (
+  <section className="grid gap-3" aria-label={title}>
+    <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
+      <h3 className="text-sm font-semibold">{title}</h3>
+      {action}
+    </div>
+    {children}
+  </section>
+);
+
+const NameCell =({ name, note }: { name: ReactNode; note: string }) => (
   <TableCell className="whitespace-normal"><span className="grid"><span>{name}</span><span className="text-xs text-muted-foreground">{note}</span></span></TableCell>
 );
 
 /** 운영 버전 상태(사용자 9.6 운영 버전 overview): 지금 운영 중인 룰·모델과 방법별 작동 상태. 판정 정책은 보이지 않는다. */
-export const OperationsOverview = ({ state, rules, fields, methods, frames, onRetire }: {
+export const OperationsOverview = ({ state, rules, fields, methods, frames, onRetire, replaceAction }: {
   state: OperationalState;
   rules: RuleSetState;
   fields: SoftRuleField[];
@@ -96,6 +121,8 @@ export const OperationsOverview = ({ state, rules, fields, methods, frames, onRe
   /** 카탈로그 틀 이름(`frames.<frame>.displayName`). */
   frames?: CatalogFrames;
   onRetire: (model: ActiveModel) => void;
+  /** `현재 운영 머신러닝 모델` 구역 제목 줄 오른쪽 명령(모델 교체, 사용자 11/30). */
+  replaceAction?: ReactNode;
 }) => {
   const location = useLocation();
   const [period, setPeriod] = useState<MethodPeriod>("1h");
@@ -125,72 +152,98 @@ export const OperationsOverview = ({ state, rules, fields, methods, frames, onRe
         </div>
       )}
     >
-      <div className="grid gap-1 text-sm" aria-label="운영 버전 요약">
-        <p>
-          <strong className="font-semibold">룰 버전 {rules.revision}</strong> · 마지막 변경 {stampText(rules.savedAt)} · {rules.savedBy.displayName} ·{" "}
-          <Link className="text-link underline-offset-2 hover:underline" to={paths.detectionRules}>룰 설정으로 이동</Link>
-        </p>
-        <p className="text-muted-foreground">
-          {HARD_TERM} {rules.counts.hardEnabled}/{rules.counts.hardTotal} 켜짐 · {SOFT_TERM} {rules.counts.softEnabled}/{rules.counts.softTotal} 켜짐 · 운영 {ML_TERM} {models.length}개
-          {report ? ` · ${label} 판정 ${numberText(report.decisionCount)}건` : ""}
-          {report && report.legacyDecisionCount > 0 ? ` · 옛 형식 판정 ${numberText(report.legacyDecisionCount)}건은 방법별 집계 밖` : ""}
-        </p>
-      </div>
+      {/* 4칸(휴대폰 폭 2칸): 덧붙임이 긴 룰 버전·판정 없이 실패는 2칸 — 1줄 = 룰 버전·이상 규칙·이상 징후 규칙, 2줄 = 운영 모델·판정·판정 없이 실패 */}
+      <dl className="grid grid-cols-2 gap-2 md:grid-cols-4" aria-label="운영 버전 요약">
+        <SummaryBox
+          wide
+          data-summary="rule-version"
+          name="룰 버전"
+          value={rules.revision}
+          note={<>마지막 변경 {stampText(rules.savedAt)} · {rules.savedBy.displayName} · <Link className="text-link underline-offset-2 hover:underline" to={paths.detectionRules}>룰 설정으로 이동</Link></>}
+        />
+        <SummaryBox data-summary="hard" name={HARD_TERM} value={`${rules.counts.hardEnabled}/${rules.counts.hardTotal} 켜짐`} />
+        <SummaryBox data-summary="soft" name={SOFT_TERM} value={`${rules.counts.softEnabled}/${rules.counts.softTotal} 켜짐`} />
+        <SummaryBox data-summary="models" name={`운영 ${ML_TERM}`} value={`${models.length}개`} />
+        {report && (
+          <SummaryBox
+            data-summary="decisions"
+            name={`${label} 판정`}
+            value={`${numberText(report.decisionCount)}건`}
+            note={report.legacyDecisionCount > 0 ? `옛 형식 판정 ${numberText(report.legacyDecisionCount)}건은 방법별 집계 밖` : undefined}
+          />
+        )}
+        {report && (
+          <SummaryBox
+            wide
+            data-no-verdict
+            name="판정 없이 실패"
+            value={`${numberText(report.failedWithoutDecision.count)}건`}
+            note={`${label} · ${noVerdictText(report.failedWithoutDecision.byCode)} · 방법별 집계와 별도`}
+          />
+        )}
+      </dl>
       {status.isPending && <LoadingState>작동 상태 조회 중…</LoadingState>}
       {status.isError && <ErrorState title={`작동 상태 조회 실패 · ${errorCode(status.error)}`} onRetry={() => void status.refetch()} retryLabel="다시 조회" />}
       {report && (
         <>
-          <p className="text-sm" data-no-verdict>
-            <strong className="font-semibold">판정 없이 실패 {numberText(report.failedWithoutDecision.count)}건</strong> · {label} · {noVerdictText(report.failedWithoutDecision.byCode)} · 방법별 집계와 별도
-          </p>
-          <h3 className="text-sm font-semibold">현재 운영 룰</h3>
-          <div className="overflow-x-auto">
-            <Table aria-label="룰 작동 상태">
-              <TableCaption>켜진 규칙만 · {label}</TableCaption>
-              <TableHeader><TableRow>{["규칙", "대분류", ...STAT_HEAD].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
-              <TableBody>
-                {rows.map((row) => (
-                  <TableRow key={row.methodId} data-method={row.methodId}>
-                    <NameCell name={row.name} note={row.condition} />
-                    <TableCell>{row.category}</TableCell>
-                    <StatCells method={statOf(row.methodId)} report={report} now={now} />
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-          <h3 className="text-sm font-semibold">현재 운영 {ML_TERM}</h3>
-          <div className="overflow-x-auto">
-            <Table aria-label="모델 작동 상태">
-              <TableCaption>{frameText.slotCaption} · {label}</TableCaption>
-              <TableHeader><TableRow>{[frameText.slotModel, "버전", ...STAT_HEAD, "운영"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
-              <TableBody>
-                {slots.map(({ frame, models: inSlot }) => (inSlot.length ? inSlot.map((model) => {
-                  const stat = statOf(`ml:${model.modelKey}`, model.configVersionId);
-                  return (
-                    <TableRow key={model.configVersionId} data-method={`ml:${model.modelKey}`} data-frame={frame ?? "unknown"}>
-                      <TableHead scope="row" className="h-auto font-normal">
-                        <span className="grid gap-0.5">
-                          {frame ? <strong className="font-semibold">{frameName(frame, frames)}</strong> : <span className="text-muted-foreground">{methods ? frameText.unknownFrame : DASH}</span>}
-                          <span>{methodName(methods, model.modelKey)}</span>
-                        </span>
-                      </TableHead>
-                      <NameCell
-                        name={<Link className="text-link underline-offset-2 hover:underline" to={paths.detectionModel(model.configVersionId)} state={{ returnTo: sectionReturnTo(location, detectionSections.operationsStatus) }}>{versionLabel({ id: model.configVersionId, displayName: model.displayName })}</Link>}
-                        note={`적용 ${stampText(stat?.enabledSince)}`}
-                      />
-                      <StatCells method={stat} report={report} now={now} />
-                      <TableCell><Button size="sm" variant="outline" onClick={() => onRetire(model)}>운영에서 제외</Button></TableCell>
+          <Separator />
+          <Part title="현재 운영 룰">
+            <div className="overflow-x-auto">
+              <Table aria-label="룰 작동 상태">
+                <TableCaption>켜진 규칙만 · {label}</TableCaption>
+                <TableHeader><TableRow>{["규칙", "대분류", ...STAT_HEAD].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+                <TableBody>
+                  {rows.map((row) => (
+                    <TableRow key={row.methodId} data-method={row.methodId}>
+                      <NameCell name={row.name} note={row.condition} />
+                      <TableCell>{row.category}</TableCell>
+                      <StatCells method={statOf(row.methodId)} report={report} now={now} />
                     </TableRow>
-                  );
-                }) : frame ? [<EmptySlotRow key={frame} frame={frame} name={frameName(frame, frames)} methods={methodsOfFrame(methods, frame)} />] : []))}
-              </TableBody>
-            </Table>
-          </div>
-          {!models.length && <p className="text-sm text-muted-foreground" data-no-model>운영 중인 {ML_TERM}이 없습니다. 룰만으로 판정합니다.</p>}
-          <p className="text-xs text-muted-foreground">{criteriaText(report.firstRunWaitMs)} · 판단하지 않은 경우(예: 종료 시각 없음)는 성공으로 셉니다</p>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </Part>
         </>
       )}
+      <Separator />
+      {/* 모델 교체 명령은 작동 상태 조회와 상관없이 늘 이 구역 제목 줄에 있다(조회 중·실패여도 누를 수 있던 이전 동작 유지). */}
+      <Part title={`현재 운영 ${ML_TERM}`} action={replaceAction}>
+        {report && (
+          <>
+            <div className="overflow-x-auto">
+              <Table aria-label="모델 작동 상태">
+                <TableCaption>{frameText.slotCaption} · {label}</TableCaption>
+                <TableHeader><TableRow>{[frameText.slotModel, "버전", ...STAT_HEAD, "운영"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow></TableHeader>
+                <TableBody>
+                  {slots.map(({ frame, models: inSlot }) => (inSlot.length ? inSlot.map((model) => {
+                    const stat = statOf(`ml:${model.modelKey}`, model.configVersionId);
+                    return (
+                      <TableRow key={model.configVersionId} data-method={`ml:${model.modelKey}`} data-frame={frame ?? "unknown"}>
+                        <TableHead scope="row" className="h-auto font-normal">
+                          <span className="grid gap-0.5">
+                            {frame ? <strong className="font-semibold">{frameName(frame, frames)}</strong> : <span className="text-muted-foreground">{methods ? frameText.unknownFrame : DASH}</span>}
+                            <span>{methodName(methods, model.modelKey)}</span>
+                          </span>
+                        </TableHead>
+                        <NameCell
+                          name={<Link className="text-link underline-offset-2 hover:underline" to={paths.detectionModel(model.configVersionId)} state={{ returnTo: sectionReturnTo(location, detectionSections.operationsStatus) }}>{versionLabel({ id: model.configVersionId, displayName: model.displayName })}</Link>}
+                          note={`적용 ${stampText(stat?.enabledSince)}`}
+                        />
+                        <StatCells method={stat} report={report} now={now} />
+                        <TableCell><Button size="sm" variant="outline" onClick={() => onRetire(model)}>운영에서 제외</Button></TableCell>
+                      </TableRow>
+                    );
+                  }) : frame ? [<EmptySlotRow key={frame} frame={frame} name={frameName(frame, frames)} methods={methodsOfFrame(methods, frame)} />] : []))}
+                </TableBody>
+              </Table>
+            </div>
+            {!models.length && <p className="text-sm text-muted-foreground" data-no-model>운영 중인 {ML_TERM}이 없습니다. 룰만으로 판정합니다.</p>}
+            {/* 상태 기준 설명: 두 표의 상태 열에 공통이라 마지막 표 바로 아래에 작게. */}
+            <p className="text-xs text-muted-foreground" data-status-criteria>{criteriaText(report.firstRunWaitMs)} · 판단하지 않은 경우(예: 종료 시각 없음)는 성공으로 셉니다</p>
+          </>
+        )}
+      </Part>
     </SectionCard>
   );
 };

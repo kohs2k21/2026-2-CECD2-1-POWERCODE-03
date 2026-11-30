@@ -16,6 +16,8 @@ const buttonVariants = cva([
         outline:
           "border bg-card shadow-xs hover:bg-accent hover:text-accent-foreground aria-[current=page]:bg-accent",
         secondary: "bg-secondary text-secondary-foreground shadow-xs hover:bg-secondary/80",
+        // info 패널(Alert info) 안 주 명령(사용자 11/30, 모델 교체 추천의 수락하고 교체): 기존 info-text 바탕 + 흰 글씨(대비 5.77:1, hover 90% 4.85:1).
+        info: "bg-info-text text-primary-foreground shadow-xs hover:bg-info-text/90 focus-visible:border-info-text focus-visible:ring-info-text/40",
         ghost: "hover:bg-accent hover:text-accent-foreground aria-[current=page]:bg-accent",
         link: "text-primary underline-offset-4 hover:underline",
       },

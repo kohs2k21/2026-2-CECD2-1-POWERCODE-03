@@ -192,7 +192,22 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   routes = baseRoutes();
   const app = await mount("/detection/operations", { up: false });
   await wait(() => app.row("ml:iforest").includes("1,440 ms"), "model row");
-  assert.ok(app.shown().includes("룰 버전 13"));
+  // 맨 위 요약은 이름 + 값 상자(사용자 11/30): 상자마다 [이름, 값, 덧붙임].
+  const summary = (key) => {
+    const box = app.renderer.root.findAll((node) => node.type === "div" && (node.props["data-summary"] === key || (key === "no-verdict" && node.props["data-no-verdict"])))[0];
+    return box ? box.findAll((node) => node.type === "dt" || node.type === "dd").map((node) => text(node.children)) : null;
+  };
+  assert.deepEqual(summary("rule-version").slice(0, 2), ["룰 버전", "13"]);
+  assert.ok(summary("rule-version")[2].startsWith("마지막 변경") && summary("rule-version")[2].endsWith("룰 설정으로 이동"), summary("rule-version")[2]);
+  assert.deepEqual(summary("models"), ["운영 머신러닝 모델", "1개"]);
+  assert.equal(summary("decisions")[0], "최근 1시간 판정");
+  assert.match(summary("decisions")[1], /^[0-9,]+건$/);
+  // 맨 위 "운영 + 모델 교체·복원" 줄은 없다: 모델 교체는 현재 운영 머신러닝 모델 구역 제목 줄, 복원은 모델 교체 이력 카드 제목 줄(사용자 11/30).
+  assert.ok(!app.renderer.root.findAll((node) => node.type === "h2").some((node) => text(node.children) === "운영"), "no top title row");
+  const mlPart = app.renderer.root.findAll((node) => node.type === "section" && node.props["aria-label"] === "현재 운영 머신러닝 모델")[0];
+  assert.ok(mlPart.findAll((node) => node.type === "a" && node.props.href === "/detection/operations/replace" && text(node.children) === "모델 교체").length === 1, "replace sits in the model part");
+  const historyCard = app.renderer.root.findAll((node) => node.type === "div" && node.props.id === "operations-history")[0];
+  assert.ok(historyCard.findAll((node) => node.type === "button" && text(node.children) === "복원").length === 1, "restore sits on the history card");
   assert.deepEqual(tocSections(app, "operations"), [["operations-status", "운영 버전 상태"], ["operations-history", "모델 교체 이력"], ["operations-jobs", "작업"]], "TOC targets carry the area titles");
   assert.ok(app.row("hard:process-status").startsWith("상태가 S가 아님") && app.row("hard:process-status").includes("정상"));
   assert.ok(app.row("hard:negative-duration").includes("주의") && app.row("hard:negative-duration").includes("입력 형식 오류 6"));
@@ -207,7 +222,7 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   assert.ok(app.renderer.root.findAll((node) => node.type === "th").some((node) => text(node.children) === "자리 · 모델"));
   assert.ok(app.shown().includes("틀마다 1개 운영 · 같은 틀이면 교체, 빈 틀이면 추가"));
   assert.ok(!app.shown().includes("모델 종류마다 운영 버전 1개"));
-  assert.ok(app.shown().includes("판정 없이 실패 4건 · 최근 1시간 · 작업 실패 1 · 룰 세트 읽기 실패 1 · operational_state_unavailable 2 · 방법별 집계와 별도"));
+  assert.deepEqual(summary("no-verdict"), ["판정 없이 실패", "4건", "최근 1시간 · 작업 실패 1 · 룰 세트 읽기 실패 1 · operational_state_unavailable 2 · 방법별 집계와 별도"]);
   assert.ok(app.shown().includes("2a91e6d7 · V3 → 4d2f7c10 · V4"));
   assert.ok(!/정책|deadlineMs|category-k-of-n/.test(app.shown()), "the detection policy is not shown");
   assert.ok(app.shown().includes("모델 교체 추천 미연결 · service_unavailable"), "production has no comparison sample");
@@ -294,6 +309,9 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   await pressDialog(app, "복원 요청");
   await wait(() => app.shown().includes("운영 모델 2a91e6d7 · V3로 전환됨 · 이후 판정부터 2a91e6d7 · V3 사용"), "restored");
   assert.deepEqual(posts("/api/active-models/restore").at(-1).body, { operation: "restore", expectedRevision: 7, targetRevision: 6, confirmRetire: true });
+  // 복원 결과 안내는 [복원]을 누른 모델 교체 이력 카드 바로 위(사용자 11/30): 운영 버전 상태 카드 뒤, 이력 카드 앞.
+  const order = app.renderer.root.findAll((node) => typeof node.type === "string" && (node.props["data-banner"] === "changed" || node.props.id === "operations-status" || node.props.id === "operations-history"));
+  assert.deepEqual(order.map((node) => node.props.id ?? node.props["data-banner"]), ["operations-status", "changed", "operations-history"], "restore result sits above the history card");
   await app.cleanup();
 }
 
@@ -453,6 +471,12 @@ assert.equal(activeSetErrorText("active_set_revision_conflict"), "active_set_rev
   await wait(() => shown.shown().includes("모델 교체 추천 4d2f7c10 · V4 → 7be19a34 · 실험 7 · 시스템 추천 · 자동 교체 안 함"), "recommend_replace shown");
   assert.ok(!shown.shown().includes("해당 없음") && !shown.shown().includes("EIF 계열"), "not_applicable element is not shown");
   assert.ok(shown.link("수락하고 교체"), "accept from the card");
+  // 화면 맨 위 알림 패널(사용자 11/30): info 바탕 + 아이콘, 첫 카드(운영 버전 상태)보다 앞, 카드 안에는 없다.
+  const marks = shown.renderer.root.findAll((node) => typeof node.type === "string" && (node.props["data-rec-state"] === "current" || node.props.id === "operations-status"));
+  assert.deepEqual(marks.map((node) => node.props.id ?? node.props["data-rec-state"]), ["current", "operations-status"], "the recommendation panel sits above the first card");
+  assert.ok(marks[0].props.className.includes("bg-info-soft") && marks[0].props["data-rec-panel"] === "", "panel look");
+  assert.ok(marks[0].findAll((node) => node.type === "a" && text(node.children) === "수락하고 교체")[0].props.className.includes("bg-info-text"), "accept button uses the info colour");
+  assert.equal(marks[1].findAll((node) => node.props?.["data-rec-state"]).length, 0, "not inside the status card");
   await shown.cleanup();
 
   // 같은 종류의 더 최근 결과가 근거 부족이면 그 앞 추천도 보이지 않는다(eif는 해당 없음).

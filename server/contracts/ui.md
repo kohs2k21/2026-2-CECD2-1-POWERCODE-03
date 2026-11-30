@@ -1,5 +1,5 @@
 Created: 2026-10-08T12:53:45+09:00
-Updated: 2026-11-28T21:00:00+09:00
+Updated: 2026-11-30T18:00:00+09:00
 Author: frontend_lead · Claude Code(#100)
 Status: current
 
@@ -12,9 +12,9 @@ Status: current
 - 화면 골격 부품(`frontend/src/components/layout/`): AppShell, ScreenTitle(`PageHeader.tsx`), SectionCard, SideNav(사이드바 한 벌), LinkTabs(URL 탭), DescriptionList, NavigationGuard. 주소 선택값 도구: `hooks/useUrlState.ts`(useUrlOption·useUrlStep)
 - 휴대폰 폭(사용자 11/21): 768px 미만 = Tailwind `max-md`. 배치는 `max-md:` 클래스로만 바꿔 PC(768px 이상) DOM·배치를 그대로 둔다. 동작이 달라지는 곳(첫 화면·알림 버튼)만 `hooks/useIsMobile.ts`(같은 기준 matchMedia, 없으면 PC). 휴대폰 범위는 알림 → 판정·사건 상세뿐(navigation.md 휴대폰 폭), `SectionCard` 좌우 안쪽 여백은 휴대폰에서 16px. 하단 시트·서랍은 쓰지 않는다
 - 공통 토큰: `frontend/src/lib/tokens.css` 한 벌 — 원천 값(`--ink`, `--canvas` 등 기존 별칭 이름) → shadcn 의미 변수(`--background`, `--primary`, `--muted-foreground` 등) → Tailwind `@theme`(예: `bg-primary`, `text-muted-foreground`, `bg-warning-soft`, `text-page-title`). 새 색·크기는 이 파일에만 추가
-- 화면 제목(사용자 11/03, 설정은 11/05): 운영 현황·이상 분석·탐지 설정·설정은 보이는 제목 줄을 두지 않음(상단 메뉴·사이드바의 현재 표시로 위치 확인). 화면 낭독기·문서 구조용 `ScreenTitle`(sr-only h1)만 두고, 제목 줄 옆 명령은 본문 첫 영역(오른쪽 정렬 줄·첫 카드 머리)으로. 탐지 설정 하위 화면의 상단 뒤로가기 아이콘은 유지. 설정 › 사용자 환경의 `저장 미지원`은 첫 카드(로그인 계정) 제목 줄 오른쪽(`SectionCard` `action`, 본문 위 빈 줄 없음, 사용자 11/28). 사건 상세의 돌아가기(`← 사건 목록`·`← 알림으로`)도 첫 카드(사건 요약) 제목 줄 오른쪽(불러오는 중·실패면 본문 위 한 줄). 카드 제목 줄 오른쪽 명령은 설명 줄이 없으면 한 줄에 제목과 세로 가운데(최소 28px — 머리 높이는 이전과 같다)
+- 화면 제목(사용자 11/03, 설정은 11/05): 운영 현황·이상 분석·탐지 설정·설정은 보이는 제목 줄을 두지 않음(상단 메뉴·사이드바의 현재 표시로 위치 확인). 화면 낭독기·문서 구조용 `ScreenTitle`(sr-only h1)만 두고, 제목 줄 옆 명령은 본문 첫 영역(오른쪽 정렬 줄·첫 카드 머리)으로. 카드 밖에 명령만 있는 맨 위 줄은 두지 않고 명령은 그 기능이 다루는 카드·구역 제목 줄 오른쪽에 둔다(사용자 11/30, 운영 설정: `모델 교체` = 현재 운영 머신러닝 모델 구역, `복원` = 모델 교체 이력 카드, operations-ui.md). 한 카드 안의 여러 묶음은 구분선(`Separator`)으로 나누고, 요약 수치는 이름 + 값의 작은 둥근 테두리 상자로 보인다(운영 설정 운영 버전 상태). 늘 있는 영역이 아닌 제안(운영 설정 모델 교체 추천)은 카드가 아니라 화면 맨 위 알림 패널(`Alert` `info` = 옅은 info 바탕, 누를 것이 없으면 `muted`)로, 결과 안내(`Alert` 기본 + `적용됨` 배지 / `destructive`)와 모양이 다르다. 탐지 설정 하위 화면의 상단 뒤로가기 아이콘은 유지. 설정 › 사용자 환경의 `저장 미지원`은 첫 카드(로그인 계정) 제목 줄 오른쪽(`SectionCard` `action`, 본문 위 빈 줄 없음, 사용자 11/28). 사건 상세의 돌아가기(`← 사건 목록`·`← 알림으로`)도 첫 카드(사건 요약) 제목 줄 오른쪽(불러오는 중·실패면 본문 위 한 줄). 카드 제목 줄 오른쪽 명령은 설명 줄이 없으면 한 줄에 제목과 세로 가운데(최소 28px — 머리 높이는 이전과 같다)
 - 탐지 설정 타이포그래피: 이상 분석 기준; 사이드바 실폭 264px·메뉴 최소 높이 48px·사이드바 제목(`heading`)·그룹 제목 13px/600/18px 흐린 글자(`text-group`, 제목 있으면 제목 h2·그룹 h3, 없으면 그룹 h2)·메뉴 글자 14px/21px 500, 현재 항목 600(`text-menu` + 현재 `font-semibold`, URL 탭 같음)·페이지 제목 28px/600/36px(`text-page-title`)·로그인 화면 제목 22px/600/30px(`text-auth-title`, 375px 폭에서도 한 줄), 섹션 제목 15/22(`text-section-title`), 공통 Pretendard 상속
-- 버튼: `variant="default|outline|ghost|secondary|destructive|link"`, `size="default|sm|lg|icon|icon-sm"`; 기본 `type="button"`, 제출은 `type="submit"` 명시
+- 버튼: `variant="default|outline|ghost|secondary|destructive|link|info"`(`info` = info-text 바탕 흰 글씨, `Alert` `info` 패널 안 주 명령 전용, 사용자 11/30), `size="default|sm|lg|icon|icon-sm"`; 기본 `type="button"`, 제출은 `type="submit"` 명시
 - URL 탐색: `Button asChild` + React Router `Link`; URL 탭은 `LinkTabs`(로컬 Tabs ARIA 적용 금지). 화면 안 지역 탭만 `Tabs`
 - 선택 입력: 폼 입력은 `NativeSelect`(기본 키보드·모바일 동작), 목록 도구(정렬·페이지 크기)는 `Select`, 항목이 수십 개를 넘는 선택(예: 인터페이스)은 검색 선택 `Combobox`(검색 입력 + 목록, ↑↓·Enter·Esc)
 - 모달: `Modal`의 `isOpen/onOpenChange/title/description/size`; 확인창은 `Dialog`·`DialogContent`·`DialogTitle`·`DialogDescription` 조합. Radix 직접 import는 `components/ui/` 안에서만

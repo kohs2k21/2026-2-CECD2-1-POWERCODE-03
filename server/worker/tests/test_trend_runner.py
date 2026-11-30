@@ -204,7 +204,7 @@ class FakeStore:
         self._call("process_rows")
         self.reads.append((after, until))
         return iter(rows_as_tuples(sorted((r for r in self.source_rows if after < r["persisted_at"] <= until),
-                                          key=lambda r: r["persisted_at"])))
+                                          key=lambda r: (r["persisted_at"], r["revision_no"] or 0, str(r["id"])))))
 
     def earlier_revisions(self, execution, revision, after, until):
         self._call("earlier_revisions")

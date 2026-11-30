@@ -111,7 +111,8 @@ class TrendStore:
         return found[0][0] if found else None
 
     def process_rows(self, source_id: Any, after: datetime, until: datetime) -> Iterator[tuple]:
-        """원본의 PROCESS 관측 중 `after < persisted_at ≤ until`, 저장 시각 순. 필요한 열만 서버 쪽 커서로 나눠 받는다(한 번에 메모리에
+        """원본의 PROCESS 관측 중 `after < persisted_at ≤ until`, (persisted_at, revision_no, id) 순(같은 저장 시각이면 낮은 리비전
+        먼저 — 앞 리비전 조회가 이미 읽은 행만 되살리게). 필요한 열만 서버 쪽 커서로 나눠 받는다(한 번에 메모리에
         올리지 않음). 색인 `data_observations_source_persisted_idx`(source_id, persisted_at) 범위 + `data_processes` 기본 키 조회.
         튜플 = (관측 id, persisted_at, execution_id, revision_no, adapter_type, process_id, start_time_raw, end_time_raw, status)."""
         with self.conn.cursor(name="trend_process_rows") as cur:
@@ -122,7 +123,7 @@ class TrendStore:
                      FROM data_observations AS o
                      JOIN data_processes AS p ON p.observation_id = o.id
                     WHERE o.source_id = %s AND o.layer = 'P' AND o.persisted_at > %s AND o.persisted_at <= %s
-                    ORDER BY o.persisted_at""", (source_id, after, until))
+                    ORDER BY o.persisted_at, o.revision_no NULLS FIRST, o.id""", (source_id, after, until))
             yield from cur
 
     def earlier_revisions(self, execution_id: Any, revision: int, after: datetime, until: datetime) -> list[tuple]:

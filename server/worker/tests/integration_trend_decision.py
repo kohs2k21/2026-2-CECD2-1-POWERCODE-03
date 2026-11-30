@@ -133,16 +133,40 @@ def seed_observations(conn, source_id, now):
         observations.append((observation, source_id, execution, f"trend-live-{index}", item["persisted_at"]))
         processes.append((observation, item["process_id"], item["adapter_type"], item["status"], item["start_time_raw"],
                           item["end_time_raw"]))
+    # 리비전 2(키 A, 창 안 칸): 5초 뒤 저장 2건, 리비전 1과 같은 저장 시각 2건(읽는 순서 — 낮은 리비전 먼저), 칸 닫힘 뒤 저장(무시·지연) 1건.
+    # 칸을 옮기는 리비전은 넣지 않는다(닫힌 칸 불변 규칙과 공용 일괄 집계가 다른 경우 — 14절, 단위 시험이 따로 고정).
+    window_from, window_until = start + timedelta(minutes=10), start + timedelta(minutes=30)
+    picked = [index for index, item in enumerate(rows)
+              if item["adapter_type"] == KEYS[0][0] and window_from <= item["persisted_at"] <= window_until][:5]
+    revisions = 0
+    for shape, index in zip(("later", "later", "same", "same", "late"), picked):
+        item = rows[index]
+        begun, finished = datetime.fromisoformat(item["start_time_raw"]), datetime.fromisoformat(item["end_time_raw"])
+        if shape == "late":
+            persisted, finished_new = ta.bin_closes_at(ta.bin_of(finished)) + timedelta(seconds=30), finished
+        else:
+            finished_new = finished + timedelta(seconds=2)
+            persisted = item["persisted_at"] + (timedelta(seconds=5) if shape == "later" else timedelta(0))
+        assert ta.bin_of(finished_new) == ta.bin_of(finished) or shape != "late"
+        observation = uuid.uuid4()
+        observations.append((observation, source_id, executions[index][0], f"trend-live-{index}-r2", persisted, 2))
+        # 상태는 그대로(실패율을 바꾸면 키 A도 이상이 된다), 처리시간만 바꾼다
+        processes.append((observation, item["process_id"], item["adapter_type"], item["status"], item["start_time_raw"],
+                          finished_new.isoformat(timespec="milliseconds")))
+        revisions += 1
+    assert revisions == 5, revisions
+    observations = [entry if len(entry) == 6 else (*entry, 1) for entry in observations]
     with conn.cursor() as cur:
         cur.executemany("""INSERT INTO data_executions(id,source_id,layer,execution_key,key_parts,key_contract_version,first_observed_at)
                            VALUES (%s,%s,'P',%s,'{}'::jsonb,'test-v1',clock_timestamp())""", executions)
         cur.executemany("""INSERT INTO data_observations(id,source_id,layer,execution_id,revision_no,dedup_key,content_hash,
                                   persisted_at,clock_status,parsed_times,allowed_values,quality_flags,missing_fields)
-                           VALUES (%s,%s,'P',%s,1,%s,'h',%s,'unknown','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'[]'::jsonb)""", observations)
+                           VALUES (%s,%s,'P',%s,%s,%s,'h',%s,'unknown','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'[]'::jsonb)""",
+                        [(o, src, ex, rev, key, at) for o, src, ex, key, at, rev in observations])
         cur.executemany("""INSERT INTO data_processes(observation_id,process_id,adapter_type,status,start_time_raw,end_time_raw)
                            VALUES (%s,%s,%s,%s,%s,%s)""", processes)
     conn.commit()
-    return len(rows)
+    return len(observations), revisions
 
 
 def migration_files() -> list[str]:
@@ -192,14 +216,16 @@ def main():
             now = admin.execute("SELECT clock_timestamp()").fetchone()[0]
             admin.commit()
             source_id, version, threshold, activated = seed_model(admin, root, now)
-            count = seed_observations(admin, source_id, now)
-            print(f"seeded {count} PROCESS observations, threshold {threshold['value']}", flush=True)
+            count, revisions = seed_observations(admin, source_id, now)
+            print(f"seeded {count} PROCESS observations ({revisions} revision 2), threshold {threshold['value']}", flush=True)
             conn.execute("SET ROLE powercode_detector")
             conn.commit()
             runner = tr.TrendRunner(conn, root)
 
             reports = rounds(runner)
             made = sum(item.ticks for item in reports)
+            # 읽은 행 = 넣은 행(리비전 2 포함, 겹침 다시 읽기는 한 번만 셈)
+            assert sum(item.rows_read for item in reports) == count, (sum(item.rows_read for item in reports), count)
             first_tick = ta.bin_start(-(-int(activated.timestamp()) // 60))
             decisions = admin.execute(
                 """SELECT adapter_type, tick_at, status, cause, anomalous, score, threshold, episode_id, method_id, frame,
@@ -227,7 +253,7 @@ def main():
             assert all(row[14] == "ML_TREND_IFOREST" and row[7] is not None for row in anomalies)
             assert max(row[13] for row in decisions) <= 16384
             late = [row[12]["summary"]["lateRows"] for row in decisions if row[0] == "FILE" and row[12]["summary"]]
-            assert max(late) == 1, late
+            assert max(late) >= 1, late  # 정확한 값은 아래 창 전체 재계산 대조가 본다
             sample = scored[-1][12]
             assert set(sample) == {"schemaVersion", "window", "summary", "bins", "lastBin", "notReady", "features"}
             assert len(sample["bins"]["arrivals"]) == 15 and sample["window"]["watermarkAt"].endswith("Z")
@@ -265,7 +291,8 @@ def main():
                 row = stored[item.key[1]]
                 assert (item.status, item.anomalous, item.evidence["summary"]) == (row[2], row[4], row[12]["summary"])
             # 창 전체를 한 번에 다시 계산한 값(공용 aggregate_rows, watermarkAt 이하 저장 행)과 저장된 evidence가 같다
-            for when in (ticks[-1], ticks[len(ticks) // 2]):
+            checked_windows = 0
+            for when in ticks:  # 모든 tick(리비전 2가 든 창 포함)
                 tick = ta.bin_of(when)
                 watermark = ta.bin_closes_at(tick - 1)
                 raw = admin.execute(
@@ -285,12 +312,18 @@ def main():
                                 "completions": sum(v["completions"] for v in values),
                                 "lateRows": ta.late_rows(whole, key, tick - 15, tick, watermark), "coverageUnknownBins": 0}
                     assert row[12]["summary"] == expected, (row[12]["summary"], expected)
-                    assert row[12]["bins"]["arrivals"] == [v["arrivals"] for v in values]
-                    assert row[12]["bins"]["elapsedP95Ms"] == [v["elapsedP95Ms"] for v in values]
+                    names = ("arrivals", "completions", "elapsedMedianMs", "elapsedP95Ms", "failures", "failureRatio")
+                    assert row[12]["bins"] == ({name: [v[name] for v in values] for name in names}
+                                               if expected["arrivals"] + expected["completions"] else None)
                     if row[2] == "succeeded":
                         recomputed = ta.window_values(ta.KeySeries(counts), tick, 15).values
-                        assert row[12]["features"]["values"]["elapsed_p95_w"] == ta.round_evidence(recomputed["elapsed_p95_w"])
-                        assert row[12]["features"]["values"]["arrivals_w"] == ta.round_evidence(recomputed["arrivals_w"])
+                        stored_values = row[12]["features"]["values"]
+                        for name in ta.FEATURE_NAMES:
+                            assert stored_values[name] == ta.round_evidence(recomputed[name]), (name, tick)
+                    checked_windows += 1
+
+            assert checked_windows == 2 * len(ticks), checked_windows
+            print(f"whole-window recomputation matched stored evidence for {checked_windows} decisions", flush=True)
 
             # 다른 연결이 잠금을 쥐면 회차를 건너뛴다(쓰기 없음)
             other.execute("SELECT pg_advisory_xact_lock(81744, 0)")

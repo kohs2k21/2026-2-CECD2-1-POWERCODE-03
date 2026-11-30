@@ -14,16 +14,20 @@ START 분)의 **열린 칸 누적값**에 더하고 행 자체는 버린다. 칸
 
 리비전: 실행(`execution_id`)마다 유입·완료 각각 기한 안 최신 리비전 1개(공용 규칙). 리비전 1만 있는 실행은 상태를 두지 않고,
 리비전 2 이상 행이 오면 그 실행의 앞 리비전을 DB에서 한 번 읽어 앞 기여를 열린 칸에서 빼고 바꾼다(운영 자료는 실행당 리비전이
-거의 1개라 드묾).
+거의 1개라 드묾). 읽는 순서는 (persisted_at, revision_no, id)로 고정한다 — 그래서 앞 리비전 조회(revision_no < r,
+persisted_at ≤ 그 행)에 걸리는 행은 모두 이미 읽어 더한 행이다(저장 시각이 같아도 낮은 리비전이 먼저). 낮은 리비전이 나중에
+읽히면(저장 시각이 더 늦음) 무시한다. 없는 기여를 빼려 하면(방어) 빼지 않고 경고 로그를 남긴다.
 
-메모리 경계: 열린 칸의 누적값(키 × 열린 칸, 완료 처리시간 값 1개당 파이썬 float 약 32바이트) + 닫힌 칸 W(+5)분(처리시간 값 1개당
-numpy 8바이트 — 창 분위수를 정확히 내려면 값이 필요) + 겹침 읽기 id(최근 `READ_OVERLAP_SECONDS`초). 추정 바이트가
-`MEMORY_BUDGET_BYTES`를 넘으면 `TrendCapacityExceeded`(그 회차 실패, 상태 버림).
+메모리 경계: 열린 칸의 누적값(키 × 열린 칸, 완료 처리시간 값 1개당 파이썬 float 약 40바이트) + 닫힌 칸 W(+5)분(처리시간 값 1개당
+numpy 8바이트 — 창 분위수를 정확히 내려면 값이 필요) + 겹침 읽기 id(최근 `READ_OVERLAP_SECONDS`초) + 창 변수 계산의 일시 몫(가장
+큰 키의 창 값 × 2 — 창을 한 번 이어 붙이고 반쪽 분위수에 한 번 더 복사). 추정 바이트가 `MEMORY_BUDGET_BYTES`를 넘으면
+`TrendCapacityExceeded`(그 회차 실패, 상태 버림). 앞으로 판정할 어떤 tick의 창에도 들지 않는 칸만 가리키는 지연 행은 받을 때 버린다.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import logging
 import math
 from typing import Any, Iterable, Mapping
 
@@ -32,6 +36,7 @@ import numpy as np
 import trend_aggregation as ta
 
 Key = tuple[str, str, str]
+LOGGER = logging.getLogger(__name__)
 READ_OVERLAP_SECONDS = 10  # 앞 읽기 끝에서 이만큼 겹쳐 다시 읽는다(저장 시각을 받은 뒤 늦게 커밋된 행, id로 중복 제거)
 EARLY_MARGIN_SECONDS = 300  # 원천 시각이 저장 시각보다 이만큼 넘게 앞선(미래) 칸 기여는 버린다(시계 차이 허용 폭)
 MEMORY_BUDGET_BYTES = 1_500_000_000  # Detector 컨테이너 4GB 중 시계열 몫(행 판정 작업자 몫을 남김)
@@ -74,15 +79,21 @@ def _revision(value: Any) -> int:
     return int(value) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def quantile(values: np.ndarray, q: float) -> float | None:
-    """`trend_aggregation.quantile`과 같은 값: 같은 위치의 순서 통계량 2개를 고르고 같은 식으로 보간한다(정렬 없이 O(n))."""
+def quantile(values: np.ndarray, q: float, *, in_place: bool = False) -> float | None:
+    """`trend_aggregation.quantile`과 같은 값: 같은 위치의 순서 통계량 2개를 고르고 같은 식으로 보간한다(정렬 없이 O(n)).
+    `in_place=True`면 복사하지 않고 `values` 순서를 바꾼다(더 쓰지 않는 배열에만)."""
     count = len(values)
     if not count:
         return None
     position = (count - 1) * q
     low = math.floor(position)
     high = min(low + 1, count - 1)
-    picked = np.partition(values, (low, high)) if high != low else np.partition(values, low)
+    kth = (low, high) if high != low else low
+    if in_place:
+        values.partition(kth)
+        picked = values
+    else:
+        picked = np.partition(values, kth)
     first, second = float(picked[low]), float(picked[high])
     return float(first + (second - first) * (position - low))
 
@@ -132,8 +143,7 @@ class BinWindow:
         self._check_capacity()
 
     def _check_capacity(self) -> None:
-        estimate = (self.open_values * PENDING_VALUE_BYTES + self.closed_values * CLOSED_VALUE_BYTES
-                    + len(self.recent) * ID_BYTES)
+        estimate = self.memory_estimate()
         if estimate > self.memory_budget:
             raise TrendCapacityExceeded(f"trend_capacity_exceeded:{estimate}")
 
@@ -172,7 +182,9 @@ class BinWindow:
                 late_bins.append(index)
             elif index * 60 <= stamp + EARLY_MARGIN_SECONDS:
                 candidates.append((kind, index, payload))
-        if late_bins:
+        # 앞으로 판정할 tick(> 다음에 닫을 칸)의 창은 칸 finalized_through + 2 − keep부터다. 그보다 앞 칸만 가리키는 지연 행은
+        # 어느 tick의 lateRows에도 들지 않으므로(7절 — 창 안 칸에 속하는 행만 셈) 받을 때 버린다.
+        if late_bins and max(late_bins) >= self.finalized_through + 2 - self.keep:
             self.late.setdefault(key, []).append((tuple(sorted(set(late_bins))), stamp))
         execution, revision = row[2], _revision(row[3])
         if execution is None or (revision <= 1 and execution not in self.tracked):
@@ -217,9 +229,17 @@ class BinWindow:
                 return
             item = self.open[index][key] = _Open()
         if kind == "arrival":
+            if sign < 0 and item.arrivals <= 0:
+                LOGGER.warning("trend_bins_missing_contribution kind=arrival bin=%s", index)
+                return
             item.arrivals += sign
             return
         failed, elapsed = payload
+        if sign < 0 and (item.completions <= 0 or (failed and item.failures <= 0)
+                         or (elapsed is not None and elapsed not in item.elapsed)):
+            # 방어: 더하지 않은 기여를 빼려 함(읽기 순서가 계약과 다를 때). 빼지 않고 남긴다.
+            LOGGER.warning("trend_bins_missing_contribution kind=completion bin=%s", index)
+            return
         item.completions += sign
         item.failures += sign if failed else 0
         if elapsed is not None:
@@ -292,10 +312,12 @@ class BinWindow:
             raise ValueError("evidence_number_invalid")
         return item.values
 
-    def _elapsed(self, key: Key, first: int, until: int) -> np.ndarray:
+    def _elapsed_window(self, key: Key, first: int, middle: int, until: int) -> tuple[np.ndarray, int]:
+        """(창 [first, until) 처리시간을 칸 순서로 이은 새 배열, 앞쪽 [first, middle) 값 수)."""
         bins = self.closed.get(key, {})
         parts = [bins[index].elapsed for index in range(first, until) if index in bins and len(bins[index].elapsed)]
-        return np.concatenate(parts) if parts else EMPTY
+        split = sum(len(bins[index].elapsed) for index in range(first, middle) if index in bins)
+        return (np.concatenate(parts) if parts else EMPTY.copy()), split
 
     def window_values(self, key: Key, tick: int, lookback: int) -> dict[str, float | None]:
         """`trend_aggregation.window_values(KeySeries(칸), tick, lookback).values`와 같은 값."""
@@ -306,20 +328,24 @@ class BinWindow:
         arrivals = self.total(key, "arrivals", first, tick)
         completions = self.total(key, "completions", first, tick)
         failures = self.total(key, "failures", first, tick)
-        early, late = self._elapsed(key, first, middle), self._elapsed(key, middle, tick)
-        early_p50, late_p50 = quantile(early, 0.5), quantile(late, 0.5)
-        whole = np.concatenate((early, late)) if len(early) and len(late) else (early if len(early) else late)
+        # 창을 칸 순서로 한 번만 이어 붙이고 앞·뒤쪽은 그 배열의 view로 본다(반쪽 분위수가 복사 1번, 창 p95는 제자리)
+        whole, split = self._elapsed_window(key, first, middle, tick)
+        early_p50, late_p50 = quantile(whole[:split], 0.5), quantile(whole[split:], 0.5)
+        p95 = quantile(whole, 0.95, in_place=True)
         return {
             "arrivals_w": float(arrivals),
             "arrivals_5": float(self.total(key, "arrivals", tick - ta.SHORT_WINDOW_BINS, tick)),
             "backlog_w": math.log1p(arrivals) - math.log1p(completions),
             "fail_rate_w": failures / completions if completions else None,
-            "elapsed_p95_w": quantile(whole, 0.95),
+            "elapsed_p95_w": p95,
             "elapsed_shift": math.log1p(late_p50) - math.log1p(early_p50) if early_p50 is not None and late_p50 is not None else 0.0,
         }
 
     def memory_estimate(self) -> int:
-        return self.open_values * PENDING_VALUE_BYTES + self.closed_values * CLOSED_VALUE_BYTES + len(self.recent) * ID_BYTES
+        """열린 칸 값 + 닫힌 칸 값 + 겹침 id + 창 변수 계산의 일시 몫(가장 큰 키의 닫힌 값 × 2)."""
+        largest = max((sum(len(item.elapsed) for item in bins.values()) for bins in self.closed.values()), default=0)
+        return (self.open_values * PENDING_VALUE_BYTES + self.closed_values * CLOSED_VALUE_BYTES
+                + len(self.recent) * ID_BYTES + 2 * largest * CLOSED_VALUE_BYTES)
 
 
 def rows_as_tuples(rows: Iterable[Mapping[str, Any]]) -> list[tuple]:

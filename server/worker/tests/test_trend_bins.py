@@ -34,7 +34,7 @@ class Store:
 
     def process_rows(self, source, after, until):
         return iter(rows_as_tuples(sorted((r for r in self.rows if after < r["persisted_at"] <= until),
-                                          key=lambda r: r["persisted_at"])))
+                                          key=lambda r: (r["persisted_at"], r["revision_no"] or 0, str(r["id"])))))
 
     def earlier_revisions(self, execution, revision, after, until):
         return rows_as_tuples(sorted((r for r in self.rows if r["execution_id"] == execution and r["revision_no"] < revision
@@ -173,6 +173,70 @@ class EquivalenceTest(unittest.TestCase):
         window.advance(Store(rows), ta.bin_of(start))
         item = window.bin((SOURCE, *key), ta.bin_of(start))
         self.assertEqual((item.arrivals, item.completions, item.failures, list(item.elapsed)), (1, 1, 1, [9000.0]))
+
+    def test_same_persisted_revisions_in_either_input_order(self) -> None:
+        """리비전 1·2가 같은 저장 시각이면 읽는 순서(persisted_at, revision_no, id) 때문에 1이 먼저다. 입력 순서와 무관하게
+        공용 모듈과 같은 값이고 예외가 없다(앞 리비전 조회는 이미 더한 행만 되살림)."""
+        key = KEYS[0]
+        execution = uuid.uuid4()
+        start = START + timedelta(minutes=2, seconds=5)
+        persisted = start + timedelta(seconds=10)
+        other = make_row(key, start, start + timedelta(seconds=4), persisted - timedelta(seconds=1))
+        first = make_row(key, start, start + timedelta(seconds=1), persisted, execution=execution)
+        second = make_row(key, start, start + timedelta(seconds=2), persisted, execution=execution, revision=2)
+        full, index = (SOURCE, *key), ta.bin_of(start)
+        expected = batch([other, first, second], ta.bin_closes_at(index)).bins[full][index]
+        self.assertEqual((expected.arrivals, expected.completions, expected.elapsed_ms), (2, 2, [2000.0, 4000.0]))
+        for rows in ([other, first, second], [other, second, first], [second, first]):
+            window = BinWindow(SOURCE, ta.TIMEZONE, 15, ta.bin_of(START))
+            window.advance(Store(rows), index)
+            self.assertTrue(same_bin(window.bin(full, index), batch(rows, ta.bin_closes_at(index)).bins[full][index]))
+
+    def test_lower_revision_read_later_is_ignored(self) -> None:
+        key = KEYS[1]
+        execution = uuid.uuid4()
+        start = START + timedelta(minutes=2, seconds=5)
+        rows = [make_row(key, start, start + timedelta(seconds=1), start + timedelta(seconds=20), execution=execution),
+                make_row(key, start, start + timedelta(seconds=7), start + timedelta(seconds=10), execution=execution,
+                         revision=2)]
+        window = BinWindow(SOURCE, ta.TIMEZONE, 15, ta.bin_of(START))
+        window.advance(Store(rows), ta.bin_of(start))
+        item = window.bin((SOURCE, *key), ta.bin_of(start))
+        self.assertEqual((item.arrivals, item.completions, list(item.elapsed)), (1, 1, [7000.0]))
+        self.assertTrue(same_bin(item, batch(rows, ta.bin_closes_at(ta.bin_of(start))).bins[(SOURCE, *key)][ta.bin_of(start)]))
+
+    def test_removing_missing_contribution_is_ignored_with_warning(self) -> None:
+        window = BinWindow(SOURCE, ta.TIMEZONE, 15, ta.bin_of(START))
+        full = (SOURCE, *KEYS[0])
+        index = ta.bin_of(START) + 1
+        window._add(full, "completion", index, (False, 1000.0), 1)
+        with self.assertLogs("detector.trend_bins", level="WARNING"):
+            window._add(full, "completion", index, (False, 2500.0), -1)  # 더하지 않은 값
+        with self.assertLogs("detector.trend_bins", level="WARNING"):
+            window._add(full, "arrival", index, None, -1)
+        item = window.open[index][full]
+        self.assertEqual((item.arrivals, item.completions, item.elapsed, window.open_values), (0, 1, [1000.0], 1))
+
+    def test_late_row_outside_every_future_window_is_dropped(self) -> None:
+        key = KEYS[2]
+        old = START + timedelta(minutes=1, seconds=5)
+        window = BinWindow(SOURCE, ta.TIMEZONE, 5, ta.bin_of(START))
+        window.advance(Store([]), ta.bin_of(START) + 20)
+        # 21분 전 칸의 행이 지금 저장됨: 다음 tick 창(5칸)보다 앞 → lateRows 기록 없이 버림. 창 안 칸이면 기록
+        now = ta.bin_closes_at(ta.bin_of(START) + 21) - timedelta(seconds=1)
+        recent = ta.bin_start(ta.bin_of(START) + 18) + timedelta(seconds=3)
+        rows = [make_row(key, old, old + timedelta(seconds=1), now),
+                make_row(key, recent, recent + timedelta(seconds=1), now)]
+        window.advance(Store(rows), ta.bin_of(START) + 21)
+        self.assertEqual(window.late[(SOURCE, *key)], [((ta.bin_of(recent),), now.timestamp())])
+
+    def test_window_values_memory_estimate_includes_transient(self) -> None:
+        window = BinWindow(SOURCE, ta.TIMEZONE, 15, ta.bin_of(START))
+        start = START + timedelta(seconds=5)
+        rows = [make_row(KEYS[0], start, start + timedelta(seconds=1 + i), start + timedelta(seconds=30)) for i in range(10)]
+        window.advance(Store(rows), ta.bin_of(start))
+        self.assertEqual(window.closed_values, 10)
+        self.assertEqual(window.memory_estimate(), 10 * 8 + 2 * 10 * 8 + len(window.recent) * 120)
 
     def test_quantile_matches_shared(self) -> None:
         rng = random.Random(3)

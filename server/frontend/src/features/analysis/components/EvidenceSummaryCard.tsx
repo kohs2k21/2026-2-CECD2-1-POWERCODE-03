@@ -23,7 +23,8 @@ const prefixVariant = (detail: DecisionDetail, summary: EvidenceSummary) => {
   return summary.summaryLine.prefixKind === "grade" ? "warning" : "secondary";
 };
 // 긴 값이 다른 열을 누르지 않게 줄바꿈을 허용한다(표 머리는 한 줄). 한글은 낱말 단위로 줄바꿈한다.
-const CELL = "whitespace-normal break-words break-keep align-top";
+// overflow-wrap은 wrap-break-word로 쓴다 — TableCell의 cn(tailwind-merge)이 break-words를 break-keep과 같은 묶음으로 보고 지우기 때문이다.
+const CELL = "whitespace-normal wrap-break-word break-keep align-top";
 /** 서버가 준 값이 숫자 표기(쉼표·소수 포함)일 때만 단위를 한 칸 띄워 붙인다. 낱말·값 없음 글자에는 붙이지 않는다. */
 const NUMBER_TEXT = /^-?\d[\d,]*(\.\d+)?$/;
 const withUnit = (value: string, unit: string | null) => (unit && NUMBER_TEXT.test(value) ? `${value} ${unit}` : value);
@@ -34,12 +35,17 @@ const observedText = (entries: EvidenceSummaryObserved[]) => entries.map((o) => 
  * 띄어 쓴 건수 계열 이름(`오류 건수(ERROR_COUNT)`·`재시도 횟수(RETRY_COUNT)` — 원본 열 이름 괄호)은 앞 낱말까지 함께 묶는다.
  */
 const NAME_WITH_PARENS = /[가-힣]+ (?:건수|횟수)\([A-Z][A-Z0-9_]*\)|[^\s·,()]+\([^\s()]+\)/g;
-export const keepNames = (text: string): ReactNode => {
+// fit: 칸 하나가 이름 하나인 곳(모델이 본 변수 칸). 줄바꿈 없는 묶음은 칸보다 길면 옆 칸 글자 위로 넘쳐 겹치므로, 이름을 띄어쓰기로 나눈
+// 덩어리(`오류`·`건수(ERROR_COUNT)`)마다 통째로 두되 칸 폭을 넘지 않게 한다 — 들어가면 한 줄, 아니면 띄어쓰기에서 접고,
+// 덩어리 하나가 칸보다 넓을 때만(휴대폰 폭의 들여 쓴 행) 그 덩어리를 칸 안에서 접는다.
+const NAME_FIT = "inline-block max-w-full wrap-anywhere";
+const fitName = (name: string) => name.split(" ").flatMap((word, i) => [i > 0 ? " " : null, <span key={i} className={NAME_FIT}>{word}</span>]);
+export const keepNames = (text: string, fit = false): ReactNode => {
   const parts: ReactNode[] = [];
   let last = 0;
   for (const match of text.matchAll(NAME_WITH_PARENS)) {
     if (match.index > last) parts.push(text.slice(last, match.index));
-    parts.push(<span key={match.index} className="whitespace-nowrap">{match[0]}</span>);
+    parts.push(fit ? <span key={match.index}>{fitName(match[0])}</span> : <span key={match.index} className="whitespace-nowrap">{match[0]}</span>);
     last = match.index + match[0].length;
   }
   if (last < text.length) parts.push(text.slice(last));
@@ -144,9 +150,10 @@ const MlTable = ({ rows, lines, stream }: { rows: EvidenceSummaryMlRow[]; lines:
     <Table data-evidence-summary-table="ml" className="table-fixed">
       <TableHeader>
         <TableRow className={fade(stream)}>
-          <TableHead className="w-[34%]">{L.mlVariable}</TableHead>
-          <TableHead className="w-[24%]" title={unitUnknown ? L.unitUnknownHead : undefined}>{L.observed}</TableHead>
-          <TableHead className="w-[24%]" title={L.usualTooltip}>{L.usual}</TableHead>
+          {/* 두 열 배치(판정 상세 @container 1200px 이상)에서는 카드가 좁아 이름 칸을 넓힌다 — 들여 쓴 `건수(ERROR_COUNT)` 덩어리가 한 줄에 들어가게. */}
+          <TableHead className="w-[34%] @min-[1200px]:w-[40%]">{L.mlVariable}</TableHead>
+          <TableHead className="w-[24%] @min-[1200px]:w-[20%]" title={unitUnknown ? L.unitUnknownHead : undefined}>{L.observed}</TableHead>
+          <TableHead className="w-[24%] @min-[1200px]:w-[20%]" title={L.usualTooltip}>{L.usual}</TableHead>
           <TableHead>{L.impact}</TableHead>
         </TableRow>
       </TableHeader>
@@ -160,7 +167,7 @@ const MlTable = ({ rows, lines, stream }: { rows: EvidenceSummaryMlRow[]; lines:
                   data-player-id={row.playerId}
                   className={fade(stream, cn(index < row.members.length - 1 && "border-b-0"))}
                 >
-                  <TableCell className={cn(CELL, index > 0 && "pl-6")}>{keepNames(member.name)}</TableCell>
+                  <TableCell className={cn(CELL, index > 0 && "pl-6")}>{keepNames(member.name, true)}</TableCell>
                   <TableCell className={CELL} title={member.unitUnknown ? L.unitUnknownCell : undefined}>{withUnit(member.actual, member.unit)}</TableCell>
                   <TableCell className={CELL}>{withUnit(member.usual, member.unit)}</TableCell>
                   {index === 0 && (

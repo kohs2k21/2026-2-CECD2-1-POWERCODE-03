@@ -100,7 +100,7 @@ docker compose run --rm migrate -f /migrations/009_switchable_inputs.sql
 
 위 예시는 005까지 적용한 DB용이다. 006~009는 각각 한 번만 적용한다. 서비스 시작 시 자동 실행하지 않는다. 과거 training 큐의 추천 작업, feature 큐 backlog는 새 LLM/Detector의 복구 경로가 임대·시도 이력을 유지하며 처리한다. 이전 worker와 새 worker를 동시에 실행하지 않는다.
 
-010 이후 migration도 같은 명령으로 번호 순서대로 한 번씩 적용한다(각 파일의 전제·배포 순서는 `database/README.md`의 그 번호 절). 시계열 모델 학습을 올릴 때는 Trainer보다 먼저 `docker compose run --rm migrate -f /migrations/034_trend_model_feature_set_optional.sql`을 적용한다.
+010 이후 migration도 같은 명령으로 번호 순서대로 한 번씩 적용한다(각 파일의 전제·배포 순서는 `database/README.md`의 그 번호 절). 시계열 모델 학습을 올릴 때는 Trainer보다 먼저 `docker compose run --rm migrate -f /migrations/034_trend_model_feature_set_optional.sql`을 적용한다. 시계열 판정 표(`035_trend_decisions.sql`)는 034와 의존이 없고, 적용 뒤 역할 스크립트를 다시 적용한 다음 Detector·API를 올린다(`database/README.md` 035 절).
 
 DBA는 `scripts/database-roles.sql`로 서비스별 NOLOGIN 역할을 준비하고 별도 login 계정에 해당 역할을 부여할 수 있다. 실제 비밀번호를 SQL/Git에 넣지 않는다. `API_DATABASE_URL / COLLECTOR_DATABASE_URL / DETECTOR_DATABASE_URL / TRAINER_DATABASE_URL / LLM_DATABASE_URL`을 분리해 지정한다. 공통 DATABASE_URL fallback은 로컬 검증용이다. BODY 원문 열 권한은 기본 역할에 부여하지 않으며 Collector는 참조 메타데이터만 쓸 수 있다. 추가 monitor/window는 별도 DBA 권한을 준비한다.
 

@@ -135,6 +135,14 @@ GRANT SELECT ON ops_resource_measurements TO powercode_api;
 -- alert targets/deliveries are written by the API runner and pruned by it (DELETE). The API already reads
 -- run_decision_events, run_process_decisions, data_executions, data_processes and the 019 incident tables. No other role reads them.
 GRANT SELECT,INSERT,UPDATE,DELETE ON ops_email_alert_settings,ops_email_alert_cursor,ops_email_alerts,ops_email_alert_incidents,ops_email_deliveries TO powercode_api;
+-- 035: trend decisions (contracts/trend-decision.md). Detector appends tick results (INSERT only: past results never change)
+-- and opens/updates/closes episodes under pg_try_advisory_xact_lock(81744,0); the API reads both. Trend notification read marks
+-- follow the 028 read-mark rules (API only, pruned by the API). The 022 settings/cursor columns are covered by the 022 grants above.
+GRANT SELECT,INSERT ON run_trend_decisions TO powercode_detector;
+GRANT SELECT,INSERT,UPDATE ON run_trend_episodes TO powercode_detector;
+GRANT USAGE ON SEQUENCE run_trend_decisions_id_seq,run_trend_episodes_id_seq TO powercode_detector;
+GRANT SELECT ON run_trend_decisions,run_trend_episodes TO powercode_api;
+GRANT SELECT,INSERT,UPDATE,DELETE ON ops_user_trend_notification_reads TO powercode_api;
 -- #78-Q10 defense in depth: no session temp tables through PUBLIC in the database this script runs in
 -- (runtime code uses none). The database owner, superusers and explicit TEMP grantees keep TEMP.
 DO $$ BEGIN

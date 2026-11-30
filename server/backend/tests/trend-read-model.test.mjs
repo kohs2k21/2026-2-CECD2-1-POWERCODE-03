@@ -1,36 +1,121 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ASSUMED_TIMEZONE, linkedBinStart, sourceTimeMinute, sourceTimezone, trendSeries } from '../dist/services/trendReadModel.js';
+import { readFileSync } from 'node:fs';
+import { ASSUMED_TIMEZONE, blankKey, linkedBinStart, parseSourceTime, sourceTimeMinute, sourceTimezone, trendSeries } from '../dist/services/trendReadModel.js';
 // 라우터 모듈은 인증 미들웨어를 함께 불러오므로 시험 전용 비밀값을 둔다(값은 쓰지 않음).
 process.env.JWT_SECRET ??= 'qa-trend-unit-local-only-secret';
 const { parseTrendListFilter } = await import('../dist/routes/trendRoutes.js');
 const { parseReadBody } = await import('../dist/routes/notificationRoutes.js');
+const { parseEventInclude, trendEventReader } = await import('../dist/routes/pipelineRoutes.js');
 import { isItemKey, withTrend } from '../dist/services/notificationReadModel.js';
 import { DEFAULT_NOTIFICATION_SETTINGS, parseNotificationSettings } from '../dist/services/userSettings.js';
 import { decisionModelLabels } from '../dist/services/analysisReadModel.js';
 
 const at = (iso) => Date.parse(iso);
 
-// PROCESS 판정 연결 칸 b(trend-decision.md 11절, 원천 시각 해석은 incidents.md 3절과 같음).
-test('source time: offset as written, naive text in the source or assumed time zone, minute floor', () => {
-  assert.equal(sourceTimeMinute('2026-11-30T16:59:59.999+09:00', ASSUMED_TIMEZONE), at('2026-11-30T07:59:00Z'), 'explicit offset');
-  assert.equal(sourceTimeMinute('2026-11-30T07:59:12Z', null), at('2026-11-30T07:59:00Z'), 'Z needs no zone');
-  assert.equal(sourceTimeMinute('2026-11-30 16:59:12', 'Asia/Seoul'), at('2026-11-30T07:59:00Z'), 'naive text in Asia/Seoul');
-  assert.equal(sourceTimeMinute('2026-11-30 16:59:12.123456', 'UTC'), at('2026-11-30T16:59:00Z'), 'verified source zone');
-  assert.equal(sourceTimeMinute('2026-11-30T16:59', 'Asia/Seoul'), at('2026-11-30T07:59:00Z'), 'minutes only');
-  assert.equal(sourceTimeMinute('2026-11-30', 'Asia/Seoul'), at('2026-11-29T15:00:00Z'), 'date only = midnight');
-  assert.equal(sourceTimeMinute('2026-11-30T16:59:12-0500', null), at('2026-11-30T21:59:00Z'), 'compact offset');
-  assert.equal(sourceTimeMinute('2026-11-30 16:59:12', null), null, 'naive text without a usable zone fails');
-  for (const bad of ['', '30/11/2026 16:59', '2026-02-30 00:00:00', '2026-11-30T24:00:00', 'abc', '0001-01-01T00:00:00+09:00', null, undefined]) {
-    assert.equal(sourceTimeMinute(bad, ASSUMED_TIMEZONE), null, String(bad));
+// PROCESS 판정 연결 칸 b(trend-decision.md 11절): 원천 시각 해석은 Detector trend_aggregation.py parse_source_time과 같아야 한다.
+// source-time-vectors.json = 그 파이썬 함수를 CPython으로 실행해 적은 값(입력 원문 × 시간대 이름 → UTC 순간·칸).
+const vectors = JSON.parse(readFileSync(new URL('./source-time-vectors.json', import.meta.url), 'utf8'));
+const shared = JSON.parse(readFileSync(new URL('../../contracts/trend-aggregation-vectors.json', import.meta.url), 'utf8'));
+const utcOf = (parsed) => (parsed ? `${new Date(parsed.sec * 1000).toISOString().slice(0, 19)}.${String(parsed.us).padStart(6, '0')}Z` : null);
+
+test('source time: same instant and minute bin as Detector parse_source_time for every vector', () => {
+  let checked = 0;
+  for (const { raw, results } of vectors.cases) {
+    for (const zone of vectors.zones) {
+      const expected = results[zone];
+      const parsed = parseSourceTime(raw, zone === '' ? null : zone);
+      const got = utcOf(parsed);
+      assert.equal(got, expected ? expected.utc : null, `${JSON.stringify(raw)} @ ${JSON.stringify(zone)}`);
+      const minute = sourceTimeMinute(raw, zone === '' ? null : zone);
+      assert.equal(minute === null ? null : minute / 60_000, expected ? expected.bin : null, `bin ${JSON.stringify(raw)} @ ${JSON.stringify(zone)}`);
+      checked++;
+    }
   }
-  assert.equal(sourceTimezone({ status: 'unknown' }), ASSUMED_TIMEZONE);
-  assert.equal(sourceTimezone(null), ASSUMED_TIMEZONE);
-  assert.equal(sourceTimezone({ status: 'verified', timezone: 'Europe/Paris' }), 'Europe/Paris');
-  assert.equal(sourceTimezone({ status: 'verified' }), null, 'verified without a zone is not replaced by the assumption');
-  assert.equal(sourceTimezone({ status: 'verified', timezone: 'Mars/Base' }), null);
-  assert.equal(linkedBinStart('broken', '2026-11-30 16:58:00', ASSUMED_TIMEZONE), at('2026-11-30T07:58:00Z'), 'END unreadable → START');
+  assert.ok(checked >= 500);
+  for (const bad of [null, undefined, 20261130, {}]) assert.equal(sourceTimeMinute(bad, ASSUMED_TIMEZONE), null, String(bad));
+});
+
+test('source time zone and blank keys: same as Detector source_timezone and _text', () => {
+  for (const { clockBasis, expected: [zone] } of vectors.sourceTimezone) {
+    assert.equal(sourceTimezone(clockBasis) ?? '', zone, JSON.stringify(clockBasis));
+  }
+  for (const { value, blank } of vectors.keyBlank) assert.equal(blankKey(value), blank, JSON.stringify(value));
+  // verified인데 시간대 이름이 잘못됐으면 파이썬은 이름을 넘기고 _zone이 None → 시간대 없는 원문은 해석 불가. 오프셋 있는 원문은 그대로.
+  const wrong = sourceTimezone({ status: 'verified', timezone: 'Mars/Base' });
+  assert.equal(sourceTimeMinute('2026-11-30 16:59:12', wrong), null);
+  assert.equal(sourceTimeMinute('2026-11-30T16:59:12Z', wrong), Date.parse('2026-11-30T16:59:00Z'));
+  assert.equal(linkedBinStart('broken', '2026-11-30 16:58:00', ASSUMED_TIMEZONE), Date.parse('2026-11-30T07:58:00Z'), 'END unreadable → START');
+  assert.equal(linkedBinStart(' \\N ', '2026-11-30 16:58:00', ASSUMED_TIMEZONE), Date.parse('2026-11-30T07:58:00Z'), 'END \\N → START');
   assert.equal(linkedBinStart(null, null, ASSUMED_TIMEZONE), null);
+});
+
+// 공용 집계 벡터(trend-aggregation-vectors.json bins)의 원문 행: 키 없음·시각 해석 불가 건수가 같고, 완료 칸(END → 없으면 START)이 기대 칸에 있다.
+test('shared aggregation vectors: rejected rows and completion bins match', () => {
+  const binKey = (adapterType, processId, at) => `${adapterType}|${processId}|${Date.parse(at)}`;
+  for (const item of shared.bins) {
+    const zone = item.timezoneName === '' ? null : item.timezoneName;
+    const rejected = {};
+    const expectedBins = new Set([
+      ...item.expected.bins.filter((bin) => bin.completions > 0).map((bin) => binKey(bin.adapterType, bin.processId, bin.bin)),
+      ...item.expected.late.flatMap((late) => late.bins.map((at) => binKey(late.adapterType, late.processId, at))),
+    ]);
+    for (const row of item.rows) {
+      if (blankKey(row.adapter_type) || blankKey(row.process_id)) { rejected.key_missing = (rejected.key_missing ?? 0) + 1; continue; }
+      const bin = linkedBinStart(row.end_time_raw, row.start_time_raw, zone);
+      if (bin === null) { rejected.time_unparseable = (rejected.time_unparseable ?? 0) + 1; continue; }
+      assert.ok(expectedBins.has(`${row.adapter_type}|${row.process_id}|${bin}`), `${item.name}: ${row.note ?? row.start_time_raw}`);
+    }
+    assert.deepEqual(rejected, item.expected.rejected, item.name);
+  }
+});
+
+// SSE include 질의(pipeline /events): 없음·interims·trend·둘 다, 그 밖은 400.
+test('event include: interims, trend, both; anything else is rejected', () => {
+  assert.deepEqual(parseEventInclude(undefined), { interims: false, trend: false });
+  assert.deepEqual(parseEventInclude('interims'), { interims: true, trend: false });
+  assert.deepEqual(parseEventInclude('trend'), { interims: false, trend: true });
+  assert.deepEqual(parseEventInclude('interims,trend'), { interims: true, trend: true });
+  assert.deepEqual(parseEventInclude('trend,interims'), { interims: true, trend: true });
+  for (const bad of ['', 'trend,', 'trend,trend', 'TREND', 'jobs', ['trend'], { a: 1 }]) assert.equal(parseEventInclude(bad), null, JSON.stringify(bad));
+});
+
+// SSE 시계열 이벤트 읽기: 1초에 한 번만, 보낸 id는 SQL에서 빼고(겹쳐 읽기 60초), 기억은 범위 밖을 지운다.
+test('trend events: read at most once a second, overlap 60 s without resending, bounded memory', async () => {
+  const calls = [];
+  let answer = [];
+  const db = { query: async (sql, values) => {
+    if (/max\(id\)/.test(sql)) return { rows: [{ top: '10' }] };
+    calls.push({ sql, values });
+    return { rows: answer };
+  } };
+  let now = 1_000_000;
+  const read = await trendEventReader(db, () => now);
+  const row = (id, openedAt) => ({ episodeId: String(id), sourceId: 's', adapterType: 'HTTP', processId: 'P01', openedAt });
+  answer = [row(11, '2026-11-30T08:00:00.000000Z'), row(12, '2026-11-30T08:00:30.000000Z')];
+  const first = await read();
+  assert.deepEqual(first.map((event) => [event.event, event.data.episodeId]), [['trend', '11'], ['trend', '12']]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].values, ['10', 60, []]);
+  assert.match(calls[0].sql, /ORDER BY t\.id/);
+  assert.match(calls[0].sql, /now\(\)-make_interval/);
+  assert.doesNotMatch(calls[0].sql, /clock_timestamp/);
+  now += 250;
+  assert.deepEqual(await read(), [], 'within a second: no read');
+  assert.equal(calls.length, 1);
+  now += 750;
+  answer = [row(9, '2026-11-30T08:00:40.000000Z')];
+  const late = await read();
+  assert.deepEqual(late.map((event) => event.data.episodeId), ['9'], 'a lower id seen late is sent once');
+  assert.deepEqual(calls[1].values, ['12', 60, ['11', '12']], 'already sent ids are excluded in SQL');
+  now += 1000;
+  answer = [row(13, '2026-11-30T08:03:00.000000Z')];
+  await read();
+  assert.deepEqual(calls[2].values, ['12', 60, ['11', '12', '9']]);
+  now += 1000;
+  answer = [];
+  await read();
+  assert.deepEqual(calls[3].values[2], ['13'], 'ids older than the overlap range are forgotten');
 });
 
 // 그래프 값(trend-decision.md 7절 lastBin 용도): 첫 tick bins로 구간 전 W−1칸, 그 뒤 tick마다 lastBin.

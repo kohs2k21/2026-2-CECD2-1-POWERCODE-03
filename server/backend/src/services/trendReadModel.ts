@@ -1,5 +1,8 @@
 import type { Pool } from 'pg';
 import { executableInFrame, mlMethod } from '../ruleset/methodCatalog.js';
+import { blankKey, sourceTimeMinute, sourceTimezone } from './sourceTime.js';
+
+export { ASSUMED_TIMEZONE, parseSourceTime, sourceTimeMinute, sourceTimezone, blankKey } from './sourceTime.js';
 
 /**
  * 시계열 이상 구간·판정 읽기(contracts/trend-decision.md, 화면 계약 analysis-ui.md "시계열 이상 구간" 절). 035 표 두 개(run_trend_episodes·run_trend_decisions)를
@@ -134,19 +137,28 @@ export function trendSeries(ticks: { tickAt: string; evidence: Record<string, un
 }
 
 /**
- * GET /api/analysis/trend-episodes/:id: 구간 + 그 키·그 모델 버전의 tick 판정 행([first_tick_at, closed_at 또는 지금], 시간순, 최대 TREND_TICKS_MAX) + 그래프 값.
+ * 구간 상세 tick 범위의 끝(포함). 닫힌 구간 = least(last_anomalous_tick_at + 11분, closed_at의 분 경계) — 마지막 이상 tick 뒤 틈 10분(EPISODE_GAP_MINUTES)을
+ * 넘긴 첫 tick(+11분)에서 닫히므로 그 tick까지가 구간의 판정이다(trend-decision.md 구간 규칙). 진행 중 구간 = NULL(그 키의 마지막 판정 tick까지 — 같은 키에
+ * 열린 구간은 하나뿐이라 first_tick_at 뒤 판정은 모두 이 구간 몫). 따라잡기(8절 (a))로 +11분 tick이 다음 구간을 연 T일 수 있어, 다른 구간에 붙은 tick은 뺀다.
+ */
+const EPISODE_TICK_END = (alias: string) => `CASE WHEN ${alias}.status='closed' THEN least(${alias}.last_anomalous_tick_at+interval '11 minutes',
+  date_trunc('minute',${alias}.closed_at,'UTC')) END`;
+
+/**
+ * GET /api/analysis/trend-episodes/:id: 구간 + 그 키·그 모델 버전의 tick 판정 행([first_tick_at, EPISODE_TICK_END], 시간순, 최대 TREND_TICKS_MAX) + 그래프 값.
  * 범위 읽기는 유일 키 색인(source_id, adapter_type, process_id, tick_at). 없으면 null(404).
  */
 export async function readTrendEpisode(db: Queryable, id: string) {
-  const { rows: [row] } = await db.query(`WITH e AS (SELECT * FROM run_trend_episodes WHERE id=$1::bigint),
+  const { rows: [row] } = await db.query(`WITH e AS (SELECT ep.*,${EPISODE_TICK_END('ep')} AS tick_end FROM run_trend_episodes ep WHERE ep.id=$1::bigint),
     t AS (
       SELECT d.* FROM e JOIN run_trend_decisions d ON d.source_id=e.source_id AND d.adapter_type=e.adapter_type AND d.process_id=e.process_id
-        AND d.tick_at>=e.first_tick_at AND d.tick_at<=coalesce(e.closed_at,clock_timestamp()) AND d.model_version_id=e.model_version_id
+        AND d.tick_at>=e.first_tick_at AND d.tick_at<=coalesce(e.tick_end,'infinity'::timestamptz) AND d.model_version_id=e.model_version_id
+        AND (d.episode_id IS NULL OR d.episode_id=e.id)
       ORDER BY d.tick_at LIMIT ${TREND_TICKS_MAX + 1}
-    ), f AS (SELECT t.evidence->'bins' AS bins,t.evidence->'window' AS window FROM t ORDER BY t.tick_at LIMIT 1)
+    ), f AS (SELECT t.evidence->'bins' AS first_bins,t.evidence->'window' AS first_window FROM t ORDER BY t.tick_at LIMIT 1)
     SELECT (SELECT ${EPISODE_JSON('e')} FROM e) AS episode,
       (SELECT coalesce(jsonb_agg(${TICK_JSON('t')} ORDER BY t.tick_at),'[]'::jsonb) FROM t) AS ticks,
-      (SELECT bins FROM f) AS "firstBins",(SELECT window FROM f) AS "firstWindow"`, [id]);
+      (SELECT f.first_bins FROM f) AS "firstBins",(SELECT f.first_window FROM f) AS "firstWindow"`, [id]);
   if (!row?.episode) return null;
   const all = row.ticks as { tickAt: string; evidence: Record<string, unknown> | null }[];
   const ticks = all.slice(0, TREND_TICKS_MAX);
@@ -160,72 +172,6 @@ export async function readTrendEpisode(db: Queryable, id: string) {
 
 // ---------- PROCESS 판정과의 연결(trend-decision.md 11절) ----------
 
-/** 시간대 없는 원문에 붙이는 가정 시간대(incidents.md 3절 — 원본 clock_basis가 verified가 아니면). */
-export const ASSUMED_TIMEZONE = 'Asia/Seoul';
-/**
- * 원천 시각 원문(ISO 8601 — Detector `datetime.fromisoformat`와 같은 확장 형식: `YYYY-MM-DD[T| ]HH[:MM[:SS[.ffffff]]]` + 선택 오프셋 `Z`·`±HH[:MM[:SS]]`,
- * 또는 날짜만)을 UTC 분 경계(epoch ms)로. 시간대 없는 원문은 `timezone`(IANA)으로 본다. 해석 실패·범위(1~9999년) 밖이면 null.
- */
-const RAW_TIME = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2})(?::(\d{2})(?::(\d{2})(?:[.,](\d{1,6}))?)?)?)?(Z|[+-]\d{2}(?::?\d{2}(?::?\d{2}(?:\.\d{1,6})?)?)?)?$/;
-const offsetMs = (timezone: string, utcMs: number) => {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: timezone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', era: 'short' }).formatToParts(new Date(utcMs));
-  const value = (type: string) => Number(parts.find((part) => part.type === type)?.value);
-  const era = parts.find((part) => part.type === 'era')?.value;
-  const year = era === 'BC' || era === 'B' ? 1 - value('year') : value('year');
-  const local = Date.UTC(year, value('month') - 1, value('day'), value('hour'), value('minute'), value('second'));
-  const base = new Date(utcMs);
-  base.setUTCMilliseconds(0);
-  return local - base.getTime();
-};
-export function sourceTimeMinute(raw: string | null | undefined, timezone: string | null): number | null {
-  if (typeof raw !== 'string') return null;
-  const match = RAW_TIME.exec(raw);
-  if (!match) return null;
-  const [, y, mo, d, h = '0', mi = '0', s = '0', , offset] = match;
-  const year = Number(y), month = Number(mo), day = Number(d), hour = Number(h), minute = Number(mi), second = Number(s);
-  if (year < 1 || month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return null;
-  const wall = new Date(0);
-  wall.setUTCFullYear(year, month - 1, day);
-  wall.setUTCHours(hour, minute, second, 0);
-  if (wall.getUTCDate() !== day || wall.getUTCMonth() !== month - 1) return null;
-  let utc: number;
-  if (offset) {
-    let shift = 0;
-    if (offset !== 'Z') {
-      const sign = offset[0] === '-' ? -1 : 1;
-      const digits = offset.slice(1).replace(/:/g, '');
-      const oh = Number(digits.slice(0, 2)), om = Number(digits.slice(2, 4) || 0), os = Number(digits.slice(4) || 0);
-      if (oh > 23 || om > 59 || os >= 60) return null;
-      shift = sign * ((oh * 60 + om) * 60 + os) * 1000;
-    }
-    utc = wall.getTime() - shift;
-  } else {
-    if (!timezone) return null;
-    try {
-      // 두 번 맞춤(벽시계 → 그 시각의 오프셋). 일광절약 경계의 겹친 시각은 앞쪽(Python zoneinfo fold=0과 같음).
-      const first = wall.getTime() - offsetMs(timezone, wall.getTime());
-      utc = wall.getTime() - offsetMs(timezone, first);
-    } catch {
-      return null;
-    }
-  }
-  const out = new Date(utc);
-  if (!Number.isFinite(utc) || out.getUTCFullYear() < 1 || out.getUTCFullYear() > 9999) return null;
-  return Math.floor(utc / MINUTE) * MINUTE;
-}
-/** 원본 clock_basis → 시간대 없는 원문에 붙일 시간대. verified인데 시간대가 없거나 잘못됐으면 null(그 원문은 해석 실패, incidents.md 3절). */
-export function sourceTimezone(clockBasis: unknown): string | null {
-  if (!isObject(clockBasis) || clockBasis.status !== 'verified') return ASSUMED_TIMEZONE;
-  const zone = clockBasis.timezone;
-  if (typeof zone !== 'string' || !zone) return null;
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: zone });
-    return zone;
-  } catch {
-    return null;
-  }
-}
 /** 연결 칸 b: END_TIME → 없거나 해석 실패면 START_TIME(trend-decision.md 2절·11절). 둘 다 실패면 null. */
 export const linkedBinStart = (endRaw: string | null, startRaw: string | null, timezone: string | null) =>
   sourceTimeMinute(endRaw, timezone) ?? sourceTimeMinute(startRaw, timezone);
@@ -248,7 +194,8 @@ export async function readDecisionTrend(db: Queryable, item: { id: string; kind?
   const empty = { id: item.id, binStart: null, tickAt: null, key: null, late: false, tick: null, episode: null };
   if (item.kind !== 'final' || !base) return { ...empty, state: 'unlinked' as const, reason: 'not_final', trendModelActive };
   const key = { sourceId: base.sourceId as string, adapterType: base.adapterType as string | null, processId: base.processId as string | null };
-  if (!key.adapterType || !key.processId) return { ...empty, key, state: 'unlinked' as const, reason: 'key_missing', trendModelActive };
+  // 키 없음 = Detector와 같은 규칙(문자열이 아니거나 앞뒤 공백을 지운 값이 "" 또는 \N). 조회는 원문 그대로(Detector도 원문을 키로 저장).
+  if (blankKey(key.adapterType) || blankKey(key.processId)) return { ...empty, key, state: 'unlinked' as const, reason: 'key_missing', trendModelActive };
   const bin = linkedBinStart(base.endRaw, base.startRaw, sourceTimezone(base.clockBasis));
   if (bin === null) return { ...empty, key, state: 'unlinked' as const, reason: 'source_time_missing', trendModelActive };
   const binStart = new Date(bin).toISOString();

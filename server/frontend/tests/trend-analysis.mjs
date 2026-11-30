@@ -33,6 +33,7 @@ const { notificationText, showsRisk } = await import("../src/features/notificati
 const { isNewNotification } = await import("../src/features/notifications/notificationLive.ts");
 const { trendMethodBadge, methodBadge } = await import("../src/features/detection/operations/methodStatus.ts");
 const { chartPoints } = await import("../src/features/trend/TrendChart.tsx");
+const { stampText } = await import("../src/features/analysis/labels.ts");
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const episode = (id, over = {}) => ({ id, sourceId: "s-1", adapterType: "HTTP", processId: "P01", methodId: "ml:trend-iforest", methodName: "Isolation Forest",
@@ -91,7 +92,7 @@ const decisionsBody = { observedAt: "x", counts: {}, total: 0, page: 1, pageSize
 {
   routes = {
     "GET /api/analysis/decisions": () => json(decisionsBody),
-    "GET /api/analysis/trend-episodes": () => json(listBody([episode("42"), episode("41", { adapterType: "MQ", processId: "P07", status: "closed", closedAt: "2026-11-30T07:30:00.000000Z", notReadyMinutes: 0 })])),
+    "GET /api/analysis/trend-episodes": () => json(listBody([episode("42"), episode("41", { adapterType: "MQ", processId: "P07", status: "closed", lastAnomalousTickAt: "2026-11-30T07:18:00.000000Z", closedAt: "2026-11-30T07:30:00.000000Z", notReadyMinutes: 0 })])),
     "GET /api/analysis/trend-episodes/targets": () => json({ items: [{ adapterType: "HTTP", processId: "P01" }, { adapterType: "MQ", processId: "P07" }] }),
   };
   const app = await mount("/analysis/trends");
@@ -103,7 +104,10 @@ const decisionsBody = { observedAt: "x", counts: {}, total: 0, page: 1, pageSize
   const rows = app.renderer.root.findAll((node) => node.type === "tr" && node.props["data-trend-row"]);
   assert.deepEqual(rows.map((row) => row.props["data-trend-row"]), ["42", "41"]);
   assert.ok(text(rows[0].children).includes("진행 중") && text(rows[0].children).includes("4분") && text(rows[0].children).includes("0.731"));
-  assert.ok(text(rows[1].children).includes("끝남"));
+  // 구간 끝 = 마지막 이상 판정 시각(last_anomalous_tick_at). Detector가 닫은 시각(closed_at)은 보이지 않는다.
+  assert.ok(text(rows[0].children).includes(`마지막 이상 ${stampText("2026-11-30T08:05:00.000000Z")}`));
+  assert.ok(text(rows[1].children).includes("끝남") && text(rows[1].children).includes(`마지막 이상 ${stampText("2026-11-30T07:18:00.000000Z")}`));
+  assert.ok(!text(rows[1].children).includes(stampText("2026-11-30T07:30:00.000000Z")), "closed_at is not shown");
   const calls = requested.filter((r) => r.path === "/api/analysis/trend-episodes").map((r) => new URLSearchParams(r.search));
   assert.ok(calls.some((q) => q.get("from") && Date.now() - Date.parse(q.get("from")) > 6.9 * 86_400_000), "list default period = last 7 days");
   assert.ok(calls.some((q) => [...q.keys()].length === 0), "sidebar open count reads the unfiltered first page");
@@ -135,6 +139,7 @@ const decisionsBody = { observedAt: "x", counts: {}, total: 0, page: 1, pageSize
   const app = await mount("/analysis/trends/42");
   await wait(() => app.shown().includes("분 단위 판정"), "detail");
   const shown = app.shown();
+  assert.ok(shown.includes(`${stampText(detail.episode.firstTickAt)} ~ ${stampText(detail.episode.lastAnomalousTickAt)}${detail.episode.status === "open" ? " (진행 중)" : ""}`), "range = first ~ last anomalous tick");
   assert.ok(shown.includes("이 구간은 PROCESS 판정의 결과·등급·위험도를 바꾸지 않습니다.") && shown.includes("시계열 모델 · Isolation Forest") && shown.includes("직전 30분을 보고 판정"));
   assert.equal(app.renderer.root.findAll((node) => node.props["data-trend-chart"] && typeof node.type === "string").length, 3, "three stacked charts");
   assert.deepEqual(app.renderer.root.findAll((node) => node.type === "tr" && node.props["data-tick"]).map((row) => row.props["data-tick"]), ["failed", "notReady", "anomalous"], "newest first");

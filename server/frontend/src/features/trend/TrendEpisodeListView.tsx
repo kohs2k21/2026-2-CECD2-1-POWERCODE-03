@@ -73,7 +73,7 @@ export const TrendEpisodeListView = ({ params, query, targets, detailHref, onCha
                 <TableCell>
                   <span className="grid gap-0.5">
                     <EpisodeStatusBadge status={item.status} />
-                    <span className="text-xs text-muted-foreground">{item.status === "closed" ? trendText.closedAt(stampText(item.closedAt)) : trendText.ongoing}</span>
+                    <span className="text-xs text-muted-foreground">{trendText.lastAnomalous(stampText(item.lastAnomalousTickAt))}</span>
                   </span>
                 </TableCell>
                 <TableCell className="text-right tabular-nums">{trendText.minutesValue(item.anomalousTicks)}</TableCell>

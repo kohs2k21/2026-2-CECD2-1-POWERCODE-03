@@ -23,9 +23,13 @@ if (!['localhost', '127.0.0.1'].includes(parsed.hostname) || !/^\/qa_analysis_tr
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backend = path.resolve(here, '..');
 const { readTrendEpisodes, readTrendEpisode, TREND_STATUS_SQL } = await import('../dist/services/trendReadModel.js');
+const { readNotifications, readUnreadCount, markNotificationsRead } = await import('../dist/services/notificationReadModel.js');
 const temporary = await mkdtemp(path.join(os.tmpdir(), 'powercode-trend-'));
 const pool = new pg.Pool({ connectionString: url });
-const api = new pg.Pool({ connectionString: url, options: '-c role=powercode_api' });
+// 서버·읽기 모델은 운영과 같은 powercode_api 역할로 붙는다(판정 연결·알림 읽음 쓰기 권한까지 확인 — notifications.integration.mjs와 같은 방식).
+const apiUrl = new URL(url);
+apiUrl.searchParams.set('options', '-c role=powercode_api');
+const api = new pg.Pool({ connectionString: apiUrl.toString() });
 let child;
 
 const id = () => crypto.randomUUID();
@@ -70,10 +74,11 @@ try {
   const client = await pool.connect();
   const E = {};
   const D = {};
+  let trendVersion;
   try {
     await client.query('BEGIN');
     // 시계열 모델 버전(모델 행 없이 버전만 — 판정·구간 FK용)과 활성 집합 리비전(FK용).
-    const trendVersion = id();
+    trendVersion = id();
     await client.query(`INSERT INTO ml_config_versions(id,source_id,configuration_spec,explanation_spec,content_hash,created_by_actor_id,created_at)
       VALUES($1,$2,'{}','{}',$3,'trend-fixture',clock_timestamp())`, [trendVersion, sourceId, sha(trendVersion)]);
     const { rows: [{ revision }] } = await client.query('SELECT coalesce(max(revision),0) AS revision FROM ops_active_model_set_revisions');
@@ -99,6 +104,9 @@ try {
     await decide('MQ', 'P07', 1, { status: 'not_ready', cause: 'insufficient_traffic' });
     await decide('MQ', 'P07', 2, { status: 'succeeded', anomalous: true, score: 0.65, episode: E.closed });
     await decide('MQ', 'P07', 3, { status: 'failed', cause: 'failure', failureCode: 'invalid_score', evidence: { bins: false, lastBin: false } });
+    // 닫힌 구간(마지막 이상 tick 2, closed_at = 2 + 12분)의 끝 = least(2 + 11분, closed_at 분 경계) = tick 13. tick 14는 구간 밖.
+    await decide('MQ', 'P07', 13, { status: 'succeeded', anomalous: false, score: 0.3 });
+    await decide('MQ', 'P07', 14, { status: 'succeeded', anomalous: false, score: 0.3 });
     await decide('HTTP', 'P01', 30, { status: 'succeeded', anomalous: true, score: 0.9, episode: E.open, evidence: { bins: false } });
     await decide('HTTP', 'P01', 31, { status: 'succeeded', anomalous: true, score: 0.8, episode: E.open });
     await decide('HTTP', 'P01', 40, { status: 'succeeded', anomalous: false, score: 0.4 });
@@ -138,7 +146,7 @@ try {
   await assert.rejects(api.query(`UPDATE run_trend_episodes SET status='closed' WHERE id=$1`, [E.open]), /permission denied/);
   await assert.rejects(api.query('DELETE FROM run_trend_decisions'), /permission denied/);
 
-  const environment = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_ENV: 'test', DATABASE_URL: url,
+  const environment = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_ENV: 'test', DATABASE_URL: apiUrl.toString(),
     JWT_SECRET: 'qa-trend-local-only-secret',
     SEED_USER_EMAIL: 'trend-user@example.test', SEED_USER_PASSWORD: 'qa-trend-local-only-password',
     SEED_ADMIN_EMAIL: 'trend-admin@example.test', SEED_ADMIN_PASSWORD: 'qa-trend-admin-local-only',
@@ -189,13 +197,14 @@ try {
   await code('/api/analysis/trend-episodes/abc', 400, 'invalid_trend_episode_id');
   await code('/api/analysis/trend-episodes/999999', 404, 'trend_episode_not_found');
 
-  // 3) 상세: 닫힌 구간 = first_tick_at ~ closed_at 범위의 같은 모델 tick 4개, 그래프 = 앞 W−1칸(첫 tick bins) + tick마다 lastBin
+  // 3) 상세: 닫힌 구간 = [first_tick_at, least(last_anomalous_tick_at + 11분, closed_at 분 경계)]의 같은 모델 tick, 그래프 = 앞 W−1칸(첫 tick bins) + tick마다 lastBin
   const closed = await ok(`/api/analysis/trend-episodes/${E.closed}`);
   assert.deepEqual(closed.ticks.map((t) => [t.tickAt, t.status, t.anomalous, t.cause, t.failureCode]), [
     [micros(0), 'succeeded', true, null, null], [micros(1), 'not_ready', null, 'insufficient_traffic', null],
-    [micros(2), 'succeeded', true, null, null], [micros(3), 'failed', null, 'failure', 'invalid_score']]);
+    [micros(2), 'succeeded', true, null, null], [micros(3), 'failed', null, 'failure', 'invalid_score'], [micros(13), 'succeeded', false, null, null]],
+  'tick 14 is after the closing tick');
   assert.ok(closed.ticks.every((t) => !('bins' in t.evidence)), 'bins are not repeated per tick');
-  assert.deepEqual(closed.series.map((p) => [p.before, p.arrivals]), [[true, 10], [true, 11], [false, 9], [false, 9], [false, 9], [false, null]]);
+  assert.deepEqual(closed.series.map((p) => [p.before, p.arrivals]), [[true, 10], [true, 11], [false, 9], [false, 9], [false, 9], [false, null], [false, 9]]);
   assert.equal(closed.truncated, false);
   const open = await ok(`/api/analysis/trend-episodes/${E.open}`);
   assert.deepEqual(open.ticks.map((t) => t.tickAt), [micros(30), micros(31), micros(40)], 'open episode reads up to now');
@@ -236,15 +245,55 @@ try {
   await ok('/api/me/settings', { method: 'PUT', body: JSON.stringify({ notifications: { decisionBasis: 'interim', minRiskLevel: 'info', includeUnrated: false } }) });
   assert.equal((await ok('/api/me/settings')).notifications.includeTrend, false, 'omitted includeTrend keeps the stored value');
 
+  // 5-1) 작업 항목과 시계열 항목이 함께 있고 둘 다 읽음 행이 있을 때(관리자 화면): 읽음 조인의 형변환이 다른 종류 항목 id(숫자 ↔ uuid)에 닿지 않는다.
+  //      읽기 모델을 API 역할로 직접 부른다(작업 알림 = 관리자 ∧ includeJobs, 서버 값). 합성 작업 행(시험 전용 값).
+  const adminActor = 'trend-admin-fixture';
+  const jobId = id(), attemptId = id();
+  await pool.query(`INSERT INTO run_jobs (id, kind, status, requested_by_actor_id, requester_role, idempotency_key, request_hash,
+      input_spec, max_attempts, attempt_count, next_run_at, created_at, contract_version, queue, producer_kind, producer_key)
+    VALUES ($1, 'train', 'queued', $2, 'admin', $3, $4, '{"kind":"train"}'::jsonb, 3, 0, clock_timestamp(), clock_timestamp(), 'v03', 'training', 'user', $2)`,
+  [jobId, adminActor, id(), id()]);
+  await pool.query(`INSERT INTO run_job_attempts (id, job_id, attempt_no, status, worker_id, lease_token, lease_until, started_at)
+    VALUES ($1, $2, 1, 'running', 'trainer-test', $3, clock_timestamp() + interval '10 minutes', clock_timestamp())`, [attemptId, jobId, id()]);
+  await pool.query(`UPDATE run_jobs SET status='running', attempt_count=1, current_attempt_id=$2 WHERE id=$1`, [jobId, attemptId]);
+  await pool.query(`UPDATE run_jobs SET status='failed', error_code='worker_unavailable', finished_at=clock_timestamp() WHERE id=$1`, [jobId]);
+  await pool.query(`UPDATE run_job_attempts SET status='failed', finished_at=clock_timestamp() WHERE id=$1`, [attemptId]);
+  const adminSettings = { decisionBasis: 'interim', minRiskLevel: 'info', includeUnrated: true, windowDays: 7, includeJobs: true, includeTrend: true };
+  const view = (name) => readNotifications(api, adminActor, adminSettings, { view: name, limit: 50, cursor: null, jobs: true, trend: true });
+  const before = await view('all');
+  const mixed = Object.fromEntries(before.items.filter((item) => item.type === 'job' || item.type === 'trend').map((item) => [item.key, item]));
+  assert.deepEqual(Object.keys(mixed).sort(), [`trend:${E.closed}`, `trend:${E.open}`, `work:${jobId}`].sort());
+  await markNotificationsRead(api, adminActor, adminSettings, { items: [{ key: `work:${jobId}`, seq: mixed[`work:${jobId}`].seq },
+    { key: `trend:${E.closed}`, seq: mixed[`trend:${E.closed}`].seq }] }, undefined, false, true, true);
+  assert.equal(Number((await pool.query('SELECT count(*) AS n FROM ops_user_job_notification_reads WHERE actor_id=$1', [adminActor])).rows[0].n), 1);
+  assert.equal(Number((await pool.query('SELECT count(*) AS n FROM ops_user_trend_notification_reads WHERE actor_id=$1', [adminActor])).rows[0].n), 1);
+  const after = Object.fromEntries((await view('all')).items.map((item) => [item.key, item.unread]));
+  assert.deepEqual([after[`work:${jobId}`], after[`trend:${E.closed}`], after[`trend:${E.open}`]], [false, false, true], 'both read rows apply to their own kind only');
+  assert.deepEqual((await view('unread')).items.filter((item) => item.type === 'job' || item.type === 'trend').map((item) => item.key), [`trend:${E.open}`]);
+  const mixedCount = await readUnreadCount(api, adminActor, adminSettings, undefined, false, true, true);
+  assert.deepEqual([mixedCount.unreadByType.job, mixedCount.unreadByType.trend], [0, 1]);
+
   // 6) 운영 상태 시계열 집계(API 역할): 실행 = 판정 행, 실패만 따로, p95 = decided_at − watermarkAt
-  const versionOf = (await pool.query('SELECT model_version_id::text AS v FROM run_trend_episodes WHERE id=$1', [E.open])).rows[0].v;
-  const { rows: [stat] } = await api.query(TREND_STATUS_SQL, [new Date(T0 - MINUTE), new Date(Date.now() + MINUTE), [versionOf]]);
+  const { rows: [stat] } = await api.query(TREND_STATUS_SQL, [new Date(T0 - MINUTE), new Date(Date.now() + MINUTE), [trendVersion]]);
   const row = stat.stats[0];
-  assert.deepEqual([row.runs, row.succeeded, row.notReady, row.failed, row.anomalous], [7, 5, 1, 1, 4]);
+  assert.deepEqual([row.runs, row.succeeded, row.notReady, row.failed, row.anomalous], [9, 7, 1, 1, 4]);
   assert.ok(Math.abs(Number(row.elapsedP95Ms) - 1500) < 1, `p95 ${row.elapsedP95Ms}`);
   assert.deepEqual(stat.causes.map((c) => [c.cause, c.count]).sort(), [['insufficient_traffic', 1], ['invalid_score', 1]]);
 
-  console.log('trend API integration passed: list, detail, decision link, notifications, method status, grants');
+  // 7) 시계열 모델을 활성 집합에 넣으면: 운영 상태 API가 그 항목을 판정 표 대신 run_trend_decisions로 세고 frame:'trend'를 붙인다. 판정 연결은 trendModelActive.
+  const { rows: [{ next }] } = await pool.query('SELECT coalesce(max(revision),0)+1 AS next FROM ops_active_model_set_revisions');
+  await pool.query(`INSERT INTO ops_active_model_set_revisions(revision,snapshot,changes,changed_by_actor_id) VALUES($1,$2::jsonb,'[]','trend-fixture')`,
+    [next, JSON.stringify({ models: [{ configVersionId: trendVersion, modelKey: 'trend-iforest', frame: 'trend', displayName: null, activatedAtRevision: Number(next) }] })]);
+  const status = await ok('/api/operations/method-status?period=24h');
+  const trendEntry = status.methods.find((method) => method.methodId === 'ml:trend-iforest');
+  assert.ok(trendEntry, JSON.stringify(status.methods.map((method) => method.methodId)));
+  assert.deepEqual([trendEntry.frame, trendEntry.category, trendEntry.modelVersionId, trendEntry.runs, trendEntry.succeeded, trendEntry.notReady, trendEntry.failed,
+    trendEntry.anomalous, trendEntry.timeouts], ['trend', 'ml', trendVersion, 9, 7, 1, 1, 4, 0]);
+  assert.deepEqual(trendEntry.causes.map((c) => [c.cause, c.count]).sort(), [['insufficient_traffic', 1], ['invalid_score', 1]]);
+  assert.ok(Math.abs(trendEntry.elapsedP95Ms - 1500) < 1, `p95 ${trendEntry.elapsedP95Ms}`);
+  assert.equal((await ok(`/api/analysis/decisions/${D.normal}/trend`)).trendModelActive, true, 'active trend model');
+
+  console.log('trend API integration passed: list, detail, decision link, notifications (job + trend read rows), method status with an active trend model, API role');
 } finally {
   child?.kill();
   await pool.end();

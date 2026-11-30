@@ -146,7 +146,7 @@ export const TrendEpisodeDetailView = ({ query, backHref, backLabel = trendText.
         >
           <DescriptionList
             items={[
-              { label: trendText.detailRange, value: `${stampText(episode.firstTickAt)} ~ ${episode.closedAt ? stampText(episode.closedAt) : trendText.ongoing}` },
+              { label: trendText.detailRange, value: trendText.rangeValue(stampText(episode.firstTickAt), stampText(episode.lastAnomalousTickAt), episode.status === "open") },
               { label: trendText.detailAnomalous, value: trendText.minutesValue(episode.anomalousTicks) },
               { label: trendText.detailNotReady, value: episode.notReadyMinutes ? trendText.minutesValue(episode.notReadyMinutes) : DASH },
               { label: trendText.detailMaxScore, value: scoreText(episode.maxScore, threshold) },

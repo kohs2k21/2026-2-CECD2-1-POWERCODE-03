@@ -229,8 +229,11 @@ const stateCte = (protocol: boolean, jobs = false, trend = false) => `WITH RECUR
   FROM items LEFT JOIN ops_user_notification_cursors c ON c.actor_id=$5::text
   LEFT JOIN ops_user_notification_reads rd ON rd.actor_id=$5::text AND rd.item_key=items.item_key
   LEFT JOIN ops_user_protocol_alert_reads prd ON prd.actor_id=$5::text AND prd.item_key=items.item_key
-  LEFT JOIN ops_user_job_notification_reads jr ON items.kind='job' AND jr.actor_id=$5::text AND jr.job_id=(items.extra->>'id')::uuid
-  LEFT JOIN ops_user_trend_notification_reads tr ON items.kind='trend' AND tr.actor_id=$5::text AND tr.episode_id=(items.extra->>'id')::bigint
+  -- extra.id 형변환은 그 종류 항목에서만(CASE): AND 조건은 평가 순서가 정해져 있지 않아 시계열 id(숫자)를 uuid로 바꾸다 실패할 수 있다.
+  LEFT JOIN ops_user_job_notification_reads jr ON items.kind='job' AND jr.actor_id=$5::text
+    AND jr.job_id=CASE WHEN items.kind='job' THEN (items.extra->>'id')::uuid END
+  LEFT JOIN ops_user_trend_notification_reads tr ON items.kind='trend' AND tr.actor_id=$5::text
+    AND tr.episode_id=CASE WHEN items.kind='trend' THEN (items.extra->>'id')::bigint END
 )`;
 
 /**
@@ -500,7 +503,7 @@ export async function markNotificationsRead(pool: Pool, actorId: string, setting
       }
     } else {
       const { rows: present } = await client.query(`${stateCte(protocol, jobs, trend)} SELECT item_key,notify_seq::text AS seq,
-          ${ISO('notified_at')} AS at,extra->>'id' AS job_id FROM state WHERE item_key=ANY($7::text[])`,
+          ${ISO('notified_at')} AS at,extra->>'id' AS extra_id FROM state WHERE item_key=ANY($7::text[])`,
         [...baseParams(actorId, settings, windowEvents), request.items.map((item) => item.key)]);
       const current = new Map(present.map((row) => [row.item_key as string, row as Row]));
       for (const item of request.items) {
@@ -509,13 +512,13 @@ export async function markNotificationsRead(pool: Pool, actorId: string, setting
         if (TREND_ITEM.test(item.key)) {
           await client.query(`INSERT INTO ops_user_trend_notification_reads(actor_id,episode_id,read_through) VALUES($1,$2::bigint,$3::timestamptz)
             ON CONFLICT (actor_id,episode_id) DO UPDATE SET read_through=GREATEST(ops_user_trend_notification_reads.read_through,EXCLUDED.read_through),read_at=clock_timestamp()`,
-          [actorId, found.job_id, found.at]);
+          [actorId, found.extra_id, found.at]);
           continue;
         }
         if (JOB_ITEM.test(item.key)) {
           await client.query(`INSERT INTO ops_user_job_notification_reads(actor_id,job_id,read_through) VALUES($1,$2::uuid,$3::timestamptz)
             ON CONFLICT (actor_id,job_id) DO UPDATE SET read_through=GREATEST(ops_user_job_notification_reads.read_through,EXCLUDED.read_through),read_at=clock_timestamp()`,
-          [actorId, found.job_id, found.at]);
+          [actorId, found.extra_id, found.at]);
           continue;
         }
         const seq = found.seq as string;

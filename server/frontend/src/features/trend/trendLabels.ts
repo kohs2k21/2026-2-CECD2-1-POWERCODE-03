@@ -86,13 +86,15 @@ export const trendText = {
   colScore: "가장 높은 점수",
   openBadge: "진행 중",
   closedBadge: "끝남",
-  closedAt: (stamp: string) => `${stamp} 끝남`,
-  ongoing: "아직 이어지는 중",
+  // 구간 끝 = 마지막으로 이상으로 본 판정 시각(last_anomalous_tick_at). 닫힌 시각(closed_at)은 Detector가 구간을 닫은 시각이라 쓰지 않는다.
+  lastAnomalous: (stamp: string) => `마지막 이상 ${stamp}`,
 
   detailCrumb: "시계열 이상 구간",
   detailBack: "구간 목록",
   detailWindow: (minutes: number) => `직전 ${minutes}분을 보고 판정`,
   detailRange: "기간",
+  /** 처음·마지막으로 이상으로 본 판정 시각. 진행 중이면 뒤에 더 이어질 수 있음을 붙인다. */
+  rangeValue: (first: string, last: string, open: boolean) => `${first} ~ ${last}${open ? " (진행 중)" : ""}`,
   detailTarget: "대상",
   detailModel: "모델",
   detailAnomalous: "이상으로 본 분",

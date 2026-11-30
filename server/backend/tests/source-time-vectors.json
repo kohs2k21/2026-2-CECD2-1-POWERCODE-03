@@ -1,0 +1,1918 @@
+{
+ "description": "Detector parse_source_time·source_timezone·키 빈 값(_text) 결과 — server/worker/trend_aggregation.py를 CPython 3.11.2로 실행해 만든 값. utc = UTC 순간(마이크로초), bin = UTC epoch 분(내림), null = 해석 불가.",
+ "zones": [
+  "Asia/Seoul",
+  "UTC",
+  "",
+  "asia/seoul",
+  "Not/AZone",
+  "America/New_York"
+ ],
+ "cases": [
+  {
+   "raw": "2026-11-30T07:59:12",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30 07:59:12",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12.5",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.500000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.500000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.500000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12,123456",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.123456Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.123456Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.123456Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12.1234567",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.123456Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.123456Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.123456Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12.12a",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:00.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:00.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:00:00.000000Z",
+     "bin": 29933160
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:00:00.000000Z",
+     "bin": 29933700
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:00:00.000000Z",
+     "bin": 29934000
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T15:00:00.000000Z",
+     "bin": 29932740
+    },
+    "UTC": {
+     "utc": "2026-11-30T00:00:00.000000Z",
+     "bin": 29933280
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T05:00:00.000000Z",
+     "bin": 29933580
+    }
+   }
+  },
+  {
+   "raw": "20261130T075912",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "20261130",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T15:00:00.000000Z",
+     "bin": 29932740
+    },
+    "UTC": {
+     "utc": "2026-11-30T00:00:00.000000Z",
+     "bin": 29933280
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T05:00:00.000000Z",
+     "bin": 29933580
+    }
+   }
+  },
+  {
+   "raw": "20261130 0759",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:00.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:00.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T075912",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30x07:59:12",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12Z",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "asia/seoul": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "Not/AZone": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "America/New_York": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12z",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+09:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "asia/seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "Not/AZone": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "America/New_York": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12-05:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    },
+    "UTC": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    },
+    "": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    },
+    "asia/seoul": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    },
+    "Not/AZone": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    },
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+0900",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "asia/seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "Not/AZone": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "America/New_York": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+09",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "asia/seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "Not/AZone": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "America/New_York": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+9",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+09:30:15",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:28:57.000000Z",
+     "bin": 29933188
+    },
+    "UTC": {
+     "utc": "2026-11-29T22:28:57.000000Z",
+     "bin": 29933188
+    },
+    "": {
+     "utc": "2026-11-29T22:28:57.000000Z",
+     "bin": 29933188
+    },
+    "asia/seoul": {
+     "utc": "2026-11-29T22:28:57.000000Z",
+     "bin": 29933188
+    },
+    "Not/AZone": {
+     "utc": "2026-11-29T22:28:57.000000Z",
+     "bin": 29933188
+    },
+    "America/New_York": {
+     "utc": "2026-11-29T22:28:57.000000Z",
+     "bin": 29933188
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+09:30:15.5",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:28:56.500000Z",
+     "bin": 29933188
+    },
+    "UTC": {
+     "utc": "2026-11-29T22:28:56.500000Z",
+     "bin": 29933188
+    },
+    "": {
+     "utc": "2026-11-29T22:28:56.500000Z",
+     "bin": 29933188
+    },
+    "asia/seoul": {
+     "utc": "2026-11-29T22:28:56.500000Z",
+     "bin": 29933188
+    },
+    "Not/AZone": {
+     "utc": "2026-11-29T22:28:56.500000Z",
+     "bin": 29933188
+    },
+    "America/New_York": {
+     "utc": "2026-11-29T22:28:56.500000Z",
+     "bin": 29933188
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:59.9-00:00:00.2",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-30T07:59:59.900000Z",
+     "bin": 29933759
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:59.900000Z",
+     "bin": 29933759
+    },
+    "": {
+     "utc": "2026-11-30T07:59:59.900000Z",
+     "bin": 29933759
+    },
+    "asia/seoul": {
+     "utc": "2026-11-30T07:59:59.900000Z",
+     "bin": 29933759
+    },
+    "Not/AZone": {
+     "utc": "2026-11-30T07:59:59.900000Z",
+     "bin": 29933759
+    },
+    "America/New_York": {
+     "utc": "2026-11-30T07:59:59.900000Z",
+     "bin": 29933759
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+24:00",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+23:59",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T08:00:12.000000Z",
+     "bin": 29932320
+    },
+    "UTC": {
+     "utc": "2026-11-29T08:00:12.000000Z",
+     "bin": 29932320
+    },
+    "": {
+     "utc": "2026-11-29T08:00:12.000000Z",
+     "bin": 29932320
+    },
+    "asia/seoul": {
+     "utc": "2026-11-29T08:00:12.000000Z",
+     "bin": 29932320
+    },
+    "Not/AZone": {
+     "utc": "2026-11-29T08:00:12.000000Z",
+     "bin": 29932320
+    },
+    "America/New_York": {
+     "utc": "2026-11-29T08:00:12.000000Z",
+     "bin": 29932320
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+00:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "asia/seoul": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "Not/AZone": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "America/New_York": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12Z+1",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12 ",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "  2026-11-30T07:59:12\t",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "　2026-11-30T07:59:12　",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "﻿2026-11-30T07:59:12",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "\u001c2026-11-30T07:59:12",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "   ",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "\\N",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": " \\N ",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "yesterday",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-02-29T00:00:00",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2024-02-29T00:00:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2024-02-28T15:00:00.000000Z",
+     "bin": 28485540
+    },
+    "UTC": {
+     "utc": "2024-02-29T00:00:00.000000Z",
+     "bin": 28486080
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2024-02-29T05:00:00.000000Z",
+     "bin": 28486380
+    }
+   }
+  },
+  {
+   "raw": "2026-13-01",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-31",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T24:00:00",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T23:60:00",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T23:59:60",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T7:59:12",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:5",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12.",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12.+09:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "asia/seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "Not/AZone": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "America/New_York": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12:13",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.130000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.130000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.130000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T1011121",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-W48",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-22T15:00:00.000000Z",
+     "bin": 29922660
+    },
+    "UTC": {
+     "utc": "2026-11-23T00:00:00.000000Z",
+     "bin": 29923200
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T05:00:00.000000Z",
+     "bin": 29923500
+    }
+   }
+  },
+  {
+   "raw": "2026-W48-1",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-22T15:00:00.000000Z",
+     "bin": 29922660
+    },
+    "UTC": {
+     "utc": "2026-11-23T00:00:00.000000Z",
+     "bin": 29923200
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T05:00:00.000000Z",
+     "bin": 29923500
+    }
+   }
+  },
+  {
+   "raw": "2026W481",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-22T15:00:00.000000Z",
+     "bin": 29922660
+    },
+    "UTC": {
+     "utc": "2026-11-23T00:00:00.000000Z",
+     "bin": 29923200
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T05:00:00.000000Z",
+     "bin": 29923500
+    }
+   }
+  },
+  {
+   "raw": "2026W48",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-22T15:00:00.000000Z",
+     "bin": 29922660
+    },
+    "UTC": {
+     "utc": "2026-11-23T00:00:00.000000Z",
+     "bin": 29923200
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T05:00:00.000000Z",
+     "bin": 29923500
+    }
+   }
+  },
+  {
+   "raw": "2026-W48T10:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-23T01:00:00.000000Z",
+     "bin": 29923260
+    },
+    "UTC": {
+     "utc": "2026-11-23T10:00:00.000000Z",
+     "bin": 29923800
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T15:00:00.000000Z",
+     "bin": 29924100
+    }
+   }
+  },
+  {
+   "raw": "2026-W48-1T10:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-23T01:00:00.000000Z",
+     "bin": 29923260
+    },
+    "UTC": {
+     "utc": "2026-11-23T10:00:00.000000Z",
+     "bin": 29923800
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T15:00:00.000000Z",
+     "bin": 29924100
+    }
+   }
+  },
+  {
+   "raw": "2026-W53-1",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-12-27T15:00:00.000000Z",
+     "bin": 29973060
+    },
+    "UTC": {
+     "utc": "2026-12-28T00:00:00.000000Z",
+     "bin": 29973600
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-12-28T05:00:00.000000Z",
+     "bin": 29973900
+    }
+   }
+  },
+  {
+   "raw": "2020-W53-7",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2021-01-02T15:00:00.000000Z",
+     "bin": 26826660
+    },
+    "UTC": {
+     "utc": "2021-01-03T00:00:00.000000Z",
+     "bin": 26827200
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2021-01-03T05:00:00.000000Z",
+     "bin": 26827500
+    }
+   }
+  },
+  {
+   "raw": "2026-W00-1",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-W48-8",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026W48110",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-23T01:00:00.000000Z",
+     "bin": 29923260
+    },
+    "UTC": {
+     "utc": "2026-11-23T10:00:00.000000Z",
+     "bin": 29923800
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T15:00:00.000000Z",
+     "bin": 29924100
+    }
+   }
+  },
+  {
+   "raw": "0001-01-01T00:00:00",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": {
+     "utc": "0001-01-01T00:00:00.000000Z",
+     "bin": -1035593280
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "0001-01-01T04:56:02.000000Z",
+     "bin": -1035592984
+    }
+   }
+  },
+  {
+   "raw": "0001-01-01T08:59:59",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "0001-01-01T00:32:07.000000Z",
+     "bin": -1035593248
+    },
+    "UTC": {
+     "utc": "0001-01-01T08:59:59.000000Z",
+     "bin": -1035592741
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "0001-01-01T13:56:01.000000Z",
+     "bin": -1035592444
+    }
+   }
+  },
+  {
+   "raw": "0001-01-01T00:00:00Z",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "0001-01-01T00:00:00.000000Z",
+     "bin": -1035593280
+    },
+    "UTC": {
+     "utc": "0001-01-01T00:00:00.000000Z",
+     "bin": -1035593280
+    },
+    "": {
+     "utc": "0001-01-01T00:00:00.000000Z",
+     "bin": -1035593280
+    },
+    "asia/seoul": {
+     "utc": "0001-01-01T00:00:00.000000Z",
+     "bin": -1035593280
+    },
+    "Not/AZone": {
+     "utc": "0001-01-01T00:00:00.000000Z",
+     "bin": -1035593280
+    },
+    "America/New_York": {
+     "utc": "0001-01-01T00:00:00.000000Z",
+     "bin": -1035593280
+    }
+   }
+  },
+  {
+   "raw": "9999-12-31T23:59:59",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "9999-12-31T14:59:59.000000Z",
+     "bin": 4223371139
+    },
+    "UTC": {
+     "utc": "9999-12-31T23:59:59.000000Z",
+     "bin": 4223371679
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "9999-12-31T23:59:59-01:00",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "0000-01-01",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12é",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30é07:59:12",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "２０２６-11-30",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12.000001Z",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-30T07:59:12.000001Z",
+     "bin": 29933759
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000001Z",
+     "bin": 29933759
+    },
+    "": {
+     "utc": "2026-11-30T07:59:12.000001Z",
+     "bin": 29933759
+    },
+    "asia/seoul": {
+     "utc": "2026-11-30T07:59:12.000001Z",
+     "bin": 29933759
+    },
+    "Not/AZone": {
+     "utc": "2026-11-30T07:59:12.000001Z",
+     "bin": 29933759
+    },
+    "America/New_York": {
+     "utc": "2026-11-30T07:59:12.000001Z",
+     "bin": 29933759
+    }
+   }
+  },
+  {
+   "raw": "1987-05-10T02:30:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "1987-05-09T17:30:00.000000Z",
+     "bin": 9126330
+    },
+    "UTC": {
+     "utc": "1987-05-10T02:30:00.000000Z",
+     "bin": 9126870
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "1987-05-10T06:30:00.000000Z",
+     "bin": 9127110
+    }
+   }
+  },
+  {
+   "raw": "1987-10-11T02:30:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "1987-10-10T16:30:00.000000Z",
+     "bin": 9348030
+    },
+    "UTC": {
+     "utc": "1987-10-11T02:30:00.000000Z",
+     "bin": 9348630
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "1987-10-11T06:30:00.000000Z",
+     "bin": 9348870
+    }
+   }
+  },
+  {
+   "raw": "1988-05-08T02:30:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "1988-05-07T17:30:00.000000Z",
+     "bin": 9650490
+    },
+    "UTC": {
+     "utc": "1988-05-08T02:30:00.000000Z",
+     "bin": 9651030
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "1988-05-08T06:30:00.000000Z",
+     "bin": 9651270
+    }
+   }
+  },
+  {
+   "raw": "1900-01-01T00:00:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "1899-12-31T15:32:08.000000Z",
+     "bin": -36816988
+    },
+    "UTC": {
+     "utc": "1900-01-01T00:00:00.000000Z",
+     "bin": -36816480
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "1900-01-01T05:00:00.000000Z",
+     "bin": -36816180
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30t07:59:12",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12+09:00junk",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-1130",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "202611-30",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026113",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-3",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07-1",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30T07Z",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-30T07:00:00.000000Z",
+     "bin": 29933700
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:00:00.000000Z",
+     "bin": 29933700
+    },
+    "": {
+     "utc": "2026-11-30T07:00:00.000000Z",
+     "bin": 29933700
+    },
+    "asia/seoul": {
+     "utc": "2026-11-30T07:00:00.000000Z",
+     "bin": 29933700
+    },
+    "Not/AZone": {
+     "utc": "2026-11-30T07:00:00.000000Z",
+     "bin": 29933700
+    },
+    "America/New_York": {
+     "utc": "2026-11-30T07:00:00.000000Z",
+     "bin": 29933700
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59Z",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "asia/seoul": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "Not/AZone": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "America/New_York": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30T07:59:12-0000",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "asia/seoul": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "Not/AZone": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "America/New_York": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30é",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-W48é10:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-23T01:00:00.000000Z",
+     "bin": 29923260
+    },
+    "UTC": {
+     "utc": "2026-11-23T10:00:00.000000Z",
+     "bin": 29923800
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T15:00:00.000000Z",
+     "bin": 29924100
+    }
+   }
+  },
+  {
+   "raw": "20261130é0759",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:00.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:00.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30éé07:59",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026é11-30T07:59",
+   "results": {
+    "Asia/Seoul": null,
+    "UTC": null,
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": null
+   }
+  },
+  {
+   "raw": "2026-11-30　07:59:12",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:12.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:12.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:12.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-W48-1é10:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-23T01:00:00.000000Z",
+     "bin": 29923260
+    },
+    "UTC": {
+     "utc": "2026-11-23T10:00:00.000000Z",
+     "bin": 29923800
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T15:00:00.000000Z",
+     "bin": 29924100
+    }
+   }
+  },
+  {
+   "raw": "2026W48é10",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-23T01:00:00.000000Z",
+     "bin": 29923260
+    },
+    "UTC": {
+     "utc": "2026-11-23T10:00:00.000000Z",
+     "bin": 29923800
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-23T15:00:00.000000Z",
+     "bin": 29924100
+    }
+   }
+  },
+  {
+   "raw": "2026-11-30\u000007:59",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-11-29T22:59:00.000000Z",
+     "bin": 29933219
+    },
+    "UTC": {
+     "utc": "2026-11-30T07:59:00.000000Z",
+     "bin": 29933759
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-30T12:59:00.000000Z",
+     "bin": 29934059
+    }
+   }
+  },
+  {
+   "raw": "2026-03-08T02:30:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-03-07T17:30:00.000000Z",
+     "bin": 29548410
+    },
+    "UTC": {
+     "utc": "2026-03-08T02:30:00.000000Z",
+     "bin": 29548950
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-03-08T07:30:00.000000Z",
+     "bin": 29549250
+    }
+   }
+  },
+  {
+   "raw": "2026-11-01T01:30:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-10-31T16:30:00.000000Z",
+     "bin": 29891070
+    },
+    "UTC": {
+     "utc": "2026-11-01T01:30:00.000000Z",
+     "bin": 29891610
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-01T05:30:00.000000Z",
+     "bin": 29891850
+    }
+   }
+  },
+  {
+   "raw": "2026-11-01T00:59:59",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-10-31T15:59:59.000000Z",
+     "bin": 29891039
+    },
+    "UTC": {
+     "utc": "2026-11-01T00:59:59.000000Z",
+     "bin": 29891579
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-01T04:59:59.000000Z",
+     "bin": 29891819
+    }
+   }
+  },
+  {
+   "raw": "2026-11-01T02:00:00",
+   "results": {
+    "Asia/Seoul": {
+     "utc": "2026-10-31T17:00:00.000000Z",
+     "bin": 29891100
+    },
+    "UTC": {
+     "utc": "2026-11-01T02:00:00.000000Z",
+     "bin": 29891640
+    },
+    "": null,
+    "asia/seoul": null,
+    "Not/AZone": null,
+    "America/New_York": {
+     "utc": "2026-11-01T07:00:00.000000Z",
+     "bin": 29891940
+    }
+   }
+  }
+ ],
+ "sourceTimezone": [
+  {
+   "clockBasis": null,
+   "expected": [
+    "Asia/Seoul",
+    true
+   ]
+  },
+  {
+   "clockBasis": {
+    "status": "unverified",
+    "timezone": "UTC"
+   },
+   "expected": [
+    "Asia/Seoul",
+    true
+   ]
+  },
+  {
+   "clockBasis": {
+    "status": "verified",
+    "timezone": "UTC"
+   },
+   "expected": [
+    "UTC",
+    false
+   ]
+  },
+  {
+   "clockBasis": {
+    "status": "verified"
+   },
+   "expected": [
+    "",
+    false
+   ]
+  },
+  {
+   "clockBasis": {
+    "status": "verified",
+    "timezone": 9
+   },
+   "expected": [
+    "",
+    false
+   ]
+  },
+  {
+   "clockBasis": "verified",
+   "expected": [
+    "Asia/Seoul",
+    true
+   ]
+  }
+ ],
+ "keyBlank": [
+  {
+   "value": "",
+   "blank": true
+  },
+  {
+   "value": " ",
+   "blank": true
+  },
+  {
+   "value": "\\N",
+   "blank": true
+  },
+  {
+   "value": " \\N\t",
+   "blank": true
+  },
+  {
+   "value": "P1",
+   "blank": false
+  },
+  {
+   "value": " P1 ",
+   "blank": false
+  },
+  {
+   "value": null,
+   "blank": true
+  },
+  {
+   "value": 5,
+   "blank": true
+  }
+ ]
+}

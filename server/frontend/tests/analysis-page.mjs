@@ -1254,6 +1254,13 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
   const mlRows = table("ml").findAll((node) => node.type === "tr" && node.props["data-player-id"]);
   assert.deepEqual(mlRows.map((tr) => String(tr.props.className ?? "").includes("border-b-0")), [false, true, true, false], "separators only between players");
   assert.deepEqual(mlRows.map((tr) => String(tr.findAll((node) => node.type === "td")[0].props.className).includes("pl-6")), [false, false, true, true], "second group member onwards indented");
+  // 긴 이름이 옆 칸 위로 넘치지 않는다: 변수 칸에는 줄바꿈 없는 묶음이 없고, 띄어 쓴 덩어리마다 칸 폭 안에서만 접히는 묶음(inline-block max-w-full),
+  // 표 칸의 overflow-wrap이 TableCell의 cn(tailwind-merge)을 지나도 남는다(break-words는 break-keep과 한 묶음으로 지워졌다)
+  const nameCells = mlRows.map((tr) => tr.findAll((node) => node.type === "td")[0]);
+  assert.ok(nameCells.every((td) => td.findAll((node) => node.type === "span" && String(node.props.className).includes("whitespace-nowrap")).length === 0), "no unbreakable name in the variable column");
+  assert.deepEqual(nameCells[2].findAll((node) => node.type === "span" && String(node.props.className).includes("inline-block max-w-full")).map((node) => text(node.children)),
+    ["오류", "건수(ERROR_COUNT)"], "a long name is kept whole per word but never wider than its cell");
+  assert.ok(card.findAll((node) => node.type === "td").every((td) => /\bwrap-break-word\b/.test(td.props.className) && /\bbreak-keep\b/.test(td.props.className)), "cells keep overflow-wrap after cn");
   const heads = card.findAll((node) => node.type === "th");
   assert.equal(heads.find((th) => text(th.children) === "평소 값").props.title, "학습 데이터 중앙값");
   assert.deepEqual(heads.filter((th) => text(th.children) === "이번 값").map((th) => th.props.title), [undefined, "단위 미확인 값 포함"], "unit note only where count values are shown");

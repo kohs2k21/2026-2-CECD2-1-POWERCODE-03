@@ -1,5 +1,5 @@
 Created: 2026-11-30T17:24:23+09:00
-Updated: 2026-11-30T17:24:23+09:00
+Updated: 2026-11-30T17:40:52+09:00
 Author: Claude Code (Detector 세션 builder)
 Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·화면은 후속 구현
 
@@ -26,9 +26,12 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 
 - 칸 = 1분, **원천 시각** 기준. 완료 지표(완료 건수·처리시간·실패)는 `END_TIME`의 분, 유입 건수는 `START_TIME`의 분에 넣는다. `END_TIME`이 없거나 해석에 실패하면 그 행은 완료 지표에 넣지 않는다(유입만)
 - 원천 시각 해석·시간대는 [incidents.md](incidents.md) 3절과 같다: 오프셋 있는 원문은 그 오프셋, 시간대 없는 원문은 원본 `clock_basis.status='verified'`이면 그 `timezone`, 아니면 가정 시간대 `Asia/Seoul`. 범위 넘침은 해석 실패. `decided_at`으로 대체하지 않는다(판정 시각은 칸이 아님). 칸 경계는 UTC 분 경계(시간대 오프셋이 분 단위라 같은 경계)
-- 칸 닫힘: **서버 시각**으로 칸 끝 + `allowedLatenessSec`(120초)가 지나면 닫힌다. 칸 내용 = 그 닫힘 시각 이전에 저장된(`data_observations.persisted_at` ≤ 칸 끝 + 120초) 행. 실행(`execution_id`)당 1건, 닫힘 전에 저장된 리비전 중 최신
+- 칸 닫힘: **서버 시각**으로 칸 끝 + `allowedLatenessSec`(120초)가 지나면 닫힌다
+- 포함 규칙(판정 작업이 언제 돌든 결과가 같게): 칸에는 관측 수신 시각 **`data_observations.persisted_at` ≤ 그 칸의 닫힘 시각(칸 끝 + `allowedLatenessSec`)**인 행만 넣는다. 실행(`execution_id`)당 1건, 그 조건을 만족하는 리비전 중 최신. 창 마지막 칸의 닫힘 시각 = `evidence.window.watermarkAt`이므로 창 안 모든 행은 `persisted_at ≤ watermarkAt`이고, 마지막 칸은 정확히 `persisted_at ≤ watermarkAt`이다(앞 칸은 각자 더 이른 닫힘 시각 — 닫힌 칸 값이 뒤 tick에서 바뀌지 않게)
 - 지연 도착: 칸이 닫힌 뒤 저장된 행은 그 칸에 넣지 않고 **지연 도착 건수**로만 센다. 이미 저장한 과거 판정은 바꾸지 않는다(재판정 없음)
-- 수집 범위 미확인 칸: 그 칸 닫힘 시각까지 원본 입력이 멈추지 않고 돌았음을 확인하지 못한 칸. 값을 0으로 바꾸지 않는다(확인된 0건만 0). 확인 근거(입력 제어·실행 상태 등)와 판단 방법은 판정 작업 구현에서 정하고 이 절을 고친다 [제안]. 근거를 읽지 못하면 미확인
+- 수집 범위 미확인 칸: 그 칸 닫힘 시각까지 원본 입력이 멈추지 않고 돌았음을 확인하지 못한 칸. 값을 0으로 바꾸지 않는다(확인된 0건만 0)
+  - **최소판 기본 동작**: 수집 범위를 확인할 근거(표·판단 방법)가 정해지기 전까지 판정 작업은 모든 칸을 확인된 칸으로 보고(0건은 0) `coverage_unknown`을 내지 않는다. 근거가 정해지면 이 절을 고치고 그때 사유를 켠다. 사유 값 목록·DB CHECK에는 그대로 남긴다
+  - 한계: 그동안은 수집이 멈춘 구간의 0건이 확인된 0으로 보여 정상(또는 건수 급감 이상)으로 판정될 수 있다
 - 칸 값(키 × 칸): 유입 건수, 완료 건수, 처리시간(`END_TIME − START_TIME`, ms) 중앙값·p95, 실패 건수(완료 행 중 상태 `F`), 실패 비율(실패 / 완료, 완료 0이면 없음). 처리시간을 계산할 수 없는 완료 행은 중앙값·p95에서만 뺀다
 - tick 만들기: tick `t`는 창의 마지막 칸(`[t − 1분, t)`)이 닫힌 뒤, 곧 서버 시각 ≥ `t + allowedLatenessSec`일 때 계산한다. 판정 작업은 마지막으로 만든 tick 다음부터 닫힌 tick까지 차례로 만든다. 시계열 모델을 활성화한 뒤 처음 닫힌 tick부터 시작한다(활성화 전 tick은 만들지 않음). 멈췄다 다시 시작할 때의 따라잡기 상한·건너뛴 tick 처리는 판정 작업 구현에서 정한다 [제안]
 
@@ -57,7 +60,7 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 
 | status | cause | 뜻 |
 |---|---|---|
-| `not_ready` | `coverage_unknown` | 창 W칸 중 수집 범위 미확인 칸이 있음 |
+| `not_ready` | `coverage_unknown` | 창 W칸 중 수집 범위 미확인 칸이 있음(최소판은 내지 않음 — 2절) |
 | `not_ready` | `new_key` | 모델 버전 산출물 키 표에 없는 키(학습에서 보지 못함). 그 모델 버전으로는 계속 `new_key`이고 재학습으로 키 기준값이 생기면 점수 |
 | `not_ready` | `insufficient_history` | 키 표에 있으나 키 기준값(중앙값·척도)이 없음(학습 기간 활동 칸 미달), 또는 그 키가 운영에서 처음 보인 지 W분이 안 돼 창을 채우지 못함 |
 | `not_ready` | `insufficient_traffic` | 키 기대 건수(산출물) < `MIN_TRAFFIC` 이고 창 안 관측 건수 < `MIN_TRAFFIC` |
@@ -71,6 +74,7 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 ## 4. 실행 가능·판정 행이 없는 경우 [확정 11/30 — 구현 전]
 
 - 시계열 틀에 활성 모델이 없거나, 그 방법이 실행 가능하지 않으면(카탈로그 `executable.trend`가 true가 되기 전, 또는 판정 작업이 없음) **판정 행을 만들지 않는다**. 화면 시계열 자리 = "판정 준비 중". `executable.trend`는 Trainer 변경(method-catalog.md)이 추가한다
+- 판정 행이 없는 회차에도 판정 작업은 **남은 열린 구간을 닫는 일만은 한다**: 시계열 모델이 운영에서 빠졌거나(활성 모델 없음) 실행 불가가 됐거나 다른 버전·W로 바뀌었으면, 그 회차 모델과 다른 열린 구간을 모두 `closed`로 바꾼다(8절)
 - 판정 작업은 후속 구현 변경에서 만든다. 그 전까지 판정·구간 표는 비어 있다
 
 ## 5. 활성 집합 고정 [확정 11/30 — 구현 전]
@@ -93,7 +97,7 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 | `active_model_set_revision` | bigint NOT NULL → `ops_active_model_set_revisions` | 5절 |
 | `status` | text NOT NULL | 3절 |
 | `anomalous` | boolean | `succeeded`일 때만 NOT NULL |
-| `code` | text | `anomalous=true` ⇔ NOT NULL, `^ML_[A-Z0-9_]+$` |
+| `code` | text | `anomalous=true` ⇔ NOT NULL, `^ML_[A-Z0-9_]{1,64}$` |
 | `cause` | text | 3절 표, `succeeded`면 NULL |
 | `failure_code` | text | `cause='failure'` ⇔ NOT NULL |
 | `score`, `threshold` | double precision | `succeeded` ⇔ NOT NULL, 유한 |
@@ -102,7 +106,7 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 | `evidence` | jsonb NOT NULL | 객체, 직렬화 16,384바이트 이하(7절) |
 | `decided_at` | timestamptz NOT NULL DEFAULT `clock_timestamp()` | 서버 시각 |
 
-- 유일: `(source_id, adapter_type, process_id, tick_at)`. 같은 tick을 다시 처리해도 `INSERT … ON CONFLICT DO NOTHING`으로 첫 결과를 남긴다(과거 판정 불변). 런타임 역할에는 INSERT만 있다(UPDATE·DELETE 없음)
+- 유일: `(source_id, adapter_type, process_id, tick_at)`. 같은 tick을 다시 처리해도 `INSERT … ON CONFLICT DO NOTHING`으로 첫 결과를 남긴다(과거 판정 불변). 판정 INSERT가 `RETURNING`으로 행을 돌려준 경우(실제로 들어간 경우)에만 그 tick으로 구간을 열거나 갱신한다(`anomalous_ticks`·`max_score`·`last_anomalous_tick_at`·`not_ready_minutes`). 0행이면 구간을 건드리지 않고, 그 tick을 위해 연 구간 INSERT는 같은 트랜잭션(또는 savepoint)에서 되돌린다. 런타임 역할에는 INSERT만 있다(UPDATE·DELETE 없음)
 - 색인: 유일 키(키·tick 범위 조회 — PROCESS 판정 연결·구간의 tick 목록), `episode_id`(부분 색인)
 
 ## 7. evidence `trend-evidence-v1` [확정 11/30 — 구현 전, 키 이름 확정]
@@ -117,9 +121,11 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
   "window": {"start": "2026-11-30T07:57:00Z", "end": "2026-11-30T08:00:00Z", "lookbackMinutes": 3, "binMinutes": 1,
              "allowedLatenessSec": 120, "watermarkAt": "2026-11-30T08:02:00Z", "timezone": "Asia/Seoul", "timezoneAssumed": true},
   "summary": {"binCount": 3, "arrivals": 27, "completions": 26, "lateRows": 2, "coverageUnknownBins": 1},
-  "bins": {"arrivals": [14, null, 13], "completions": [12, null, 14], "durationMedianMs": [120.5, null, 118.0],
-           "durationP95Ms": [480.0, null, 455.5], "failures": [0, null, 1], "failureRatio": [0.0, null, 0.0714]},
-  "features": {"recipe": "trend-features-v1", "aggregationRuleVersion": "trend-agg-v1", "values": {"arrivalsSlope": 0.42, "durationP95Ratio": 1.7}}
+  "bins": {"arrivals": [14, null, 13], "completions": [12, null, 14], "elapsedMedianMs": [120.5, null, 118.0],
+           "elapsedP95Ms": [480.0, null, 455.5], "failures": [0, null, 1], "failureRatio": [0.0, null, 0.0714]},
+  "lastBin": {"binStart": "2026-11-30T07:59:00Z", "arrivals": 13, "completions": 14, "elapsedMedianMs": 118.0, "elapsedP95Ms": 455.5,
+              "failures": 1, "failureRatio": 0.0714, "coverageUnknown": false},
+  "features": {"recipe": "trend-features-v1", "aggregationRuleVersion": "trend-agg-v1", "values": {"arrivalsSlope": 0.42, "elapsedP95Ratio": 1.7}}
 }
 ```
 
@@ -134,16 +140,20 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 | `summary.arrivals`·`summary.completions` | 창 안 유입·완료 건수 합(미확인 칸 제외) |
 | `summary.lateRows` | 지연 도착 건수: 창 안 칸에 속하는 행 중 그 칸 닫힘 시각보다 늦고 `watermarkAt` 이하에 저장된 행 수(결정적 — 판정 작업이 언제 돌았는지와 무관) |
 | `summary.coverageUnknownBins` | 수집 범위 미확인 칸 수 |
-| `bins.*` | 칸 값 배열. 길이 = `binCount`, `i`번째 = 칸 `[start + i분, start + (i+1)분)`. `arrivals`·`completions`·`durationMedianMs`·`durationP95Ms`·`failures`·`failureRatio`. 미확인 칸은 그 자리 값이 모두 `null`(그래서 `arrivals[i] = null` ⇔ 미확인). 처리시간이 없으면 `durationMedianMs`·`durationP95Ms` `null`, 완료 0이면 `failureRatio` `null` |
+| `bins.*` | 칸 값 배열. 길이 = `binCount`, `i`번째 = 칸 `[start + i분, start + (i+1)분)`. `arrivals`·`completions`·`elapsedMedianMs`·`elapsedP95Ms`·`failures`·`failureRatio`. 미확인 칸은 그 자리 값이 모두 `null`(그래서 `arrivals[i] = null` ⇔ 미확인). 처리시간이 없으면 `elapsedMedianMs`·`elapsedP95Ms` `null`, 완료 0이면 `failureRatio` `null` |
+| **`lastBin`** | 창 마지막 칸(`[tick_at − 1분, tick_at)`)의 값 객체: `binStart`(칸 시작 시각), `arrivals`, `completions`, `elapsedMedianMs`, `elapsedP95Ms`, `failures`, `failureRatio`, `coverageUnknown`(boolean). 값 규칙은 `bins`의 마지막 자리와 같다(미확인 칸이면 `coverageUnknown=true`, 나머지 값 `null`). `bins`가 `null`인 0건 창에서도 있다(`arrivals`·`completions`·`failures` 0) |
 | `features.recipe` | 피처 레시피 이름(버전 포함, 모델 버전 `windowSpec.featureRecipe`, 예 `trend-features-v1`) |
 | `features.aggregationRuleVersion` | 칸 집계 규칙 버전(모델 버전 산출물 값) |
 | `features.values` | 피처 이름 → 값(유한 숫자 또는 `null`), 최대 64개. 정규화 기준값(키 중앙값·척도)은 복사하지 않는다(모델 버전 id로 찾음) |
 
+- 처리시간 이름: 기존 계약·피처 필드의 처리시간 이름(`elapsed_ms`, 방법 결과 `elapsedMs`)을 따라 `elapsed*`로 고정한다(`bins`·`lastBin` 같은 이름)
+- `lastBin` 용도: API가 구간 그래프를 그릴 때 구간 tick 행마다 `lastBin`만 뽑아 시간순으로 잇고, 구간 시작 전 W분은 첫 tick의 `bins`로 채운다(행마다 `bins` 전체를 읽지 않아도 됨)
 - 있음/없음
   - `window`·`schemaVersion`: 항상
-  - `summary`·`bins`: 칸을 모은 판정(모든 `succeeded`·`not_ready`, 집계 뒤 실패한 `failure`). `frame_mismatch`와 집계 전 실패는 `null`. 창 안 행이 0건이고 미확인 칸이 없으면 `bins`는 `null`(값이 모두 0 — `summary`로 그린다. 희소 키 행 크기를 줄이기 위함)
+  - `summary`·`bins`·`lastBin`: 칸을 모은 판정(모든 `succeeded`·`not_ready`, 집계 뒤 실패한 `failure`). `frame_mismatch`와 집계 전 실패는 `null`. 창 안 행이 0건이고 미확인 칸이 없으면 `bins`는 `null`(값이 모두 0 — `summary`로 그린다. 희소 키 행 크기를 줄이기 위함)
   - `features`: 피처를 계산한 판정(`succeeded`, `invalid_score`). 그 밖 `null`
-- 크기 상한 16,384바이트(evidence 직렬화 문자열, DB CHECK). W ≤ 120·피처 ≤ 64개·공용 모듈 반올림이면 넘지 않게 정한 값이다. 넘으면 저장이 거절되므로 판정 작업은 쓰기 전에 검사하고 `failed`/`failure`/`exception`(`bins`·`features` `null`)으로 남긴다
+- 크기 상한: DB 기준 **`octet_length(evidence::text)` ≤ 16,384**(jsonb를 문자열로 바꾼 UTF-8 바이트 수, DB CHECK). 어림: `bins` 6열 × 120칸 × 값 12자 이하 ≈ 8.6KB + `features` 64개 × 약 84자 ≈ 5.4KB + `window`·`summary`·`lastBin` 약 0.8KB ≈ 14.8KB(W ≤ 120·피처 ≤ 64개·공용 모듈 반올림 전제)
+- 판정 작업은 쓰기 전에 같은 방식(jsonb 문자열 표기 기준 바이트 수)으로 재고, 숫자 표기 차이에 대비해 여유를 둔다. 넘으면 `failed`/`failure`/`exception`(`bins`·`lastBin`·`features` `null`)으로 남긴다
 - 기여도(피처별 영향)는 없음(뒤로 미룸). 키를 더할 때는 새 키로 더하고 기존 키 뜻은 바꾸지 않는다
 
 ## 8. 이상 구간 묶음 [확정 11/30 — 구현 전]
@@ -155,7 +165,9 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
   - 경계 예: 10:00 T → 10:11 T면 틈 10분 = 이어짐. 10:00 T → 10:11 tick이 T 아님 = 닫힘
 - 구간 안의 `not_ready` 분은 따로 센다(`not_ready_minutes` = 첫 T ~ 마지막 T 사이 `not_ready` tick 수). 화면·평가가 "모름이 섞인 구간"을 구분한다
 - **연구 평가 코드와 다르다**: 연구 장기 추세 평가의 구간 묶음은 두 양성 사이에 판정 불가 tick이 하나라도 있으면 끊는다. 여기서는 끊지 않는다. 수집이 듬성듬성하면 같은 이상이 여러 구간으로 쪼개져 알림과 "하루 오탐 알림 수"가 부풀기 때문이다. 이 규칙은 새 시계열 틀에만 쓰고 연구 평가 코드는 바꾸지 않는다
-- 모델이 바뀌면(활성 시계열 버전 교체·운영에서 빼기·W 변경) 열린 구간은 이어 붙이지 않는다. 판정 작업이 회차 처음에 그 회차 모델과 다른 열린 구간을 닫은 뒤 tick을 처리한다
+- 닫는 경우를 밝혀 둔다
+  - (a) 따라잡기: 판정 작업이 멈췄다 다시 시작해 tick을 건너뛰면 "T가 아닌 tick으로 닫기"가 일어나지 않은 채 구간이 열려 있을 수 있다. 다음 T tick이 왔을 때 틈이 10분을 넘으면 **같은 트랜잭션에서 앞 구간을 먼저 닫은 뒤 새 구간을 연다**(키당 열린 구간 1개 부분 UNIQUE 때문에 이 순서). 앞 구간의 `closed_at` = 그 트랜잭션의 서버 시각
+  - (b) 모델 변경: 활성 시계열 버전 교체·운영에서 빼기·실행 불가·W 변경이면 열린 구간은 이어 붙이지 않는다. 판정 작업은 회차 처음에 그 회차 모델과 다른 열린 구간을 닫은 뒤 tick을 처리하고, 활성 모델이 없는 회차도 닫기만은 한다(4절)
 - 구간을 열 때: 같은 트랜잭션에서 구간 행을 INSERT한 뒤 그 id로 판정 행을 INSERT한다. 열려 있는 동안 T마다 `last_anomalous_tick_at`·`anomalous_ticks`·`max_score`(·사이 `not_ready_minutes`)를 갱신하고, 닫을 때 `status='closed'`·`closed_at`을 쓴다
 
 ### 8.1 표 `run_trend_episodes` [구현 — migration 035]
@@ -178,6 +190,7 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 ## 9. 등급·위험도 [확정 11/30 — 구현 전]
 
 - 시계열 T = **이상 징후**(ML, detection-decision.md 8절의 `anomaly_sign`과 같은 화면 등급). 위험도는 ML 규칙대로 단계 없음(`riskLevel=null`, detection-decision.md 6절). N = 정상, `not_ready`·`failed` = 미판정
+- PROCESS 판정 상세의 "당시 운영 머신러닝 모델"(`mlModels`, analysis-ui.md)에는 `frame=row` 모델만 보인다. 그 판정 시점 활성 집합 스냅샷에 시계열 항목이 있어도 그 판정에 쓰이지 않았다(시계열 결과는 11절 연결 자리에서만 보임)
 - PROCESS 판정의 `composite`·`k`·등급·위험도는 시계열 결과로 바뀌지 않는다. 시계열 모델은 PROCESS 판정 방법이 아니다(`n_ml` = 행 틀 모델 수, detection-decision.md 6절)
 - 사건(층 C) 구성원은 PROCESS 판정만이다(incidents.md). 사건과 시계열 구간의 연결은 뒤로 미룬다
 
@@ -196,7 +209,7 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
   - `정상`: `succeeded` ∧ `anomalous=false`
   - `이상 징후`: `anomalous=true`
   - `미판정(사유)`: `not_ready`·`failed`, 사유 = `cause`(`failure`면 `failure_code`). 원천 시각을 둘 다 읽지 못한 행은 연결할 칸이 없어 이 상태로 보인다(사유 "원천 시각 없음")
-- 늦게 도착: 그 PROCESS 판정 관측의 `persisted_at` > 연결된 판정 행 `evidence.window.watermarkAt`이면 "늦게 도착해 시계열 판정에 포함되지 않음"을 함께 보인다(상태는 그 tick 결과 그대로)
+- 포함 판단: PROCESS 행 하나가 연결 tick(`b + 1분`)에 들어갔는지는 그 판정 관측의 `data_observations.persisted_at` ≤ 연결 tick의 `evidence.window.watermarkAt`으로 판단한다(연결 칸이 창 마지막 칸이라 2절 포함 규칙과 같다). 넘으면 "늦게 도착해 시계열 판정에 포함되지 않음"을 함께 보인다(상태는 그 tick 결과 그대로)
 - 이 자리는 PROCESS 판정의 결과·등급·위험도를 바꾸지 않는다고 함께 표시한다
 - 조회 비용: 판정 1건당 유일 키 색인 1회 조회
 
@@ -211,6 +224,13 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 - 저장(migration 035, API만): `ops_user_notification_settings.include_trend`, `ops_user_notification_cursors.trend_read_through`, `ops_user_trend_notification_reads(actor_id, episode_id, read_through, read_at)`
 - API 응답 모양(항목 필드·정렬 순번·`unreadByType.trend`·SSE를 싣는 연결·설정 화면)과 notifications.md 개정은 WebUI 변경이 맡는다
 
+### 12.1 운영 상태 지표 [확정 11/30 — 구현 전]
+
+- 실행 단위: (키 × tick) 판정 행 1개(`run_trend_decisions` 1행)
+- 완료 시각 p95: 판정 행의 `decided_at − evidence.window.watermarkAt`의 p95(칸 확정 뒤 판정이 저장되기까지 걸린 시간)
+- 주의·점검 기준: `status='failed'`만 세는 것을 권고한다. `not_ready`(미판정)는 희소 키·새 키에서 흔한 정상 상태라 기준에 넣지 않는다. 화면의 기준값·문구 결정은 WebUI·사용자 몫
+- 집계: API가 `run_trend_decisions`에서 직접 센다(별도 집계 표·Detector 쓰기 없음)
+
 ## 13. 권한·저장 [구현 — migration 035]
 
 - `powercode_detector`: `run_trend_decisions` SELECT·INSERT, `run_trend_episodes` SELECT·INSERT·UPDATE, 두 identity 시퀀스 USAGE
@@ -221,6 +241,8 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 
 - 칸 닫힘 직전에 저장 시각을 받고 판정 작업이 읽은 뒤 커밋된 행은 그 칸에 빠지고 지연 건수에도 잡히지 않을 수 있다(작업 알림 종료 시각과 같은 종류의 한계, 드묾)
 - 늦게 도착 판단은 PROCESS 판정 관측(리비전)의 저장 시각 기준이다. 같은 실행의 앞 리비전이 기한 안에 저장됐으면 칸에는 앞 리비전 값으로 들어가 있을 수 있다
+- `END_TIME`이 있는 행이 START 칸은 닫혔고 END 칸은 아직 닫히기 전에 저장되면, 완료 지표(END 칸)에는 들어가고 유입(START 칸)에서는 빠진다(지연 도착으로만 셈, 드묾)
+- `coverage_unknown` 최소판 미사용 동안 수집이 멈춘 구간의 0건은 확인된 0으로 보인다(2절)
 - `new_key`는 재학습 전까지 풀리지 않는다(새 키·희소 키는 0건 중단을 잡지 못함)
 - 판정 행 수 = 판정 대상 키 수 × 1,440/일. 보존 기간·정리는 아직 없다(15절)
 
@@ -234,4 +256,5 @@ Status: draft — 계약·DB(migration 035)는 이 변경, 판정 작업·API·�
 
 ## 이력
 
+- 2026-11-30(검토 반영): `lastBin` 추가, 처리시간 이름 `elapsed*`로 고정, 포함 규칙(`persisted_at` ≤ 칸 닫힘 시각, 마지막 칸 = `watermarkAt`)·`coverage_unknown` 최소판 미사용·구간 닫기 두 경우·`ON CONFLICT` 0행이면 구간 갱신 없음·evidence 크기 재는 방식·운영 상태 지표·`mlModels` 원칙·한계 2줄
 - 2026-11-30: 초안(사용자 11/30 "디텍터/트레이너 구현" 지시, 틀마다 모델 1개 최소판). 판정 단위·칸·결과·evidence 키·구간 묶음·PROCESS 연결·알림 `trend` 확정, migration 035(두 표·알림 표 1개·022 열 2개)·역할 스크립트 반영. 판정 작업은 후속 구현

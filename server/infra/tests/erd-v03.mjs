@@ -54,6 +54,10 @@ assert.notEqual(rolesBefore030, rolesSql, 'database-roles.sql has the 030 grant 
 // Scenarios that apply the roles script at a 030~032 state get this version (rolesBefore030 above already cuts it with the 030 block).
 const rolesBefore033 = rolesSql.replace(/^-- 033: [\s\S]*?(?=^-- #78-Q10)/m, '');
 assert.notEqual(rolesBefore033, rolesSql, 'database-roles.sql has the 033 grant block before #78-Q10');
+// Roles script as of 033: the 035 block (right before #78-Q10, after 033) grants on the trend tables, which do not exist before 035.
+// emailAlerts033 re-applies the roles script at the 033 state with this version (rolesBefore030·rolesBefore033 above already cut it).
+const rolesBefore035 = rolesSql.replace(/^-- 035: [\s\S]*?(?=^-- #78-Q10)/m, '');
+assert.notEqual(rolesBefore035, rolesSql, 'database-roles.sql has the 035 grant block before #78-Q10');
 const demoRoleSql = await readFile(join(infra, 'scripts/demo-role.sql'), 'utf8');
 const v03Admin = {contract_version:'v03',status:'queued',producer_kind:'user',producer_key:'admin78',requested_by_actor_id:'admin78',
   requester_role:'admin',max_attempts:3,attempt_count:0};
@@ -293,7 +297,7 @@ try {
   await collectorMetrics030({ Client, port, connection, check, failures, migrations, migrationNames, rolesSql: rolesBefore033, parity, insert });
   await judgmentStore031({ connection, check, failures, migrations, migrationNames, parity, insert });
   await feedbackCorrection032({ Client, port, connection, check, failures, migrations, migrationNames, rolesSql: rolesBefore033, parity, insert });
-  await emailAlerts033({ Client, port, connection, check, failures, migrations, migrationNames, rolesSql, rolesBefore033, parity, insert });
+  await emailAlerts033({ Client, port, connection, check, failures, migrations, migrationNames, rolesSql: rolesBefore035, rolesBefore033, parity, insert });
   assert.equal(failures.length,0,failures.join('; '));
   console.log(`PASS ${checkCount} integration checks; no project runtime or customer data used`);
   passed = true;

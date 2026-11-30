@@ -1,5 +1,5 @@
 Created: 2026-10-12T02:06:03+09:00
-Updated: 2026-11-30T18:00:02+09:00
+Updated: 2026-11-30T21:18:01+09:00
 Author: contracts_page_reviewer
 Status: current
 
@@ -391,6 +391,17 @@ SELECT r.rolname,
 - 시험(2026-11-30, 1회): 버리는 PostgreSQL 17.11 컨테이너(네트워크 없음·tmpfs)에서 001~033 + 035(36개)·역할 스크립트 적용, 실제 역할(SET ROLE)로 Detector 구간 열기·갱신·닫기와 판정 5종(이상·정상·`not_ready`·`frame_mismatch`·`failure`) INSERT, 같은 tick `ON CONFLICT DO NOTHING` 첫 결과 유지, API 읽기·설정/경계 열·읽음 upsert·정리 DELETE, 거절 34건(CHECK 22·UNIQUE 2·FK 1·권한 9 — 사유·코드 NULL, 분 경계, frame·방법 id, W 상한 초과, 무한·NaN 점수, evidence 크기·형식, 열린 구간 중복, 런타임 역할 UPDATE·DELETE·다른 역할 접근), 역할 5개 권한·시퀀스 USAGE 일치, 새 표 트리거 0, 열·FK가 DBML과 같음, 035 재실행 42P07 거절. W 상한을 60으로 내린 뒤 다시 1회: 두 표 `lookback_minutes` 60 통과·61 거절, W=60·피처 64개 최악 evidence `octet_length(evidence::text)` = 12,057바이트로 저장 통과, 한 트랜잭션에서 구간 닫기(`clock_timestamp()`) 뒤 같은 키 새 구간 열기 통과. `method_id` CHECK를 `ml:<key>` 형식으로 넓힌 뒤 다시 1회: `ml:iforest` `frame_mismatch` 판정 행·`ml:eif` 구간 행 통과, 접두 없음·대문자·빈 키·공백 id 거절(23514), `notReady`를 넣은 최악 evidence 12,094바이트. `erd-v03.mjs` 전용 시나리오는 아직 없음(판정 작업 구현과 함께 추가)
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 뒤에 035 한 줄, `erd-v03.mjs`에 `rolesBefore035`(035 블록을 뺀 역할 스크립트)을 두고 033 시점에 역할 스크립트를 다시 적용하는 `emailAlerts033`에 넘김(`rolesBefore030`·`rolesBefore033`은 035 블록도 함께 뺌)
 
+## 036 시계열 판정 시각 색인
+
+- 파일 `036_trend_decision_time_index.sql`, 035 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 표 소유자로 실행. 문장 1개(`BEGIN` 없음, 018과 같음). 표·열·제약·트리거·함수·enum·권한 변경 없음 → `database-roles.sql` 변경 없음. 자동 down migration 없음, 되돌리기는 `DROP INDEX run_trend_decisions_model_decided_idx`
+- 왜: API 운영 상태 지표(`contracts/trend-decision.md` 12.1절)는 `run_trend_decisions`를 모델 버전 조건 + 최근 1시간·24시간(`decided_at` 범위)으로 직접 센다. 035 색인(유일 키 = 키·tick 순, `episode_id` 부분 색인)으로는 이 조건을 범위 탐색할 수 없어 표 전체를 읽는다. 판정 행 = 대상 키 수 × 1,440/일이고 보존 정리가 아직 없다
+- 형태 `(model_version_id, decided_at)`: 등호 열 다음 범위 열. 최신 판정부터 읽는 조회도 같은 색인을 역방향으로 탄다
+- 적용 방식: 일반 `CREATE INDEX`(018·030과 같은 근거). 문장 1개라 실패하면 아무것도 남지 않고 같은 파일을 다시 실행하면 된다. `CONCURRENTLY`는 트랜잭션 안에서 쓸 수 없고 실패·취소 때 INVALID 색인이 남는다. 성공 뒤 재실행은 42P07로 멈추고 아무것도 바뀌지 않음(`IF NOT EXISTS`를 쓰지 않음)
+- 잠금: 생성 동안 `run_trend_decisions`에 SHARE. 읽기는 막지 않고 Detector 시계열 tick 트랜잭션의 판정 INSERT는 기다렸다 진행된다(거부되지 않음). 열린 tick 트랜잭션이 있으면 생성이 먼저 그 COMMIT을 기다린다. 시간은 표 크기에 비례(작성 시점 운영 행 0). 표가 커져 쓰기를 몇 초도 기다리게 할 수 없으면 그때 `CONCURRENTLY`로 다시 본다
+- 배포 순서: 035 → 036. 이전·현재 Detector·API 모두 036 전후로 그대로 동작(색인만 추가)
+- 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 뒤에 036 한 줄. `erd-v03.mjs`는 migration 폴더를 읽어 번호 순서로 적용하므로 변경 없음
+- 시험(2026-11-30, 1회): 버리는 PostgreSQL 17.11 컨테이너(네트워크 없음·tmpfs)에서 `prepare-runtime-db.py` 순서로 001~036(38개)을 `psql -v ON_ERROR_STOP=1 -f`로 적용·역할 스크립트 적용, 색인 정의 `(model_version_id, decided_at)` btree·`indisvalid` 참, 036 재실행 42P07 거절(색인 수 그대로 4개). 같은 컨테이너에 worker 이미지로 `worker/tests/integration_trend_decision.py` 1회 통과(판정 76행), 그 DB에서 모델 버전 + 최근 1시간 상태별 집계가 이 색인 Index Scan(순차 탐색을 끈 계획 확인 — 행이 적어 실제 비용 비교는 아님)
+
 ## 큐와 소유권
 
 - 001의 `detection_logs/training_jobs`는 기존 물리 큐. 기존 Python helper의 payload·물리 lease 경로 보존
@@ -441,7 +452,7 @@ SELECT r.rolname,
 
 ## DBML과 SQL 대응
 
-- DBML은 001~035(024 [제안] 포함) 적용 후 최종 구조(컬럼·nullability·unique·FK·enum 순서). 물리 큐 5개도 명시. enum 순서는 PostgreSQL 추가 순서(`job_kind`의 `import_csv`는 explain 뒤)
+- DBML은 001~036(024 [제안] 포함) 적용 후 최종 구조(컬럼·nullability·unique·FK·enum 순서). 물리 큐 5개도 명시. enum 순서는 PostgreSQL 추가 순서(`job_kind`의 `import_csv`는 explain 뒤)
 - nullable FK는 `>?`, unique FK는 부모 `-` 자식 방향, nullable unique FK는 부모 `?-` 자식 방향으로 표시. 실제 FK 방향은 SQL/파싱 대응 시험으로 확인
 - attempt의 복합 FK 3개는 DBML의 exact-composite index 판정 한계로 `>`/`>?` 표시. 자식의 개별 PK/unique가 실제 1:1 제약을 보장한다는 주석 유지; 그림 경고를 없애려고 SQL 중복 인덱스를 추가하지 않음
 - `@dbml/core`는 현재 문법의 `dbmlv2` parser 사용. deprecated `dbml` parser는 optional 관계 문법을 지원하지 않음

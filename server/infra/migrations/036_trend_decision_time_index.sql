@@ -1,0 +1,14 @@
+-- 036: 시계열 판정 표의 모델 버전·판정 시각 색인(contracts/trend-decision.md 6절·12.1절). 표·열·제약·트리거·함수·enum·권한은 바꾸지 않는다.
+-- 왜: API 운영 상태 지표(12.1절)는 run_trend_decisions를 모델 버전 조건 + 최근 1시간·24시간(decided_at 범위)으로 직접 센다.
+--   035 색인(유일 키 = 키·tick 순, episode_id 부분 색인)으로는 이 조건을 범위 탐색할 수 없어 판정 표 전체를 읽는다.
+--   판정 행 = 대상 키 수 × 1,440/일이고 보존 정리가 아직 없어(15절) 표가 계속 자란다.
+-- 형태 (model_version_id, decided_at): 등호 열(버전) 다음 범위 열(시각). 최신 판정부터 읽는 조회도 같은 색인을 역방향으로 탄다.
+-- 전제: 035 적용 뒤 1회 실행(psql -v ON_ERROR_STOP=1 -f), 표 소유자로 실행. 새 표 없음 → scripts/database-roles.sql 변경 없음.
+--   자동 down migration 없음(되돌리기는 DROP INDEX run_trend_decisions_model_decided_idx, 이전 Detector·API는 이 색인을 모른다).
+-- 일반 CREATE INDEX(018·030과 같은 근거): 문장 1개(BEGIN 없음)라 실패하면 아무것도 남지 않고 같은 파일을 다시 실행하면 된다.
+--   CONCURRENTLY는 트랜잭션 안에서 쓸 수 없고, 실패·취소 때 INVALID 색인이 남는다.
+-- 잠금: 생성이 끝날 때까지 run_trend_decisions에 SHARE. 읽기는 막지 않고, Detector 시계열 tick 트랜잭션의 판정 INSERT는 기다렸다가 진행된다
+--   (거부되지 않음). 열린 tick 트랜잭션이 있으면 생성이 먼저 그 COMMIT을 기다린다. 시간은 표 크기에 비례(작성 시점 운영 행 0).
+--   표가 커져 쓰기를 몇 초도 기다리게 할 수 없으면 그때 CONCURRENTLY(트랜잭션 밖 단독 실행·INVALID 확인)로 다시 본다.
+-- 재실행: 성공 뒤 다시 실행하면 42P07로 멈추고 아무것도 바뀌지 않는다. IF NOT EXISTS를 쓰지 않는 근거: 같은 이름의 다른 정의를 조용히 넘기지 않게 한다(018과 같음).
+CREATE INDEX run_trend_decisions_model_decided_idx ON run_trend_decisions(model_version_id, decided_at);

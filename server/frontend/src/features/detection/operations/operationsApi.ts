@@ -30,6 +30,8 @@ export type MethodStatus = {
   causes: { cause: string; count: number }[];
   lastRunAt: string | null;
   elapsedP95Ms: number | null;
+  /** 시계열 모델 항목만 'trend'(run_trend_decisions에서 셈 — 실행 = 대상 × 분, 처리 시간 p95 = 칸 확정 뒤 판정까지). 행 항목은 키 없음. */
+  frame?: "trend";
 };
 export type MethodStatusReport = {
   period: MethodPeriod;

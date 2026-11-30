@@ -9,6 +9,11 @@ type Options = {
   tokenValid?: () => boolean;
   /** `after` 다음 이벤트를 커서 순서로 최대 `pageSize`건 읽는다. */
   readEvents: (after: string) => Promise<DecisionEvent[]>;
+  /**
+   * 판정 이벤트 뒤에 같은 주기에 보낼 추가 이벤트(예: 시계열 구간 `trend`). `id:` 줄 없이 보낸다 — 연결 커서(Last-Event-ID)는 판정 순번 하나로 그대로 둔다.
+   * 놓친 추가 이벤트는 재연결 뒤 화면이 목록을 다시 읽어 메운다(추가 이벤트는 다시 읽으라는 신호일 뿐).
+   */
+  readExtra?: () => Promise<{ event: string; data: unknown }[]>;
   /** SSE `event:` 이름. 없으면 decision(기존 소비자 형식). */
   eventName?: (event: DecisionEvent) => string;
   /** 조회 주기. */
@@ -116,6 +121,13 @@ export async function streamDecisionEvents(res: Response, options: Options): Pro
           after = event.eventId;
         }
         if (events.length < pageSize) break;
+      }
+      if (options.readExtra) {
+        const extra = await options.readExtra();
+        for (const item of extra) {
+          if (!tokenValid() || !writable()) return;
+          if (!await write(`event: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`)) return;
+        }
       }
       if (now() - keepaliveAt >= keepaliveMs && tokenValid()) {
         keepaliveAt = now();

@@ -17,16 +17,46 @@ function route(handler: (req: AuthenticatedRequest, res: Response) => Promise<vo
   };
 }
 
+/**
+ * 시계열 구간 이벤트 읽기(연결마다 하나): 연결 시점의 최대 구간 id 다음부터 id 순으로 읽는다(Detector가 advisory lock(81744,0) 아래에서 써서 id 순서 = 커밋 순서,
+ * trend-decision.md 12절). 방어로 최근 10초 안에 열린 구간을 함께 다시 읽고 이미 보낸 id는 건너뛴다(번호는 앞인데 늦게 보인 행). 색인: PK 범위 + recent_idx(opened_at).
+ */
+const TREND_EVENT_OVERLAP_SEC = 10;
+const TREND_EVENT_PAGE = 100;
+async function trendEventReader() {
+  const { rows: [{ top }] } = await getDatabasePool().query('SELECT coalesce(max(id),0)::text AS top FROM run_trend_episodes');
+  let after = BigInt(top);
+  const sent = new Set<string>();
+  return async () => {
+    const { rows } = await getDatabasePool().query(`SELECT id::text AS id,source_id AS "sourceId",adapter_type AS "adapterType",process_id AS "processId",
+        to_char(opened_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "openedAt"
+      FROM run_trend_episodes WHERE id>$1::bigint OR opened_at>=clock_timestamp()-make_interval(secs=>$2::integer)
+      ORDER BY id LIMIT ${TREND_EVENT_PAGE}`, [after.toString(), TREND_EVENT_OVERLAP_SEC]);
+    const fresh = rows.filter((row) => !sent.has(row.id));
+    for (const row of fresh) {
+      sent.add(row.id);
+      if (BigInt(row.id) > after) after = BigInt(row.id);
+    }
+    // 겹쳐 읽기 범위 밖 id는 다시 나오지 않으므로 기억을 줄인다.
+    if (sent.size > 1000) for (const id of [...sent].slice(0, sent.size - 1000)) sent.delete(id);
+    return fresh.map((row) => ({ event: 'trend', data: { episodeId: row.id, sourceId: row.sourceId, adapterType: row.adapterType, processId: row.processId, openedAt: row.openedAt } }));
+  };
+}
+
 router.get('/events', route(async (req, res) => {
   const cursor = req.headers['last-event-id'] ?? req.query.after ?? '0';
   if (typeof cursor !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(cursor) || BigInt(cursor) > 9223372036854775807n) {
     res.status(400).json({code:'invalid_event_cursor'});return;
   }
   // include=interims: 중간 판정 기록 이벤트(012 event_kind first_anomaly·evidence_added·superseded·no_final)도 `event: interim`으로 보낸다.
-  // 없으면 기존과 같이 최종 판정 이벤트(`event: decision`)만 보낸다(기존 소비자 호환). 커서는 두 경우 모두 run_decision_events 순번 하나.
+  // include=trend(또는 interims,trend): 새 시계열 이상 구간(035)을 `event: trend`로 보낸다(id 줄 없음, trend-decision.md 12절).
+  // 없으면 기존과 같이 최종 판정 이벤트(`event: decision`)만 보낸다(기존 소비자 호환). 커서는 어느 경우든 run_decision_events 순번 하나.
   const include = req.query.include;
-  if (include !== undefined && include !== 'interims') { res.status(400).json({code:'invalid_event_include'});return; }
-  const interims = include === 'interims';
+  const parts = typeof include === 'string' ? include.split(',') : [];
+  if (include !== undefined && (typeof include !== 'string' || !parts.length || parts.some((part) => part !== 'interims' && part !== 'trend')
+    || new Set(parts).size !== parts.length)) { res.status(400).json({code:'invalid_event_include'});return; }
+  const interims = parts.includes('interims');
+  const trend = parts.includes('trend') ? await trendEventReader() : undefined;
   // 0.25초 주기로 읽고, 한 번에 LIMIT(pageSize)건이 꽉 차면 같은 주기 안에서 커서를 이어 다시 읽는다(주기당 상한 있음).
   await streamDecisionEvents(res, {
     after: cursor,
@@ -38,6 +68,7 @@ router.get('/events', route(async (req, res) => {
       return !!user && user.userType === req.user!.userType && user.email === req.user!.email;
     },
     eventName: (event) => event.eventKind === 'final' ? 'decision' : 'interim',
+    readExtra: trend,
     readEvents: async (after) => {
       const result = await getDatabasePool().query(`SELECT e.id::text AS "eventId",e.event_kind AS "eventKind",d.id,d.status,
           d.config_version_id AS "configVersionId",d.rule_status AS "ruleStatus",d.ml_status AS "mlStatus",

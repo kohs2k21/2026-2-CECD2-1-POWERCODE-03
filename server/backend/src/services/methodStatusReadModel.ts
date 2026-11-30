@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import { projectHardRules, type StoredHardRule } from '../ruleset/ruleSetContract.js';
+import { TREND_STATUS_SQL } from './trendReadModel.js';
 
 /**
  * GET /api/operations/method-status(operations-ui.md 방법별 운영 상태 절): 지금 운영 중인 방법(켜진 이상 규칙·이상 징후 규칙·활성 모델)마다
@@ -8,6 +9,8 @@ import { projectHardRules, type StoredHardRule } from '../ruleset/ruleSetContrac
  * - 처리 시간 = elapsedMs p95(시도 기한 기준점부터 결과까지, 순수 소요 시간 아님)
  * - 모델은 methodId가 같아도 지금 활성 버전(modelVersionId)의 결과만 센다. 이전 버전 결과는 그 버전의 것이다
  * - v1·v3 판정 행은 방법별 결과가 없어 따로 센다. 판정 행 없이 실패한 detect 작업은 오류 코드별로 따로 센다
+ * 시계열 틀 활성 모델(활성 집합 항목 frame='trend')은 PROCESS 판정 방법이 아니라 판정 표 대신 035 run_trend_decisions에서 센다(trend-decision.md 12.1):
+ *   실행 = (키 × tick) 판정 행, 처리 시간 p95 = decided_at − evidence.window.watermarkAt, 그 항목에 frame:'trend'를 붙인다(행 항목은 키 없음 — 기존 응답 그대로).
  * 기존 표만 읽는다(마이그레이션 없음). decided_at 인덱스가 없어 기간 조건은 표를 훑는다. 그래서 판정 표는 한 번만 읽고 evidence에서
  * methodResults만 한 번 꺼내 그 결과(MATERIALIZED)로 모든 수를 센다. 요청 전체 DB 시간 상한 10초(문장마다 남은 시간을 statement_timeout으로), 넘으면 503(부분 결과 없음).
  */
@@ -22,7 +25,7 @@ const SORT_WORK_MEM = '64MB';
 const RULE_HISTORY_LIMIT = 1000;
 const ISO = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
-type Current = { methodId: string; category: 'hard' | 'soft' | 'ml'; modelVersionId: string | null; enabledSince: string | null };
+type Current = { methodId: string; category: 'hard' | 'soft' | 'ml'; modelVersionId: string | null; enabledSince: string | null; frame?: 'trend' };
 type StatRow = {
   methodId: string; modelVersionId: string | null; runs: number; succeeded: number; notReady: number; failed: number; anomalous: number;
   timeouts: number; lastRunAt: string | null; elapsedP95Ms: number | null;
@@ -51,7 +54,7 @@ async function currentRules(db: Pick<PoolClient, 'query'>): Promise<{ revision: 
 }
 
 async function currentModels(db: Pick<PoolClient, 'query'>): Promise<{ revision: number; methods: Current[] }> {
-  const { rows: [set] } = await db.query<{ revision: string; models: { configVersionId: string; modelKey: string; activatedAtRevision: number }[] | null }>(
+  const { rows: [set] } = await db.query<{ revision: string; models: { configVersionId: string; modelKey: string; activatedAtRevision: number; frame?: string }[] | null }>(
     'SELECT active_model_set_revision::text AS revision,active_models AS models FROM ops_operational_state');
   if (!set) throw new Error('operational_state_unavailable');
   const models = set.models ?? [];
@@ -60,7 +63,8 @@ async function currentModels(db: Pick<PoolClient, 'query'>): Promise<{ revision:
   const at = new Map(rows.map((row) => [Number(row.revision), row.at]));
   return {
     revision: Number(set.revision),
-    methods: models.map((model) => ({ methodId: `ml:${model.modelKey}`, category: 'ml' as const, modelVersionId: model.configVersionId, enabledSince: at.get(Number(model.activatedAtRevision)) ?? null })),
+    methods: models.map((model) => ({ methodId: `ml:${model.modelKey}`, category: 'ml' as const, modelVersionId: model.configVersionId, enabledSince: at.get(Number(model.activatedAtRevision)) ?? null,
+      ...(model.frame === 'trend' ? { frame: 'trend' as const } : {}) })),
   };
 }
 
@@ -116,18 +120,25 @@ export async function readMethodStatus(pool: Pick<Pool, 'connect'>, period: Meth
     // 방법별 p95 정렬(24시간 판정 5만 건이면 방법 결과 약 40만 행)이 디스크로 넘치지 않게 이 트랜잭션에서만 정렬 메모리를 늘린다.
     await client.query(`SET LOCAL work_mem='${SORT_WORK_MEM}'`);
     const { rows: [counted] } = await budgeted.query(PERIOD_SQL, [window.fromAt, window.untilAt]) as { rows: PeriodRow[] };
+    // 시계열 모델: 활성 시계열 버전이 있을 때만 판정 표를 읽는다(없으면 문장 없음 — 기존 요청과 같은 문장 수).
+    const trendVersions = models.methods.filter((method) => method.frame === 'trend').map((method) => method.modelVersionId as string);
+    const trend = trendVersions.length
+      ? (await budgeted.query(TREND_STATUS_SQL, [window.fromAt, window.untilAt, trendVersions]) as { rows: Pick<PeriodRow, 'stats' | 'causes'>[] }).rows[0]
+      : { stats: [], causes: [] };
     await client.query('COMMIT');
     const key = (methodId: string, version: string | null) => `${methodId}|${version ?? ''}`;
     const byKey = new Map(counted.stats.map((row) => [key(row.methodId, row.modelVersionId), row]));
+    const trendByKey = new Map(trend.stats.map((row) => [key(row.methodId, row.modelVersionId), row]));
     const methods = [...rules.methods, ...models.methods].map((method) => {
       const version = method.modelVersionId?.toLowerCase() ?? null;
-      const row = byKey.get(key(method.methodId, version));
+      const row = (method.frame === 'trend' ? trendByKey : byKey).get(key(method.methodId, version));
+      const causes = method.frame === 'trend' ? trend.causes : counted.causes;
       return {
         ...method,
         runs: row?.runs ?? 0, succeeded: row?.succeeded ?? 0, notReady: row?.notReady ?? 0, failed: row?.failed ?? 0,
         anomalous: row?.anomalous ?? 0, timeouts: row?.timeouts ?? 0, lastRunAt: row?.lastRunAt ?? null,
         elapsedP95Ms: row?.elapsedP95Ms === null || row?.elapsedP95Ms === undefined ? null : Number(row.elapsedP95Ms),
-        causes: counted.causes.filter((item) => item.methodId === method.methodId && item.modelVersionId === version).map(({ cause, count }) => ({ cause, count })),
+        causes: causes.filter((item) => item.methodId === method.methodId && item.modelVersionId === version).map(({ cause, count }) => ({ cause, count })),
       };
     });
     return {

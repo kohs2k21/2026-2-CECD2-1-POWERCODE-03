@@ -33,7 +33,7 @@ def main():
     if parsed.hostname not in ('localhost','127.0.0.1') or parsed.path!='/postgres':
         raise SystemExit('only a local postgres admin URL is permitted')
     with psycopg.connect(url,autocommit=True) as admin:
-        for name in ('qa_research_pipeline','qa_pipeline','qa_trainer_service','qa_metrics_service','qa_synthetic_service','qa_prepared_csv_service','qa_operations_service','qa_rule_set_service','qa_rule_set_models','qa_active_models_service','qa_analysis_service','qa_detection_decision','qa_notifications_service','qa_feature_sets_service','qa_response_codes_service','qa_email_alerts_service'):
+        for name in ('qa_research_pipeline','qa_pipeline','qa_trainer_service','qa_metrics_service','qa_synthetic_service','qa_prepared_csv_service','qa_operations_service','qa_rule_set_service','qa_rule_set_models','qa_active_models_service','qa_analysis_service','qa_analysis_trend_service','qa_detection_decision','qa_notifications_service','qa_feature_sets_service','qa_response_codes_service','qa_email_alerts_service'):
             # Existing QA databases fail here; no DROP or existing-schema changes.
             admin.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(name)))
             database_url=urlunsplit(parsed._replace(path='/'+name))

@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { decisionBasisLabels, includeJobsLabel, riskFloorLabels, savedSettingsMessage } from "@/features/notifications/notificationLabels";
+import { trendText } from "@/features/trend/trendLabels";
 import {
   NOTIFICATION_WINDOW_DAYS,
   decisionBases,
@@ -54,7 +55,7 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 const parseWindowDays = (text: string) => (/^\d{1,2}$/.test(text.trim()) && isWindowDays(Number(text.trim())) ? Number(text.trim()) : null);
 
 /**
- * 알림 대상(와이어프레임 #93 notifSettings): 알릴 판정 기준 3택 · 위험도 하한 · 위험도 미정 포함 · 작업 알림(관리자만) · 알림 조회 기간(일). 계정별 서버 저장(PUT /api/me/settings).
+ * 알림 대상(와이어프레임 #93 notifSettings): 알릴 판정 기준 3택 · 위험도 하한 · 위험도 미정 포함 · 시계열 이상 구간 알림(모든 사용자) · 작업 알림(관리자만) · 알림 조회 기간(일). 계정별 서버 저장(PUT /api/me/settings).
  * 앞의 세 값과 작업 알림은 바꾸면 바로 저장해 알림 목록·배지에 적용한다. 조회 기간은 숫자 입력이라 [저장]으로 저장한다(1~30 정수 밖이면 입력 오류 표시·저장 비활성).
  * 저장 중에는 입력을 잠근다. 실패하면 오류를 보이고, 앞의 세 값은 서버 값으로 되돌리며 조회 기간은 입력한 값을 그대로 둬 다시 저장할 수 있게 한다
  * (서버 저장값은 바뀌지 않음). 저장 성공 뒤 조회 기간 입력값을 비우고 알림 목록·배지를 다시 조회한다(useSaveMySettings).
@@ -73,7 +74,7 @@ const NotificationTargets = ({ currentUser }: { currentUser: AuthUser }) => {
   const change = (patch: Partial<Settings>, onSaved?: () => void) => {
     setStatus("");
     const next = { decisionBasis: value.decisionBasis, minRiskLevel: value.minRiskLevel, includeUnrated: value.includeUnrated, windowDays: value.windowDays,
-      includeJobs: value.includeJobs, ...patch };
+      includeJobs: value.includeJobs, includeTrend: value.includeTrend, ...patch };
     save.mutate({ notifications: next }, { onSuccess: () => { onSaved?.(); setStatus(savedSettingsMessage(currentUser.userType)); } });
   };
   const locked = save.isPending;
@@ -125,6 +126,16 @@ const NotificationTargets = ({ currentUser }: { currentUser: AuthUser }) => {
           <Label htmlFor="notif-unrated">위험도 미정 포함</Label>
         </div>
         <p className="text-sm text-muted-foreground">단계가 정해지지 않은 근거(머신러닝 모델 등)가 있는 이상도 알립니다.</p>
+      </div>
+      {/* 시계열 이상 구간 알림(모든 사용자): 위험도가 없어 "위험도 미정 포함"이 켜져 있을 때만 보인다(trend-decision.md 12절) — 그때만 고를 수 있다. */}
+      <div className="flex items-center gap-2">
+        <Checkbox
+          id="notif-trend"
+          checked={value.includeTrend}
+          disabled={locked || !value.includeUnrated}
+          onCheckedChange={(checked) => change({ includeTrend: checked === true })}
+        />
+        <Label htmlFor="notif-trend">{trendText.includeTrendLabel}</Label>
       </div>
       {currentUser.userType === "admin" && (
         <div className="flex items-center gap-2">

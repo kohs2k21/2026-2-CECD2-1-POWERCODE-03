@@ -20,7 +20,7 @@ import {
   type UnreadCount, keepProtocolAlert } from "./notificationsApi";
 
 /** 읽음·이상 유지 응답의 배지 값(미확인 수 조회와 같은 모양). */
-const countOf = ({ latestSeq, latestJobAt, unreadCount, unreadByType }: UnreadCount): UnreadCount => ({ latestSeq, latestJobAt, unreadCount, unreadByType });
+const countOf = ({ latestSeq, latestJobAt, latestTrendAt, unreadCount, unreadByType }: UnreadCount): UnreadCount => ({ latestSeq, latestJobAt, latestTrendAt, unreadCount, unreadByType });
 
 export const notificationListQueryName = "notifications-list";
 export const unreadCountQueryName = "notifications-unread";

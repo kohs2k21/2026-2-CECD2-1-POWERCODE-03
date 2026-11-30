@@ -14,6 +14,9 @@ export const paths = {
   /** 사건 보기(층 C, contracts/incidents-ui.md). */
   analysisIncidents: "/analysis/incidents",
   analysisIncident: (incidentId: string) => `/analysis/incidents/${encodeURIComponent(incidentId)}`,
+  /** 시계열 이상 구간(시안): 목록 → 구간 상세. */
+  analysisTrends: "/analysis/trends",
+  analysisTrend: (episodeId: string) => `/analysis/trends/${encodeURIComponent(episodeId)}`,
   settings: "/settings",
   detection: "/detection",
   detectionOperations: "/detection/operations",
@@ -147,6 +150,8 @@ const appPathPatterns: RegExp[] = [
   /^\/analysis\/d\/[^/]+$/,
   /^\/analysis\/incidents$/,
   /^\/analysis\/incidents\/[^/]+$/,
+  /^\/analysis\/trends$/,
+  /^\/analysis\/trends\/[^/]+$/,
   /^\/settings$/,
   /^\/detection\/operations$/,
   /^\/detection\/operations\/replace$/,

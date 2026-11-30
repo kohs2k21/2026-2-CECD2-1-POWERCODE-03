@@ -158,14 +158,14 @@ const listCalls = () => requested.filter((r) => r.path === "/api/analysis/decisi
   await wait(() => app.shown().includes("TX-d-1"), "list row rendered");
   const side = app.renderer.root.findByProps({ id: "analysis-categories" });
   assert.deepEqual(side.findAllByType("a").map((a) => text(a.children)), [
-    "전체13", "이상3", "이상 징후1", "정상4", "판정 중·중간 판정2", "정상 여부 미확인3", "판정 실패·대체3", "보류1", "완료0", "사건 보기",
-  ], "사건 보기(층 C, contracts/incidents-ui.md 5절) is the separated group below 분류함, without a count");
+    "전체13", "이상3", "이상 징후1", "정상4", "판정 중·중간 판정2", "정상 여부 미확인3", "판정 실패·대체3", "보류1", "완료0", "사건 보기", "이상 구간",
+  ], "사건 보기(층 C, contracts/incidents-ui.md 5절) is the separated group below 분류함, without a count; 시계열 › 이상 구간 below it (count = open episodes, none when unknown)");
   assert.ok(side.findAllByType("a")[3].props.href.includes("category=normal"), "normal category link reaches the API value");
-  assert.deepEqual(side.findAll((node) => node.type === "h2").map((h) => text(h.children)), ["판정", "분류함", "사건"]);
+  assert.deepEqual(side.findAll((node) => node.type === "h2").map((h) => text(h.children)), ["판정", "분류함", "사건", "시계열"]);
   assert.equal(side.findAllByType("a")[0].props["aria-current"], "page");
   // 사이드바 아이콘(사용자 11/05): 판정 결과별 그룹도 항목마다 서로 다른 아이콘
   const resultIcons = side.findAllByType("a").map((a) => iconNames(a));
-  assert.deepEqual(resultIcons, [["inbox"], ["alert-octagon"], ["alert-circle"], ["shield-check"], ["clock"], ["question-mark"], ["circle-x"], ["folder-open"], ["circle-check"], ["timeline-event"]]);
+  assert.deepEqual(resultIcons, [["inbox"], ["alert-octagon"], ["alert-circle"], ["shield-check"], ["clock"], ["question-mark"], ["circle-x"], ["folder-open"], ["circle-check"], ["timeline-event"], ["chart-line"]]);
   assert.equal(new Set(resultIcons.flat()).size, resultIcons.length, "each category has its own icon");
   assert.deepEqual(iconNames(headingOf(app, "전체 판정")), ["inbox"], "list heading category icon");
   const views = side.findByProps({ role: "group", "aria-label": "분류 보기" }).findAllByType("button");
@@ -221,10 +221,10 @@ const listCalls = () => requested.filter((r) => r.path === "/api/analysis/decisi
   assert.ok(listCalls().at(-1).search.includes("category=risk_all"), "risk 전체 reaches the API");
   await wait(() => text(app.renderer.root.findByProps({ id: "analysis-categories" }).children).includes("위험도 미정2"), "risk view sidebar");
   const riskSide = app.renderer.root.findByProps({ id: "analysis-categories" });
-  assert.deepEqual(riskSide.findAllByType("a").map((a) => text(a.children)), ["전체4", "위험1", "주의1", "참고0", "위험도 미정2", "보류1", "완료0", "사건 보기"]);
+  assert.deepEqual(riskSide.findAllByType("a").map((a) => text(a.children)), ["전체4", "위험1", "주의1", "참고0", "위험도 미정2", "보류1", "완료0", "사건 보기", "이상 구간"]);
   // 위험도·분류함 그룹 아이콘(위험도 미정 포함)
   assert.deepEqual(riskSide.findAllByType("a").map((a) => iconNames(a)),
-    [["inbox"], ["flame"], ["alert-triangle"], ["info-circle"], ["help-circle"], ["folder-open"], ["circle-check"], ["timeline-event"]]);
+    [["inbox"], ["flame"], ["alert-triangle"], ["info-circle"], ["help-circle"], ["folder-open"], ["circle-check"], ["timeline-event"], ["chart-line"]]);
   const unratedLabel = riskSide.findAllByType("a")[4].findAll((node) => node.type === "span" && text(node.children) === "위험도 미정")[0];
   assert.ok(unratedLabel.props.className.includes("text-body") && unratedLabel.props.className.includes("text-muted-foreground"), "위험도 미정 is muted");
   assert.equal(riskButton().props["aria-pressed"], true);
@@ -246,7 +246,7 @@ const listCalls = () => requested.filter((r) => r.path === "/api/analysis/decisi
   const app = await mount("/analysis");
   await wait(() => app.shown().includes("TX-d-1"), "default list rendered");
   const side = app.renderer.root.findByProps({ id: "analysis-categories" });
-  assert.deepEqual(side.findAll((node) => node.type === "h2").map((h) => text(h.children)), ["위험도", "분류함", "사건"]);
+  assert.deepEqual(side.findAll((node) => node.type === "h2").map((h) => text(h.children)), ["위험도", "분류함", "사건", "시계열"]);
   assert.equal(side.findAllByType("a")[0].props["aria-current"], "page", "risk 전체 is current");
   assert.ok(listCalls()[0].search.includes("category=risk_all"));
   assert.equal(location(app.router), "/analysis", "default address has no category");

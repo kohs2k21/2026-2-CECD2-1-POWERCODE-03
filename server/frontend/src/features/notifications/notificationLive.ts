@@ -18,6 +18,8 @@ export const initialNotificationLiveState = (): NotificationLiveState => ({
 type Subscription = {
   after: string;
   onEvent(event: unknown, id: string): void;
+  /** 새 시계열 이상 구간 신호(순번 없음). */
+  onTrend?(event: unknown): void;
   onOpen(): void;
   onDisconnect(error: string | null): void;
 };
@@ -36,15 +38,17 @@ type Options = {
   clearTimer?: (timer: TimerHandle) => void;
 };
 
-type Boundary = { seq: bigint; jobAt: string | null; settings: string };
+type Boundary = { seq: bigint; jobAt: string | null; trendAt?: string | null; settings: string };
 const boundaryOf = (snapshot: NotificationList): Boundary => ({
-  seq: BigInt(snapshot.latestSeq), jobAt: snapshot.latestJobAt, settings: JSON.stringify(snapshot.settings),
+  seq: BigInt(snapshot.latestSeq), jobAt: snapshot.latestJobAt, trendAt: snapshot.latestTrendAt, settings: JSON.stringify(snapshot.settings),
 });
 
 /** 초기 이력·설정 변경·근거 추가는 새 알림으로 표시하지 않는다. 개수 대신 서버 알림 경계를 비교한다. */
 export const isNewNotification = (item: NotificationItem, previous: Boundary) => {
   if (!item.unread) return false;
   if (item.type === "job") return previous.jobAt === null || item.notifiedAt > previous.jobAt;
+  // 시계열 항목: 판정 순번이 아니라 구간 열린 시각으로 판단(작업 항목과 같은 방식).
+  if (item.type === "trend") return previous.trendAt === null || previous.trendAt === undefined || item.notifiedAt > previous.trendAt;
   if (BigInt(item.seq) <= previous.seq) return false;
   if (item.type === "protocol") return item.protocol.resolution === null;
   return item.reason === "opened" || item.reason === "risk_raised";
@@ -146,6 +150,10 @@ export function createNotificationMonitor(options: Options) {
         if (!live()) return;
         if (BigInt(id) > BigInt(cursor)) cursor = id;
         schedule(NOTIFICATION_REFRESH_MS);
+      },
+      // 새 시계열 구간: 판정 이벤트처럼 모아 보지 않고 곧 다시 읽는다(드묾).
+      onTrend: () => {
+        if (live()) schedule(NOTIFICATION_RESUME_MS);
       },
       onOpen: () => {
         if (!live()) return;

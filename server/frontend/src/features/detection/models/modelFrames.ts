@@ -40,7 +40,7 @@ export const frameText = {
   noVersions: (name: string) => `${name}의 학습된 버전이 없습니다.`,
   slot: "자리",
   /** 운영 설정 운영 모델 표 설명(model-version.md "두 틀 — 활성 집합 규칙" 절): 틀마다 1개, 같은 틀이면 교체, 빈 틀이면 추가. */
-  slotCaption: "틀마다 1개 운영 · 같은 틀이면 교체(알고리즘이 달라도), 빈 틀이면 추가",
+  slotCaption: "틀마다 1개 운영 · 같은 틀이면 교체, 빈 틀이면 추가",
   slotModel: "자리 · 모델",
   emptySlot: (name: string) => `운영 중인 ${name}이 없습니다`,
   noTrainable: "학습할 수 있는 알고리즘 없음",

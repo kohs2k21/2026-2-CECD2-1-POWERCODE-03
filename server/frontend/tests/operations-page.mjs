@@ -205,7 +205,7 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   const emptySlot = app.renderer.root.findAll((node) => node.type === "tr" && node.props["data-empty-slot"] === "trend")[0];
   assert.equal(text(emptySlot.children), "시계열 모델없음운영 중인 시계열 모델이 없습니다 · 학습할 수 있는 알고리즘 없음(Extended Isolation Forest research_only)");
   assert.ok(app.renderer.root.findAll((node) => node.type === "th").some((node) => text(node.children) === "자리 · 모델"));
-  assert.ok(app.shown().includes("틀마다 1개 운영 · 같은 틀이면 교체(알고리즘이 달라도), 빈 틀이면 추가"));
+  assert.ok(app.shown().includes("틀마다 1개 운영 · 같은 틀이면 교체, 빈 틀이면 추가"));
   assert.ok(!app.shown().includes("모델 종류마다 운영 버전 1개"));
   assert.ok(app.shown().includes("판정 없이 실패 4건 · 최근 1시간 · 작업 실패 1 · 룰 세트 읽기 실패 1 · operational_state_unavailable 2 · 방법별 집계와 별도"));
   assert.ok(app.shown().includes("2a91e6d7 · V3 → 4d2f7c10 · V4"));

@@ -34,6 +34,8 @@ services:
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-}
       # 메일 알림 SMTP 비밀번호 암호화 키(선택, base64 32바이트). 비우면 /app/data/settings-secret.key를 처음 저장할 때 만들어 쓴다(contracts/email-alerts.md).
       SETTINGS_SECRET_KEY: ${SETTINGS_SECRET_KEY:-}
+      # 푸시 알림 서명 연락처(선택, https 주소 또는 mailto 주소). 비우면 가장 먼저 만든 관리자 계정의 메일 주소를 쓴다(contracts/push-alerts.md 6절).
+      PUSH_VAPID_SUBJECT: ${PUSH_VAPID_SUBJECT:-}
     volumes:
       - type: bind
         source: ${AUTH_DATA_DIR:?Set the existing user data directory}

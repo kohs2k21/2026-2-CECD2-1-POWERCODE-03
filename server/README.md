@@ -30,6 +30,8 @@ The backend listens on `PORT` (default `5001`) and requires `JWT_SECRET`. Option
 
 When running frontend and backend on different ports, set `VITE_API_BASE_URL` to the backend origin before starting Vite or building the frontend. There is no default Vite API proxy. For local PowerShell development, run `$env:VITE_API_BASE_URL = 'http://localhost:5001'` in the frontend terminal, then `pnpm dev` from `server/frontend`. Omit this variable only when your deployment routes `/api` from the frontend's origin to the backend. This frontend variable is embedded at build time and must never contain a secret.
 
+Web push alerts (`contracts/push-alerts.md`) need an https origin, migration 037 and outbound 443 from the API to the browser push services. The API creates its signing key file (`push-vapid.json`) next to `users.json` on first use; optional overrides are `PUSH_VAPID_PUBLIC_KEY` + `PUSH_VAPID_PRIVATE_KEY`, `PUSH_VAPID_KEY_FILE` and `PUSH_VAPID_SUBJECT`.
+
 To serve the app under a path prefix, build with `VITE_BASE_PATH` (compose: `WEB_BASE_PATH` in `infra/.env`, default `/`). The company address `https://aihub.inzent.com/dongguk/` needs `/dongguk/`: assets, router basename, same-origin `/api` calls and the web manifest then resolve under that prefix, while nginx and the backend keep their root paths because the proxy strips the prefix. A prefixed build does not work when opened directly at the server root (`http://<server>:8080/`).
 
 Set values through the local shell or a deployment secret manager. This repository contains no credential values and does not require a checked-in `.env` file. Do not print secrets or create committed `.env` files.

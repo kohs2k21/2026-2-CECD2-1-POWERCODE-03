@@ -197,7 +197,7 @@ SELECT r.rolname,
 - 읽기 기준(DB 강제 아님): 실행별 최신 판정 = `PARTITION BY d.execution_id ORDER BY o.revision_no DESC NULLS LAST, d.decided_at DESC, d.event_sequence DESC`. 해제·구성원 수는 읽을 때 계산
 - append-only: 4표 모두 `BEFORE UPDATE OR DELETE OR TRUNCATE FOR EACH STATEMENT` 트리거(004 `erd_v03_immutable()` 재사용, 015 방식. 006 행 단위보다 TRUNCATE·0행 문장까지 넓게 거부) + 권한 SELECT·INSERT만. 신뢰 경계는 015와 같음
 - 권한: `powercode_detector` 4표 SELECT·INSERT + `run_incident_events_id_seq` USAGE(006 `run_decision_events`와 같은 형식), `powercode_api` 4표 SELECT. Trainer·LLM·Collector 권한 없음
-- advisory lock 분류(코드 grep 확인): 81732 Trainer 카탈로그, 81733 파이프라인 관측, 81734 API `jobRoutes.ts` LLM 재사용 키, 81735 Collector 원천·창 감시와 API `preparedDatasetRoutes.ts` 준비 CSV, 81736 판정 이벤트, 81737 데모 실행, 81738 Collector input_store, 81739 룰 세트·활성 집합·정책 저장, 81740 Detector manifest, 81741 장애 묶음(019), 81742 관계 규칙 재판정 탐색(024 [제안]), 81743 API 메일 알림 주기 작업(0)·시험 발송(1)(033), 81744 Detector 시계열 판정 쓰기(035), 94732 API ruleRepository
+- advisory lock 분류(코드 grep 확인): 81732 Trainer 카탈로그, 81733 파이프라인 관측, 81734 API `jobRoutes.ts` LLM 재사용 키, 81735 Collector 원천·창 감시와 API `preparedDatasetRoutes.ts` 준비 CSV, 81736 판정 이벤트, 81737 데모 실행, 81738 Collector input_store, 81739 룰 세트·활성 집합·정책 저장, 81740 Detector manifest, 81741 장애 묶음(019), 81742 관계 규칙 재판정 탐색(024 [제안]), 81743 API 메일 알림 주기 작업(0)·시험 발송(1)(033)·푸시 알림 주기 작업(2)(037), 81744 Detector 시계열 판정 쓰기(035), 94732 API ruleRepository
 - 시험(`erd-v03-incidents.mjs`, `erd-v03.mjs`가 호출): `erd019`(001~018 + 019 한 문자열, 제약·partial UNIQUE·지연 FK·트리거 카탈로그, 역할 5개 권한 정확 일치, 실제 LOGIN Detector 쓰기·읽기와 API 읽기·INSERT 거부, 실행 행 마지막 커밋 성공·실행 행 없음 COMMIT 23503, 중복 판정 ON CONFLICT 0행·일반 INSERT 23505, 병합 2회·자기 대상·대상 없음, 이어짐 중복·자기 참조, 시각 기준 값, 커서 역순, 비객체 기준, 런타임 역할 UPDATE·DELETE 42501, 소유자 UPDATE·DELETE·TRUNCATE P0001). 함께 바꾼 기존 시험: 015 시점에 역할 스크립트를 적용하는 `erd110_fresh`는 019 GRANT 블록을 빼고 적용, 017·018 문장 단위 DB(`erd124_upgrade`·`erd124_rollback`·`erd124_single`·`erd129_upgrade`)는 parity 전에 이후 파일까지 적용, `prepare-runtime-db.py` 목록에 019 추가
 
 ## 020 룰 세트 hash 버전 3 허용
@@ -402,6 +402,21 @@ SELECT r.rolname,
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 뒤에 036 한 줄. `erd-v03.mjs`는 migration 폴더를 읽어 번호 순서로 적용하므로 변경 없음
 - 시험(2026-11-30, 1회): 버리는 PostgreSQL 17.11 컨테이너(네트워크 없음·tmpfs)에서 `prepare-runtime-db.py` 순서로 001~036(38개)을 `psql -v ON_ERROR_STOP=1 -f`로 적용·역할 스크립트 적용, 색인 정의 `(model_version_id, decided_at)` btree·`indisvalid` 참, 036 재실행 42P07 거절(색인 수 그대로 4개). 같은 컨테이너에 worker 이미지로 `worker/tests/integration_trend_decision.py` 1회 통과(판정 76행), 그 DB에서 모델 버전 + 최근 1시간 상태별 집계가 이 색인 Index Scan(순차 탐색을 끈 계획 확인 — 행이 적어 실제 비용 비교는 아님)
 
+## 037 웹 푸시 알림
+
+- 파일 `037_push_alerts.sql`, 036까지 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 기존 표 소유자로 실행. 이어서 DBA가 `scripts/database-roles.sql` 재적용(새 표 GRANT 1줄). 새 표 5개만(함수·트리거·시퀀스·enum 없음), 단일 BEGIN..COMMIT. FK는 새 표끼리만 있어 기존 표를 잠그지 않는다. 다시 실행하면 이미 있는 표에서 실패해 전체 ROLLBACK
+- 왜: 새 사건·위험도 상승을 켠 기기의 OS 알림으로도 보냄(사용자 12/01, `contracts/push-alerts.md`). 받는 사람은 계정별 기기, 위험도 하한은 022 사용자별 알림 설정을 읽는다
+- 표(API만 읽고 씀): `ops_push_subscriptions`(기기 1대 = 1행: 계정 id·endpoint UNIQUE·`p256dh`·`auth`·마지막 발송 시각), `ops_push_alert_cursor`(처리 경계 1행 `id=1`), `ops_push_alerts`(알림 대상 = 사건 흐름, 033 `ops_email_alerts`와 같은 열 — API가 같은 판단 코드를 씀), `ops_push_alert_incidents`(사건 → 알림 대상, 알림 대상 삭제 시 cascade), `ops_push_deliveries`(발송 1건 = 알림 대상·위험 단계·기기, 시험 발송 포함)
+- DB가 막는 것: endpoint는 `https://`·2,048자 이하(허용된 푸시 서비스 호스트 검사는 API), `p256dh` base64url 87자·`auth` 22자, 발송 상태 6개·시도 0~4, 상태별 필수 시각(033과 같은 모양), payload 8KB 이하 객체
+- 중복 방지: `ops_push_deliveries` UNIQUE `(alert_id, risk_rank, subscription_id)` — 같은 알림 대상의 같은 위험 단계는 한 기기에 한 번만. 주기 작업은 처리 경계 이동과 알림 대상·대기 행 INSERT를 한 트랜잭션에서 `pg_try_advisory_xact_lock(81743, 2)` 아래 한다. 보낼 때는 `FOR UPDATE SKIP LOCKED`. 보내는 중 멈춘 행은 다시 보낸다(메일과 다름 — 기기에서 같은 tag의 알림이 앞 것을 바꿈)
+- 삭제 연쇄: 구독을 지우면(끄기·로그아웃·만료·없어진 계정) 그 기기의 발송 행도 함께 지워진다(`ON DELETE CASCADE`). 알림 대상을 지우면 매핑은 함께, 발송 행은 `alert_id` NULL로 남는다
+- 비밀: 서버 서명 키(VAPID)는 DB에 없다(API 환경 변수 또는 API 데이터 폴더의 `push-vapid.json`, `contracts/push-alerts.md` 6절). `p256dh`·`auth`는 그 기기로 보내는 내용을 암호화하는 값이라 DB 백업을 볼 수 있는 사람은 그 기기로 알림을 보낼 수 없다(서명 키가 따로 필요)
+- 정리: API 주기 작업이 하루 한 번 30일 지난 발송 행, 30일 동안 갱신 없는 알림 대상을 지운다. 구독은 나이로 지우지 않는다
+- 권한: `powercode_api` 새 표 5개 SELECT·INSERT·UPDATE·DELETE. Detector·Collector·Trainer·LLM 권한 없음
+- **배포 순서: migration 037 → 역할 스크립트 재적용 → API**. 이전 API는 새 표를 읽지 않아 먼저 적용해도 안전. 역할 스크립트 재적용 전에 새 API가 뜨면 푸시 API가 503이고 주기 작업은 회차마다 실패를 코드 한 줄로 남긴다(다른 API는 영향 없음)
+- 시험: `backend/tests/push-alerts.integration.mjs`(001~037 + 역할 스크립트, 실제 API 역할 연결로 저장·감지·발송, 다른 실행 역할 42501). `erd-v03.mjs`의 DBML 대조(93 표)에 새 표 5개 포함 — 전용 `erd-v03-*.mjs` 시나리오는 없음
+- 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 묶음에 037·`qa_push_alerts_service` 추가. 역할 스크립트의 037 블록은 035 블록 뒤 `#78-Q10` 앞에 두어 `erd-v03.mjs`의 `rolesBefore030`·`033`·`035`(그 시점 역할 스크립트)에서 함께 빠진다
+
 ## 큐와 소유권
 
 - 001의 `detection_logs/training_jobs`는 기존 물리 큐. 기존 Python helper의 payload·물리 lease 경로 보존
@@ -452,7 +467,7 @@ SELECT r.rolname,
 
 ## DBML과 SQL 대응
 
-- DBML은 001~036(024 [제안] 포함) 적용 후 최종 구조(컬럼·nullability·unique·FK·enum 순서). 물리 큐 5개도 명시. enum 순서는 PostgreSQL 추가 순서(`job_kind`의 `import_csv`는 explain 뒤)
+- DBML은 001~037(024 [제안] 포함) 적용 후 최종 구조(컬럼·nullability·unique·FK·enum 순서). 물리 큐 5개도 명시. enum 순서는 PostgreSQL 추가 순서(`job_kind`의 `import_csv`는 explain 뒤)
 - nullable FK는 `>?`, unique FK는 부모 `-` 자식 방향, nullable unique FK는 부모 `?-` 자식 방향으로 표시. 실제 FK 방향은 SQL/파싱 대응 시험으로 확인
 - attempt의 복합 FK 3개는 DBML의 exact-composite index 판정 한계로 `>`/`>?` 표시. 자식의 개별 PK/unique가 실제 1:1 제약을 보장한다는 주석 유지; 그림 경고를 없애려고 SQL 중복 인덱스를 추가하지 않음
 - `@dbml/core`는 현재 문법의 `dbmlv2` parser 사용. deprecated `dbml` parser는 optional 관계 문법을 지원하지 않음

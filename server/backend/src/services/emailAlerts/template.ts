@@ -21,7 +21,7 @@ export type DecisionPayload = {
 export type TestPayload = { type: 'test' };
 export type DeliveryPayload = IncidentPayload | DecisionPayload | TestPayload;
 
-const RISK_LABEL: Record<RiskLevel, string> = { critical: '위험', warning: '주의', info: '참고' };
+export const RISK_LABEL: Record<RiskLevel, string> = { critical: '위험', warning: '주의', info: '참고' };
 const CRITERIA_LABEL: Record<string, string> = { response_code: '응답코드', channel_id: '채널' };
 const LONG_VALUE_OMITTED = '값 생략(긴 값)';
 const SUBJECT_PREFIX = '[ESB 알림]';
@@ -30,8 +30,8 @@ const FOOTER = 'ESB 이상 징후 탐지 대시보드 메일 알림 설정에 �
 export const VALUE_MAX = 200;
 
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
-const oneLine = (value: string) => value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
-const clip = (value: string, max: number) => ([...value].length > max ? `${[...value].slice(0, max - 1).join('')}…` : value);
+export const oneLine = (value: string) => value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+export const clip = (value: string, max: number) => ([...value].length > max ? `${[...value].slice(0, max - 1).join('')}…` : value);
 export const clipValue = (value: string | null) => (value === null ? null : clip(oneLine(value), VALUE_MAX));
 
 /** 시각 → `YYYY-MM-DD HH:mm KST`(Asia/Seoul). 형식이 아니면 null. */
@@ -44,12 +44,12 @@ export function kst(iso: string | null): string | null {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} KST`;
 }
 
-const criteriaText = (criteria: IncidentPayload['criteria']) => {
+export const criteriaText = (criteria: IncidentPayload['criteria']) => {
   const kind = criteria.kind ? (CRITERIA_LABEL[criteria.kind] ?? criteria.kind) : '기준';
   return `${kind} ${criteria.value ? oneLine(criteria.value) : criteria.longValue ? LONG_VALUE_OMITTED : '—'}`;
 };
-const count = (value: number) => value.toLocaleString('ko-KR');
-const suppressedLines = (suppressed: Suppressed) => [
+export const count = (value: number) => value.toLocaleString('ko-KR');
+export const suppressedLines = (suppressed: Suppressed) => [
   suppressed.incident > 0 ? `발송 제한으로 생략된 사건 ${count(suppressed.incident)}건이 있습니다.` : null,
   suppressed.decision > 0 ? `발송 제한으로 생략된 판정 ${count(suppressed.decision)}건이 있습니다.` : null,
 ].filter((line): line is string => line !== null);

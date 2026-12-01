@@ -143,6 +143,10 @@ GRANT SELECT,INSERT,UPDATE ON run_trend_episodes TO powercode_detector;
 GRANT USAGE ON SEQUENCE run_trend_decisions_id_seq,run_trend_episodes_id_seq TO powercode_detector;
 GRANT SELECT ON run_trend_decisions,run_trend_episodes TO powercode_api;
 GRANT SELECT,INSERT,UPDATE,DELETE ON ops_user_trend_notification_reads TO powercode_api;
+-- 037: web push alerts (contracts/push-alerts.md). API only: device subscriptions are upserted/removed by the signed-in account,
+-- the scan cursor is replaced in place, alert targets/deliveries are written by the API runner and pruned by it (DELETE).
+-- The runner reads the 022 per-account risk floor (ops_user_notification_settings SELECT is granted above). No other role reads them.
+GRANT SELECT,INSERT,UPDATE,DELETE ON ops_push_subscriptions,ops_push_alert_cursor,ops_push_alerts,ops_push_alert_incidents,ops_push_deliveries TO powercode_api;
 -- #78-Q10 defense in depth: no session temp tables through PUBLIC in the database this script runs in
 -- (runtime code uses none). The database owner, superusers and explicit TEMP grantees keep TEMP.
 DO $$ BEGIN

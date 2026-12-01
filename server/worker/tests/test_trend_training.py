@@ -210,6 +210,13 @@ class TrendTrainingTests(unittest.TestCase):
             other.write_text(json.dumps({**fit, "pairId": uuid.uuid4().hex}), encoding="utf-8")
             with self.assertRaisesRegex(trend_model.TrendArtifactInvalid, "^model_feature_schema_mismatch$"):
                 trend_model.prepare_trend_iforest({"modelPath": self.result["modelPath"], "fitPath": str(other)})
+            # 12/01 이전 형식(`sourceTimeSplit` 없음)·경계가 잘못된 fit.json은 판독 거절
+            for name, document in (("old.json", {key: value for key, value in fit.items() if key != "sourceTimeSplit"}),
+                                   ("bad-split.json", {**fit, "sourceTimeSplit": {**fit["sourceTimeSplit"], "policy": "other"}})):
+                stale = Path(directory) / name
+                stale.write_text(json.dumps(document), encoding="utf-8")
+                with self.assertRaisesRegex(trend_model.TrendArtifactInvalid, "^invalid_model_artifact$"):
+                    trend_model.read_fit(stale)
             broken = Path(directory) / "broken.json"
             broken.write_text("{", encoding="utf-8")
             with self.assertRaisesRegex(trend_model.TrendArtifactInvalid, "^invalid_model_artifact$"):

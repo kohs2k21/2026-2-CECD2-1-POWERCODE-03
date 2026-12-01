@@ -762,12 +762,58 @@ async function main() {
       finalStoreText,
       "the serialized duplicate-email result must persist across restart",
     );
+
+    // 로그인 시도 제한(contracts/auth.md). 계정을 잠그므로 다른 확인이 모두 끝난 맨 뒤에 둔다.
+    const attempt = (email, password) =>
+      requestJson(finalUrl, "/api/auth/login", jsonOptions({ body: { email, password } }));
+    const expectLocked = (result, label) => {
+      expectStatus(result, 429, label);
+      expectCode(result, "login_rate_limited", label);
+      const seconds = result.body?.retryAfterSeconds;
+      assert.ok(Number.isInteger(seconds) && seconds >= 1 && seconds <= 60, `${label} returned retryAfterSeconds ${seconds}`);
+      assert.equal(result.headers.get("retry-after"), String(seconds), `${label} must send Retry-After`);
+      assert.equal(result.body?.token, undefined, `${label} must not return a token`);
+    };
+    for (let i = 1; i <= 4; i += 1) {
+      expectStatus(await attempt(USER.email, "wrong-local-password"), 401, `wrong login ${i} of 4`);
+    }
+    await login(finalUrl, USER);
+    const wrongBodies = [];
+    for (let i = 1; i <= 5; i += 1) {
+      const wrong = await attempt(USER.email, "wrong-local-password");
+      expectStatus(wrong, 401, `wrong login ${i} of 5 after a success cleared the count`);
+      assert.equal(wrong.headers.get("retry-after"), null, "a 401 login must not send Retry-After");
+      wrongBodies.push(wrong.body);
+    }
+    expectLocked(await attempt(USER.email, USER.password), "the right password while the account is locked");
+    expectLocked(await attempt(`  ${USER.email.toUpperCase()} `, USER.password), "another spelling of the locked account");
+
+    const unknownEmail = "qa-nobody@example.test";
+    for (let i = 1; i <= 5; i += 1) {
+      const unknown = await attempt(unknownEmail, "wrong-local-password");
+      expectStatus(unknown, 401, `unknown account login ${i} of 5`);
+      assert.deepEqual(unknown.body, wrongBodies[i - 1], "an unknown account must answer exactly like a wrong password");
+    }
+    expectLocked(await attempt(unknownEmail, "wrong-local-password"), "an unknown account after five failures");
+
+    const burst = await Promise.all(
+      Array.from({ length: 12 }, () => attempt("qa-burst@example.test", "wrong-local-password")),
+    );
+    assert.deepEqual(
+      burst.map((result) => result.status).sort(),
+      [...Array(5).fill(401), ...Array(7).fill(429)],
+      "requests sent at once must not get more than five password checks",
+    );
+
+    expectStatus(await attempt(ADMIN.email, ""), 400, "a login without a password is not an attempt");
+    await login(finalUrl, ADMIN);
+    assert.equal(await readFile(dataPath, "utf8"), finalStoreText, "login attempts must not change the user store");
   } finally {
     await stopBackend(serverProcess);
     await rm(sandbox, { recursive: true, force: true });
   }
 
-  console.log("backend integration QA passed: config, revocable auth, user validation and concurrency, risk evaluation, SSE delivery and revocation, and JSON persistence");
+  console.log("backend integration QA passed: config, revocable auth, user validation and concurrency, risk evaluation, SSE delivery and revocation, JSON persistence, and login attempt limiting");
 }
 
 main().catch((error) => {

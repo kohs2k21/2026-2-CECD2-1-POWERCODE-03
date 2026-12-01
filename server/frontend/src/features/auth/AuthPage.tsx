@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import inzentLogo from "@/features/navigation/inzent_logo.svg";
 import { login } from "@/services/api/auth.api";
+import { loginErrorMessage } from "./loginError";
 import type { AuthSession } from "@/types/auth";
 
 type AuthPageProps = {
@@ -28,7 +29,7 @@ export const AuthPage = ({ onLoginSuccess, authError = null, onRetryAuth }: Auth
       const session = await login({ email: email.trim(), password });
       onLoginSuccess(session);
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "로그인에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+      setErrorMessage(loginErrorMessage(error));
     } finally {
       setIsSubmitting(false);
     }

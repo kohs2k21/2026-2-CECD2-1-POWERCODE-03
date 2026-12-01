@@ -502,7 +502,7 @@
             "minimum": 0
           },
           "thresholdPolicy": {
-            "const": "trend-calibration-q999-v1"
+            "const": "trend-calibration-adaptive-v1"
           }
         }
       },
@@ -512,7 +512,7 @@
         "max_samples": 512,
         "contamination": "auto",
         "random_state": 42,
-        "thresholdPolicy": "trend-calibration-q999-v1"
+        "thresholdPolicy": "trend-calibration-adaptive-v1"
       },
       "defaultsSource": "server/worker/methods/registry.py TREND_IFOREST_DEFAULTS",
       "inputRequirements": {
@@ -549,11 +549,11 @@
       },
       "sourceRef": {
         "path": "server/worker/trend_model.py",
-        "lines": "30-158",
+        "lines": "32-261",
         "commit": "trend-iforest-initial"
       },
       "canDisable": true,
-      "notes": "시계열 틀(1분 칸·창 W분). 집계·창 변수는 server/worker/trend_aggregation.py(trend-aggregation-v1·trend-features-v1). 피처셋을 쓰지 않음(featureSetId null). 판정선 = 보정 tick 점수 0.999 분위수(추정값)"
+      "notes": "시계열 틀(1분 칸·창 W분). 집계·창 변수는 server/worker/trend_aggregation.py(trend-aggregation-v1·trend-features-v1). 피처셋을 쓰지 않음(featureSetId null). 학습·검증·시험 = 원천 시각 tick 순 70/15/15. 판정선 = 보정 tick 점수 분위수 min(0.999, max(0.99, 1 − 5/보정 수))(양 끝 추정값)"
     }
   ]
 }

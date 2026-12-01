@@ -351,7 +351,8 @@ IFOREST_PARAMETER_SCHEMA = {
 }
 
 # 시계열 IF(`ml:trend-iforest`). 파라미터는 IF와 같은 범위이고 판정선 정책만 다르다(최소 경로 계획 4.1).
-TREND_IFOREST_THRESHOLD_POLICY = "trend-calibration-q999-v1"
+# 판정선 = 보정 tick 점수의 분위수 q = min(0.999, max(0.99, 1 − 5/보정 수))(trend_model.threshold_quantile).
+TREND_IFOREST_THRESHOLD_POLICY = "trend-calibration-adaptive-v1"
 TREND_IFOREST_DEFAULTS = {**IFOREST_DEFAULTS, "thresholdPolicy": TREND_IFOREST_THRESHOLD_POLICY}
 TREND_IFOREST_PARAMETER_SCHEMA = {
     **IFOREST_PARAMETER_SCHEMA,
@@ -418,10 +419,11 @@ ML_METHODS: tuple[MlMethod, ...] = (
         "server/worker/methods/registry.py TREND_IFOREST_DEFAULTS",
         {"unit": "aggregated_window", "featureSet": "not_required", "numericOnly": True,
          "fields": list(TREND_FEATURE_NAMES), "window": json.loads(json.dumps(TREND_WINDOW))},
-        {"path": "server/worker/trend_model.py", "lines": "30-158", "commit": TREND_SOURCE_REF},
+        {"path": "server/worker/trend_model.py", "lines": "32-261", "commit": TREND_SOURCE_REF},
         adapter=MethodAdapter("trend_model", "prepare_trend_iforest", "train_trend_iforest", "score_trend_iforest"),
         notes="시계열 틀(1분 칸·창 W분). 집계·창 변수는 server/worker/trend_aggregation.py(trend-aggregation-v1·trend-features-v1). "
-              "피처셋을 쓰지 않음(featureSetId null). 판정선 = 보정 tick 점수 0.999 분위수(추정값)",
+              "피처셋을 쓰지 않음(featureSetId null). 학습·검증·시험 = 원천 시각 tick 순 70/15/15. "
+              "판정선 = 보정 tick 점수 분위수 min(0.999, max(0.99, 1 − 5/보정 수))(양 끝 추정값)",
     ),
 )
 ML_METHODS_BY_ID = {item.method_id: item for item in ML_METHODS}

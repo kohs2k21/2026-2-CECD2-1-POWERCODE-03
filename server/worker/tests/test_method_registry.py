@@ -106,7 +106,7 @@ class CatalogGenerationTests(unittest.TestCase):
                          ("trend", "supported", "trend-iforest-v1", "ML_TREND_IFOREST"))
         self.assertEqual(trend["executable"], {"process": False, "window": False, "trend": True})
         self.assertEqual(trend["runtime"]["artifactFormat"], trend_model.FORMAT_VERSION)
-        self.assertEqual(trend["defaults"], {**registry.IFOREST_DEFAULTS, "thresholdPolicy": "trend-calibration-q999-v1"})
+        self.assertEqual(trend["defaults"], {**registry.IFOREST_DEFAULTS, "thresholdPolicy": "trend-calibration-adaptive-v1"})
         self.assertEqual(trend["defaults"]["thresholdPolicy"], trend_model.THRESHOLD_POLICY)
         self.assertEqual(trend["inputRequirements"]["featureSet"], "not_required")
         self.assertEqual(trend["inputRequirements"]["fields"], list(trend_aggregation.FEATURE_NAMES))

@@ -1,7 +1,8 @@
 """시계열 틀 모델(`ml:trend-iforest`) 학습·검증 평가를 실제 DB(034 적용)·실제 IF 학습으로 확인한다(model-version.md "시계열 모델" 절).
 
-작은 합성 PROCESS 행(키 3개 × 300분)을 넣고 큐로 `train` → `evaluate`를 돌린다. 자료가 작아 최소 tick 수만 시험 안에서 낮춘다
-(규칙·코드 경로는 그대로). 고객 입력 없음. 로컬 전용 새 QA 데이터베이스(`qa_*`)만 허용한다.
+작은 합성 PROCESS 행(키 3개 × 300분)을 넣고 큐로 `train` → `evaluate`를 돌린다. 학습·평가는 스냅샷 멤버 전부를 모아 원천 시각
+tick 순 70/15/15로 나눈다. 자료가 작아 최소 tick 수만 시험 안에서 낮춘다(규칙·코드 경로는 그대로). 고객 입력 없음.
+로컬 전용 새 QA 데이터베이스(`qa_*`)만 허용한다.
 """
 from __future__ import annotations
 
@@ -58,11 +59,13 @@ def seed(conn):
 
 
 def verify_insufficient(conn, spec):
-    """실제 최소 tick 수(fit 2,000·보정 1,000)에는 못 미친다 → 종료 실패, 건수 요약."""
+    """실제 최소 tick 수(fit 1,000·보정 500)에는 못 미친다(학습 몫 약 600 tick) → 종료 실패, 건수·분할 경계 요약."""
     status, code, summary = finish(conn, submit(conn, spec))
     assert (status, code) == ("failed", "insufficient_trend_training_ticks"), (status, code)
     ticks = summary["trendTicks"]
     assert ticks["fitTicks"] < trend_model.MIN_FIT_TICKS and summary["methodId"] == "ml:trend-iforest", summary
+    assert ticks["sourceTimeSplit"]["policy"] == trend_model.SOURCE_TIME_SPLIT_POLICY, ticks
+    assert sum(ticks["partTicks"].values()) == ticks["candidateTicks"], ticks
     assert summary["trainingSelection"]["policyVersion"] == "trend-window-ticks-v1"
 
 
@@ -78,14 +81,19 @@ def verify_train(conn, spec, artifact_root, rows):
     conn.commit()
     assert config["schemaVersion"] == 3 and config["featureSetId"] is None and config["methods"][0]["featureSetId"] is None, config
     assert config["methods"][0]["methodId"] == "ml:trend-iforest" and stored_hash == content_hash(config)
-    assert config["trainingSelection"]["populationCount"] < rows, "train split only"
+    assert config["trainingSelection"]["populationCount"] == rows, "스냅샷 멤버 전부(분할 무관)"
     assert len(model) == 1
     key, feature_set, model_id, fit_id, adapter, settings, threshold = model[0]
     assert (key, feature_set) == ("trend-iforest", None)
     assert adapter == {"name": "sklearn-iforest-trend", "formatVersion": "trend-iforest-v1"}, adapter
     assert settings["frame"] == "trend" and settings["windowSpec"]["lookbackMinutes"] == 15 and settings["windowSpec"]["allowedLatenessSec"] == 120
     assert settings["featureRecipe"] == "trend-features-v1" and settings["aggregationRuleVersion"] == "trend-aggregation-v1"
-    assert threshold["direction"] == "higher_is_anomaly" and threshold["quantile"] == 0.999
+    assert threshold["direction"] == "higher_is_anomaly", threshold
+    # 보정 tick이 적어(약 120) 분위수 하한 0.99
+    assert threshold["quantile"] == trend_model.threshold_quantile(threshold["referenceCount"]) == 0.99, threshold
+    assert settings["split"] == "all" and settings["sourceTimeSplit"]["policy"] == trend_model.SOURCE_TIME_SPLIT_POLICY, settings
+    counts = settings["tickCounts"]
+    assert counts["train"] + counts["validation"] + counts["test"] == counts["candidate"] and result["splitCounts"], (counts, result)
     artifacts = {row[0]: row[1:] for row in conn.execute(
         """SELECT id,kind::text,relative_path,content_hash,feature_set_id,fit_artifact_id,metadata,format_version
              FROM ml_artifacts WHERE id = ANY(%s)""", ([model_id, fit_id],)).fetchall()}
@@ -98,11 +106,11 @@ def verify_train(conn, spec, artifact_root, rows):
         assert hashlib.sha256((artifact_root / relative).read_bytes()).hexdigest() == digest, relative
     fit = trend_model.read_fit(artifact_root / fit_path)
     assert fit["sourceId"] == spec["sourceId"] and fit["lookbackMinutes"] == 15 and fit["timezone"] == "Asia/Seoul" and fit["timezoneAssumed"] is True
-    assert len(fit["keyReference"]) == 3 and fit["threshold"] == threshold
-    return result
+    assert len(fit["keyReference"]) == 3 and fit["threshold"] == threshold and fit["sourceTimeSplit"] == settings["sourceTimeSplit"]
+    return result, fit
 
 
-def verify_evaluate(conn, spec, version):
+def verify_evaluate(conn, spec, version, fit):
     request = {"kind": "evaluate", "sourceId": spec["sourceId"], "snapshotId": version["snapshotId"],
                "configVersionId": version["configVersionId"], "purpose": "validation"}
     result = succeeded(conn, request, config=version["configVersionId"], snapshot=version["snapshotId"])
@@ -113,7 +121,12 @@ def verify_evaluate(conn, spec, version):
     purpose, metric_version, applicability, population, scored, unavailable, metrics, reasons = row
     assert (purpose, metric_version, applicability) == ("validation", "trend-eval-v1", "valid")
     assert population == scored + sum(metrics["notReady"].values()) and unavailable == 0 and scored == result["scoredCount"]
-    assert metrics["notReady"]["coverage_unknown"] > 0 and reasons == ["labels_unavailable"], (metrics, reasons)
+    assert reasons == ["labels_unavailable"] and metrics["sourceTimeSplit"] == fit["sourceTimeSplit"], (metrics, reasons)
+    # 검증 몫 = 학습 때 경계 [trainUntil, validationUntil)(전체 시계열 가운데라 대용 수집 범위 안). 키 3개 모두 표에 있어 몫 전체 tick
+    train_until, validation_until = trend_model.split_bounds(fit["sourceTimeSplit"])
+    assert population == 3 * (validation_until - train_until), (population, train_until, validation_until)
+    # 창이 몫 경계 앞 칸을 보므로 몫 처음 W분도 이력 부족(window)이나 범위 미확인이 아니다
+    assert metrics["insufficientHistoryDetail"]["window"] == 0 and metrics["notReady"]["coverage_unknown"] == 0, metrics
     # 적용 관문 조건 일부(activeModelSet.ts의 평가 조건 — purpose·applicability·scored·unavailable)를 이 평가가 만족한다.
     gate = conn.execute("""SELECT count(*) FROM run_evaluations e WHERE e.config_version_id=%s AND e.purpose='validation'
                              AND e.applicability='valid' AND e.scored_count>0 AND e.unavailable_count=0""", (version["configVersionId"],)).fetchone()[0]
@@ -131,9 +144,10 @@ def main():
         with psycopg.connect(dsn) as conn:
             spec, rows = seed(conn)
             verify_insufficient(conn, spec)
-            version = verify_train(conn, spec, artifact_root, rows)
-            verify_evaluate(conn, spec, version)
-    print("trend model integration passed: train (NULL feature set, .json fit, trend settings), insufficient ticks, key-tick validation evaluation")
+            version, fit = verify_train(conn, spec, artifact_root, rows)
+            verify_evaluate(conn, spec, version, fit)
+    print("trend model integration passed: train (NULL feature set, .json fit, trend settings, source-time split), insufficient ticks, "
+          "key-tick validation evaluation on the same source-time part")
 
 
 if __name__ == "__main__":

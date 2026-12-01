@@ -1,7 +1,8 @@
 """시계열 판정 작업(detector.trend_runner, contracts/trend-decision.md)을 실제 DB(034·035·역할 스크립트 적용)로 확인한다.
 
-1. 메모리의 작은 합성 이력(키 2개 × 600분)으로 실제 `trend_model.train_trend_iforest` 산출물 2개를 만든다(최소 tick 수만 시험 안에서
-   낮춤). 버전 행·산출물 행·활성 집합 리비전(활성화 시각 = 40분 전)을 넣는다
+1. 메모리의 작은 합성 이력(키 2개 × 860분 — 원천 시각 앞 70%인 약 600분이 학습 몫)으로 실제 `trend_model.train_trend_iforest`
+   산출물 2개를 만든다(최소 tick 수와 판정선 분위수 하한만 시험 안에서 바꿈 — 보정 tick이 약 240개라 분위수가 0.99로 내려가면
+   정상 키도 판정선을 넘을 수 있다). 버전 행·산출물 행·활성 집합 리비전(활성화 시각 = 40분 전)을 넣는다
 2. 최근 45분 PROCESS 관측(키 A 정상 + 늦게 저장된 행 1개, 키 B 정상 뒤 마지막 8분 몰림)을 넣는다
 3. Detector 역할(SET ROLE powercode_detector)로 회차를 돌려 판정 행·구간 행·evidence를 확인한다. 재처리(ON CONFLICT 0행)면 구간이
    그대로인지, 다른 연결이 잠금(81744, 0)을 쥐면 회차를 건너뛰는지, 활성 집합에서 빼면 판정 없이 구간만 닫는지 본다
@@ -41,7 +42,7 @@ from detector.trend_store import TrendStore
 INFRA = Path(__file__).resolve().parents[2] / "infra"
 DATABASE = "qa_trend_decision"
 KEYS = [("FILE", "TA1"), ("DB", "TB2")]
-TRAIN_MINUTES = 600
+TRAIN_MINUTES = 860
 LIVE_MINUTES = 45
 HISTORY_MINUTES = 40
 BURST_MINUTES = 8
@@ -72,7 +73,8 @@ def train(source_id, directory):
     start = datetime(2026, 11, 1, tzinfo=timezone.utc)
     aggregation = ta.aggregate_rows(_rows(start, TRAIN_MINUTES, rng), source_id=str(source_id), apply_lateness=False)
     coverage = ta.training_coverage(aggregation)
-    with patch.object(trend_model, "MIN_FIT_TICKS", 300), patch.object(trend_model, "MIN_CALIBRATION_TICKS", 50):
+    with patch.object(trend_model, "MIN_FIT_TICKS", 300), patch.object(trend_model, "MIN_CALIBRATION_TICKS", 50), \
+            patch.object(trend_model, "THRESHOLD_QUANTILE_MIN", trend_model.THRESHOLD_QUANTILE_MAX):
         return trend_model.train_trend_iforest(aggregation, coverage, str(directory), lookback_minutes=15, parameters={},
                                                source_id=str(source_id))
 

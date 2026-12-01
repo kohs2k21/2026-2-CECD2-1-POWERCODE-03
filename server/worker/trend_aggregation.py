@@ -53,7 +53,7 @@
    2. `new_key`: 기준값 표(`keyReference`)에 없는 키
    3. `insufficient_history`: 세부 `detail` = `reference`(표에는 있으나 `median`이 None) / `window`(창 시작 < 이력 시작).
       둘 다 맞으면 `reference`. 이력 시작은 호출자가 준다 — 판정 = 그 시계열 모델 버전이 활성 집합에 들어간 리비전의 적용 시각,
-      Trainer 학습 = 그 키의 학습 분할 첫 활동 칸, Trainer 검증 평가 = 검증 분할의 첫 시각(첫 활동 칸)
+      Trainer 학습 = 그 키의 첫 활동 칸, Trainer 검증 평가 = 모은 전체 시계열의 첫 활동 칸(Trainer는 스냅샷 멤버 전부를 모아 원천 시각 tick 순으로 몫을 나눈다 — model-version.md "시계열 모델" 절)
    4. `insufficient_traffic`: 창 `arrivals_w` < `minTraffic` 이고 키 `expectedCountW` < `minTraffic`(`expectedCountW`가 없으면 미만)
 7. 구간 묶음(`advance_interval`·`group_intervals`)
    - tick 결과: `anomaly`(T) / `normal` / `not_ready` / `failed`. 틈 = (다음 T − 앞 T)/1분 − 1(사이의 normal·not_ready·failed tick과
@@ -359,7 +359,7 @@ class Coverage:
 def training_coverage(aggregation: Aggregation, *, excluded: Iterable[tuple[datetime, datetime]] = ()) -> Coverage:
     """학습·Trainer 평가 쪽 대용 수집 범위(스냅샷에 수집 범위 이력이 없음). 원천 시각만 본다(저장 시각은 재생 자료에서 뜻이 없음).
 
-    - 범위: 그 분할의 첫 활동 칸 다음 칸 ~ 마지막 활동 칸 앞 칸. 분할 양 끝 칸은 다른 분할과 나뉘었을 수 있어 미확인으로 둔다
+    - 범위: 받은 행(Trainer는 스냅샷 멤버 전부)의 첫 활동 칸 다음 칸 ~ 마지막 활동 칸 앞 칸. 양 끝 칸은 자료 경계에서 잘렸을 수 있어 미확인으로 둔다
     - 모든 키가 0건인 칸(전체 공백)은 미확인
     - 학습 제외 구간과 겹치는 칸은 미확인(구간 시각을 원천 시각 분 축에 그대로 놓는다)
     """

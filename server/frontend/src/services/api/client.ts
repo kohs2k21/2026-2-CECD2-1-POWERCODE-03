@@ -155,4 +155,13 @@ export const httpClient = {
   ): Promise<T> {
     return request<T>("PUT", path, options, body);
   },
+
+  /** 본문(JSON)을 보낼 수 있다. 응답도 JSON이다. */
+  delete<T>(
+    path: string,
+    body?: unknown,
+    options: RequestOptions = {},
+  ): Promise<T> {
+    return request<T>("DELETE", path, options, body);
+  },
 };

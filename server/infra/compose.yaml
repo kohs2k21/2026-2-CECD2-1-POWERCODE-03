@@ -55,6 +55,8 @@ services:
     build:
       context: ..
       dockerfile: frontend/Dockerfile
+      args:
+        VITE_BASE_PATH: ${WEB_BASE_PATH:-/}
     restart: unless-stopped
     ports: ["${WEB_BIND:-0.0.0.0}:${WEB_PORT:-8080}:80"]
     networks: [runtime]

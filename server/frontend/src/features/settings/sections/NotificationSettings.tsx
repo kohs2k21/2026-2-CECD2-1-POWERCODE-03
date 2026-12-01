@@ -23,6 +23,7 @@ import {
 import { useMySettings, useSaveMySettings } from "@/features/notifications/useNotifications";
 import type { AuthUser } from "@/types/auth";
 import { SettingRow } from "../components/SettingRow";
+import { PushAlertsCard } from "../push/PushAlertsCard";
 import { notificationTimeSettings, severityChannelDescription, severityChannelSettings, type SeverityChannelConfig } from "../settingsConfig";
 
 const severityTag = {
@@ -190,6 +191,7 @@ export const NotificationSettings = ({ currentUser }: { currentUser: AuthUser })
     <SectionCard title="알림 대상">
       <NotificationTargets currentUser={currentUser} />
     </SectionCard>
+    <PushAlertsCard />
     <SectionCard title="위험도별 알림 채널 지원" description={severityChannelDescription}>
       <div>
         {severityChannelSettings.map((setting) => (

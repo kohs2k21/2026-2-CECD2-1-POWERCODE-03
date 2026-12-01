@@ -21,11 +21,11 @@ import { clipValue, type DecisionPayload, type IncidentPayload, type Suppressed 
  * 대기 행 INSERT와 경계 이동이 같은 트랜잭션이라 재시작·동시 실행에도 같은 알림이 두 번 들어가지 않는다(UNIQUE (alert_id, risk_rank, recipient)도 막음).
  */
 export const SCAN_BATCH = 500;
-type Row = Record<string, any>;
+export type Row = Record<string, any>;
 const ISO = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 const RATED = (risk: string) => `coalesce(${risk}->>'status'='rated' AND ${risk}->>'level' IN ('critical','warning','info'),false)`;
 
-const BATCH_SQL = `WITH RECURSIVE top AS (SELECT coalesce(max(id),0) AS top FROM run_decision_events),
+export const BATCH_SQL = `WITH RECURSIVE top AS (SELECT coalesce(max(id),0) AS top FROM run_decision_events),
 ev AS (
   SELECT e.id AS seq,d.id AS decision_id,d.job_id,d.status::text AS status,d.evidence,d.decided_at,d.process_observation_id,ex.source_id
   FROM run_decision_events e JOIN run_process_decisions d ON d.id=e.decision_id JOIN data_executions ex ON ex.id=d.execution_id
@@ -90,8 +90,11 @@ const SUPPRESSED_SQL = `SELECT count(DISTINCT (alert_id,risk_rank)) FILTER (WHER
     AND created_at>coalesce((SELECT max(created_at) FROM ops_email_deliveries WHERE kind<>'test' AND status<>'suppressed'),'-infinity'::timestamptz)`;
 
 export type ScanResult = { status: 'skipped' | 'disabled' | 'armed' | 'completed'; processedThrough: string | null; queued: number; suppressed: number; waiting: boolean };
-type Alert = { id: string; notified_rank: number };
-type Notify = { kind: 'incident' | 'decision'; reason: 'opened' | 'risk_raised'; rank: number; seq: string };
+export type Alert = { id: string; notified_rank: number };
+export type Notify = { kind: 'incident' | 'decision'; reason: 'opened' | 'risk_raised'; rank: number; seq: string };
+/** 알림 대상·사건 매핑 표 이름(코드 상수만). 푸시 알림(037, services/pushAlerts/scan.ts)이 같은 판단을 자기 표로 쓴다. */
+export type AlertTables = { alerts: string; incidents: string };
+export const EMAIL_ALERT_TABLES: AlertTables = { alerts: 'ops_email_alerts', incidents: 'ops_email_alert_incidents' };
 
 export async function runScan(pool: Pool, { batch = SCAN_BATCH, perHour = NEW_ALERTS_PER_HOUR }: { batch?: number; perHour?: number } = {}): Promise<ScanResult> {
   const client: PoolClient = await pool.connect();
@@ -119,8 +122,8 @@ export async function runScan(pool: Pool, { batch = SCAN_BATCH, perHour = NEW_AL
       if (row.anomaly && row.rank >= minRank && (settings.notify_incidents || settings.notify_decisions)) {
         if (row.boundary === null || seq > BigInt(row.boundary)) { result.waiting = true; break; }
         const notified = row.incidentId
-          ? (settings.notify_incidents ? await incidentAlert(client, row) : null)
-          : (settings.notify_decisions ? await decisionAlert(client, row) : null);
+          ? (settings.notify_incidents ? await incidentAlert(client, row, EMAIL_ALERT_TABLES) : null)
+          : (settings.notify_decisions ? await decisionAlert(client, row, EMAIL_ALERT_TABLES) : null);
         if (notified) {
           const status = await enqueue(client, settings, notified, row, perHour);
           if (status === 'queued') result.queued += 1; else result.suppressed += 1;
@@ -141,7 +144,7 @@ export async function runScan(pool: Pool, { batch = SCAN_BATCH, perHour = NEW_AL
 }
 
 /** 알림 대상의 위험 단계 판단: 처음이면 opened, 보낸 단계보다 높으면 risk_raised, 그 밖은 null(마지막 순번만 갱신). */
-async function decide(client: PoolClient, alert: Alert | null, create: () => Promise<Alert | null>, row: Row, kind: Notify['kind']) {
+async function decide(client: PoolClient, tables: AlertTables, alert: Alert | null, create: () => Promise<Alert | null>, row: Row, kind: Notify['kind']) {
   const seq = row.seq as string, rank = row.rank as number;
   if (!alert) {
     const created = await create();
@@ -149,44 +152,44 @@ async function decide(client: PoolClient, alert: Alert | null, create: () => Pro
     return null;
   }
   if (rank > alert.notified_rank) {
-    await client.query('UPDATE ops_email_alerts SET notified_rank=$2,last_seq=greatest(last_seq,$3::bigint),updated_at=clock_timestamp() WHERE id=$1', [alert.id, rank, seq]);
+    await client.query(`UPDATE ${tables.alerts} SET notified_rank=$2,last_seq=greatest(last_seq,$3::bigint),updated_at=clock_timestamp() WHERE id=$1`, [alert.id, rank, seq]);
     return { alert, notify: { kind, reason: 'risk_raised' as const, rank, seq } };
   }
-  await client.query('UPDATE ops_email_alerts SET last_seq=greatest(last_seq,$2::bigint),updated_at=clock_timestamp() WHERE id=$1', [alert.id, seq]);
+  await client.query(`UPDATE ${tables.alerts} SET last_seq=greatest(last_seq,$2::bigint),updated_at=clock_timestamp() WHERE id=$1`, [alert.id, seq]);
   return null;
 }
 
-async function insertAlert(client: PoolClient, key: string, kind: Notify['kind'], row: Row): Promise<Alert | null> {
-  const { rows: [created] } = await client.query(`INSERT INTO ops_email_alerts(id,alert_key,kind,first_seq,last_seq,notified_rank) VALUES($1,$2,$3,$4::bigint,$4::bigint,$5)
+async function insertAlert(client: PoolClient, tables: AlertTables, key: string, kind: Notify['kind'], row: Row): Promise<Alert | null> {
+  const { rows: [created] } = await client.query(`INSERT INTO ${tables.alerts}(id,alert_key,kind,first_seq,last_seq,notified_rank) VALUES($1,$2,$3,$4::bigint,$4::bigint,$5)
     ON CONFLICT (alert_key) DO NOTHING RETURNING id,notified_rank`, [crypto.randomUUID(), key, kind, row.seq, row.rank]);
   return (created as Alert | undefined) ?? null;
 }
 
-async function incidentAlert(client: PoolClient, row: Row) {
+export async function incidentAlert(client: PoolClient, row: Row, tables: AlertTables) {
   const { rows: [flow] } = await client.query(FLOW_SQL, [row.incidentId]);
   const ids: string[] = flow.ids ?? [row.incidentId];
   const head: string = flow.head ?? row.incidentId;
-  const { rows: [found] } = await client.query(`SELECT a.id,a.notified_rank FROM ops_email_alert_incidents m JOIN ops_email_alerts a ON a.id=m.alert_id
+  const { rows: [found] } = await client.query(`SELECT a.id,a.notified_rank FROM ${tables.incidents} m JOIN ${tables.alerts} a ON a.id=m.alert_id
     WHERE m.incident_id=ANY($1::uuid[]) ORDER BY a.created_at,a.id LIMIT 1`, [ids]);
   let alert = (found as Alert | undefined) ?? null;
   const key = `incident:${head}`;
   if (!alert) {
     // 매핑 없이 같은 키가 이미 있으면(정리 사이 등) 그 알림 대상을 쓴다.
-    const { rows: [byKey] } = await client.query('SELECT id,notified_rank FROM ops_email_alerts WHERE alert_key=$1', [key]);
+    const { rows: [byKey] } = await client.query(`SELECT id,notified_rank FROM ${tables.alerts} WHERE alert_key=$1`, [key]);
     alert = (byKey as Alert | undefined) ?? null;
   }
-  const decided = await decide(client, alert, () => insertAlert(client, key, 'incident', row), row, 'incident');
+  const decided = await decide(client, tables, alert, () => insertAlert(client, tables, key, 'incident', row), row, 'incident');
   const target = decided?.alert ?? alert;
   if (target) {
-    await client.query('INSERT INTO ops_email_alert_incidents(incident_id,alert_id) SELECT unnest($1::uuid[]),$2 ON CONFLICT (incident_id) DO NOTHING', [ids, target.id]);
+    await client.query(`INSERT INTO ${tables.incidents}(incident_id,alert_id) SELECT unnest($1::uuid[]),$2 ON CONFLICT (incident_id) DO NOTHING`, [ids, target.id]);
   }
   return decided ? { ...decided, head } : null;
 }
 
-async function decisionAlert(client: PoolClient, row: Row) {
+async function decisionAlert(client: PoolClient, row: Row, tables: AlertTables) {
   const key = row.jobId ? `job:${row.jobId}` : `decision:${row.decisionId}`;
-  const { rows: [found] } = await client.query('SELECT id,notified_rank FROM ops_email_alerts WHERE alert_key=$1', [key]);
-  return decide(client, (found as Alert | undefined) ?? null, () => insertAlert(client, key, 'decision', row), row, 'decision');
+  const { rows: [found] } = await client.query(`SELECT id,notified_rank FROM ${tables.alerts} WHERE alert_key=$1`, [key]);
+  return decide(client, tables, (found as Alert | undefined) ?? null, () => insertAlert(client, tables, key, 'decision', row), row, 'decision');
 }
 
 const basisOf = (basis: { processTimeRaw?: number; decidedAt?: number } | undefined): IncidentPayload['startBasis'] => {
@@ -197,7 +200,7 @@ const basisOf = (basis: { processTimeRaw?: number; decidedAt?: number } | undefi
 };
 
 /** 메일에 넣을 사실(대기열에 넣을 때 고정). 사건은 사건 상세와 같은 읽기(readIncidentDetail)로 기준값·건수·시작 시각을 얻는다. */
-async function payloadOf(client: PoolClient, flowHead: string | undefined, notify: Notify, row: Row, suppressed: Suppressed) {
+export async function payloadOf(client: PoolClient, flowHead: string | undefined, notify: Notify, row: Row, suppressed: Suppressed) {
   const riskLevel = RANK_LEVEL[notify.rank];
   if (notify.kind === 'decision') {
     return { type: 'decision', reason: notify.reason, riskLevel, decisionId: row.decisionId, grade: row.grade ?? null,

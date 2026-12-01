@@ -88,7 +88,8 @@
 - 상단 메뉴: 로고·제목·로그아웃·알림 버튼만. 주요 화면 메뉴·설정 아이콘은 숨김. 알림 버튼은 작은 창 대신 `/notifications` 링크(배지·이름 같음, 그 화면에서 `aria-current=page`) — 어느 화면에서든 알림으로 돌아가는 길
 - 알림 페이지의 바로가기는 그 주소(쿼리 포함)를 `state.returnTo`로 넘긴다. 판정 상세·사건 상세는 이 값이 알림 페이지 주소일 때 돌아가기를 `알림으로`(그 주소)로 보인다([analysis-ui.md](analysis-ui.md)·[incidents-ui.md](incidents-ui.md)). 판정 작업 ID → 판정 ID, 뒤 구간 사건 ID → 흐름 ID replace에도 이 state를 유지한다
 - 상세(판정·사건)에서는 분류 사이드바 메뉴 버튼을 숨긴다. 넓게 보기 버튼(상단 메뉴)은 휴대폰 폭에서 늘 숨긴다. 섹션 순서는 PC와 같다
-- 웹 앱 정보: `public/manifest.webmanifest`(이름 `ESB 이상 징후 탐지 대시보드`, 짧은 이름 `ESB 알림`, 시작 주소 `/notifications`, 단독 창) + iOS 홈 화면 메타(`apple-mobile-web-app-*`, 아이콘 `public/icons/`). 서비스 워커·오프라인 없음. HTTP 배포에서 Android는 설치(단독 창)가 되지 않고 바로가기만 된다
+- 웹 앱 정보: `public/manifest.webmanifest`(이름 `ESB 이상 징후 탐지 대시보드`, 짧은 이름 `ESB 알림`, 시작 주소 `notifications`·범위 `./`·아이콘 모두 manifest 위치 기준 상대 주소, 단독 창) + iOS 홈 화면 메타(`apple-mobile-web-app-*`, 아이콘 `public/icons/`). 서비스 워커는 푸시 알림용(`public/sw.js`, [push-alerts.md](push-alerts.md) 10절)만 있고 캐시·오프라인은 없다. HTTP 배포에서 Android는 설치(단독 창)가 되지 않고 바로가기만 된다
+- 앱 경로: 빌드 값 `VITE_BASE_PATH`(compose `WEB_BASE_PATH`, 기본 `/`)가 Vite `base`·라우터 basename·같은 origin API 주소 앞부분(`src/lib/basePath.ts`)을 정한다. 기업 주소 `https://aihub.inzent.com/dongguk/`는 `/dongguk/`로 빌드한다(프록시가 `/dongguk`을 떼고 넘기므로 nginx·백엔드 경로는 그대로). 이 문서의 화면 주소는 앱 경로 뒤 부분이다. 쿠키 없음(토큰 로그인 유지)
 
 ## 상태 책임
 

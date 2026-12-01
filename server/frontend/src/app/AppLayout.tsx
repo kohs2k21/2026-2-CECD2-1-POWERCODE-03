@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useLocation, useOutlet } from "react-router-dom";
 import { AppShell } from "@/components/layout/AppShell";
 import { PageFade } from "@/components/layout/PageFade";
@@ -11,8 +11,15 @@ import { useDraftStore } from "@/stores/draftStore";
 import { activeTopNav, paths } from "./routes";
 import { NotificationLiveProvider } from "@/features/notifications/NotificationLiveProvider";
 import { NotificationLiveFeedback } from "@/features/notifications/NotificationLiveFeedback";
+import { syncPush } from "@/services/push/pushClient";
 
 export type AppOutletContext = { requestLogout: () => void };
+
+/** 이미 푸시를 켠 기기면 서버 기록을 지금 로그인한 계정에 맞춘다(계정이 바뀌면 다시). 켜지 않은 기기는 건드리지 않는다. 실패는 다음에 앱을 열 때 다시 맞춘다. */
+const PushSync = () => {
+  useEffect(() => { void syncPush().catch(() => {}); }, []);
+  return null;
+};
 
 export const AppLayout = () => {
   const session = useAuthSession();
@@ -35,6 +42,7 @@ export const AppLayout = () => {
   return (
     // 계정·역할이 바뀌면 아래 전체를 다시 마운트한다(이전 계정 화면 상태·연결 정리). 알림은 서버 알림 API와 공통 연결 소유자만 쓴다.
     <Fragment key={`${session.user!.id}:${session.user!.userType}`}>
+      <PushSync />
       <NotificationLiveProvider>
         <TooltipProvider>
           <AppShell

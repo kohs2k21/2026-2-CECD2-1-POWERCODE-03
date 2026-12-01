@@ -18,6 +18,8 @@ import preparedDatasetRouter from './routes/preparedDatasetRoutes.js';
 import { createMeRouter, createNotificationRouter } from './routes/notificationRoutes.js';
 import { createEmailAlertRouter, defaultEmailDeps } from './routes/emailAlertRoutes.js';
 import { startEmailAlertRunner } from './services/emailAlerts/runner.js';
+import { createPushAlertRouter, defaultPushDeps } from './routes/pushAlertRoutes.js';
+import { startPushAlertRunner } from './services/pushAlerts/runner.js';
 import { createActiveModelRouter, createOperationalStateRouter } from './routes/activeModelRoutes.js';
 import { createComparisonRouter, createEvaluationSetRouter } from './routes/comparisonRoutes.js';
 import llmRouter from './routes/llmRoutes.js';
@@ -45,6 +47,9 @@ app.use('/api/notifications', createNotificationRouter());
 // 메일 알림 API(관리자)도 자체 JSON 파서(16KB)·오류 형식을 쓴다. 주기 작업(감지·발송)과 같은 전송·키 출처를 쓴다.
 const emailDeps = defaultEmailDeps();
 app.use('/api/email-alerts', createEmailAlertRouter({ deps: emailDeps }));
+// 푸시 알림 API(계정별 기기 구독)도 자체 JSON 파서(16KB)·오류 형식을 쓴다. 주기 작업(감지·발송)과 같은 서명 키·전송을 쓴다.
+const pushDeps = defaultPushDeps();
+app.use('/api/push', createPushAlertRouter({ deps: pushDeps }));
 app.use(express.json());
 
 // 상태 확인 API
@@ -90,4 +95,6 @@ app.listen(PORT, () => {
   console.log(`==========================================`);
   // 메일 알림 주기 작업(contracts/email-alerts.md). 설정이 꺼져 있으면 회차마다 설정만 읽고 끝난다. DB 없이 띄운 API(계정만)에서는 돌리지 않는다.
   if (process.env.DATABASE_URL?.trim()) startEmailAlertRunner({ database: getDatabasePool, deps: emailDeps });
+  // 푸시 알림 주기 작업(contracts/push-alerts.md). 켠 기기가 없으면 회차마다 처리 경계만 옮기고 끝난다.
+  if (process.env.DATABASE_URL?.trim()) startPushAlertRunner({ database: getDatabasePool, deps: pushDeps });
 });

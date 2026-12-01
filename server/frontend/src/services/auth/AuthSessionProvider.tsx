@@ -18,6 +18,7 @@ import {
 } from "./session";
 import { useDraftStore } from "@/stores/draftStore";
 import { notify } from "@/lib/notify";
+import { releasePush } from "@/services/push/pushClient";
 
 type SessionState = {
   user: AuthUser | null;
@@ -63,6 +64,9 @@ export const AuthSessionProvider = ({ children }: PropsWithChildren) => {
     setSession(next);
   };
   const logout = () => {
+    // 로그아웃한 계정 앞으로 이 기기에 푸시가 오지 않게 구독을 끈다(그 계정 토큰으로, 기다리지 않음).
+    const token = getStoredToken();
+    if (token) void releasePush(token);
     clearStoredToken();
     changeSession(null, undefined, true);
   };

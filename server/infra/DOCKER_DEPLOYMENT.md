@@ -117,7 +117,7 @@ docker compose ps
 docker compose logs --tail 100 collector detector incidents trainer llm
 ```
 
-web만 공개 포트 8080을 가진다. api·Detector 직접 전달·LLM 생성 HTTP는 내부 네트워크용이다. GPU Base 적재는 수 분 걸릴 수 있고 healthcheck start_period는 20분이다. LLM 오류가 있어도 Collector·Rule 경로·Trainer는 독립 실행된다. GPU Base 실제 적재/메모리와 고객 API 응답은 서버에서 확인해야 한다.
+푸시 알림(`contracts/push-alerts.md`)을 쓰려면 migration `037_push_alerts.sql` 적용 → `scripts/database-roles.sql` 재적용 → api 재시작 순서로 올리고, api 컨테이너가 푸시 서비스(`fcm.googleapis.com`, `web.push.apple.com`, `updates.push.services.mozilla.com`, `*.notify.windows.com`) 443으로 나갈 수 있어야 한다. 서명 키는 api가 `AUTH_DATA_DIR` 안 `push-vapid.json`(권한 0600)을 처음 필요할 때 만든다 — `users.json`·`settings-secret.key`와 함께 백업한다(키가 바뀌면 모든 기기가 다시 켜야 한다). web만 공개 포트 8080을 가진다. 기업 주소(`https://aihub.inzent.com/dongguk/`)로 열 때는 `.env`의 `WEB_BASE_PATH=/dongguk/`로 web 이미지를 다시 빌드한다(`docker compose build web`) — 그 빌드는 8080 루트 주소로 직접 열면 동작하지 않는다. api·Detector 직접 전달·LLM 생성 HTTP는 내부 네트워크용이다. GPU Base 적재는 수 분 걸릴 수 있고 healthcheck start_period는 20분이다. LLM 오류가 있어도 Collector·Rule 경로·Trainer는 독립 실행된다. GPU Base 실제 적재/메모리와 고객 API 응답은 서버에서 확인해야 한다.
 
 호스트 소스 빌드는 서버 검증용 절차다. 기획서의 GHCR digest release 배포는 별도 `origin/ci/21-ci-cd` 구현과 통합해야 한다. 그 브랜치의 현재 web/api 전용 allowlist 및 120초 준비 예산으로 worker/LLM까지 배포됐다고 간주하면 안 된다. 현재 작업은 GitHub 발행·서버 배포를 실행하지 않았다.
 

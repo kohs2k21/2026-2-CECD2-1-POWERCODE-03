@@ -1,3 +1,4 @@
+import { withBasePath } from "@/lib/basePath";
 import { expireSession, getStoredToken } from "@/services/auth/session";
 
 const apiBaseUrl =
@@ -36,7 +37,8 @@ export const buildApiUrl = (
     }
   });
 
-  return apiBaseUrl ? url.toString() : url.pathname + url.search;
+  // 같은 origin 배포는 앱 경로(/dongguk 등) 아래의 /api로 보낸다. 별도 API origin은 그대로.
+  return apiBaseUrl ? url.toString() : withBasePath(url.pathname) + url.search;
 };
 
 const getRequestHeaders = (
@@ -152,5 +154,14 @@ export const httpClient = {
     options: RequestOptions = {},
   ): Promise<T> {
     return request<T>("PUT", path, options, body);
+  },
+
+  /** 본문(JSON)을 보낼 수 있다. 응답도 JSON이다. */
+  delete<T>(
+    path: string,
+    body?: unknown,
+    options: RequestOptions = {},
+  ): Promise<T> {
+    return request<T>("DELETE", path, options, body);
   },
 };

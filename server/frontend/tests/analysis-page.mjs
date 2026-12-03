@@ -427,6 +427,25 @@ const listCalls = () => requested.filter((r) => r.path === "/api/analysis/decisi
   assert.deepEqual(legend.findAllByType("li").map((li) => li.findAll((n) => n.type === "span" && n.props["aria-hidden"] === "true")[0]?.props.className ?? iconNames(li).join()),
     ["size-3 rounded-sm border border-destructive-text bg-destructive-soft", "size-3 rounded-sm border border-warning-text bg-warning-soft", "crosshair"],
     "legend chips: red, amber (node fills, dark outlines so they stand out on the muted box), focus marker icon");
+  // 확대·축소(상자 왼쪽 아래, 트리·그래프 공용): 축소·배율·확대·전체 보기. 잴 수 없는 시험 환경(offsetWidth 없음)은 100%.
+  // 트리 배율 = 안쪽 칸 transform: scale(왼쪽 위 기준), 단추 한 번 10%p 즉시, 200%에서 확대 꺼짐, 전체 보기 = 다시 맞춤(잴 수 없으면 그대로)
+  const zoomGroup = flowBox.findByProps({ role: "group", "aria-label": "확대·축소" });
+  assert.ok(zoomGroup.props.className.includes("left-2") && zoomGroup.props.className.includes("bottom-[calc(0.5rem+var(--flow-sb-y,0px))]"), "zoom controls at the bottom left");
+  assert.deepEqual(zoomGroup.findAllByType("button").map((b) => b.props["aria-label"]), ["축소", "확대", "전체 보기"]);
+  const zoomLevel = () => text(zoomGroup.findByProps({ "data-flow-zoom-level": "" }).children);
+  const zoomContent = () => flowBox.findByProps({ "data-flow-zoom-content": "" }).props.style;
+  const zoomButton = (name) => zoomGroup.findByProps({ "aria-label": name });
+  assert.deepEqual([zoomLevel(), zoomContent().transform, zoomContent().transformOrigin], ["현재 배율 100%", "scale(1)", "0 0"]);
+  await act(async () => zoomButton("확대").props.onClick());
+  assert.deepEqual([zoomLevel(), zoomContent().transform], ["현재 배율 110%", "scale(1.1)"], "zoom in by 10%p, applied at once");
+  for (let i = 0; i < 9; i++) await act(async () => zoomButton("확대").props.onClick());
+  assert.deepEqual([zoomLevel(), zoomButton("확대").props.disabled, zoomButton("축소").props.disabled], ["현재 배율 200%", true, false], "zoom in is off at 200%");
+  await act(async () => zoomButton("전체 보기").props.onClick());
+  assert.deepEqual([zoomLevel(), zoomContent().transform], ["현재 배율 200%", "scale(2)"], "fit keeps the zoom when the tree cannot be measured (test renderer)");
+  for (let i = 0; i < 17; i++) await act(async () => zoomButton("축소").props.onClick());
+  assert.deepEqual([zoomLevel(), zoomButton("축소").props.disabled, zoomButton("확대").props.disabled], ["현재 배율 30%", true, false], "zoom out is off at 30%");
+  for (let i = 0; i < 7; i++) await act(async () => zoomButton("확대").props.onClick());
+  assert.equal(zoomLevel(), "현재 배율 100%");
   const viewButtons = app.renderer.root.findByProps({ role: "group", "aria-label": "Process Flow 보기" }).findAllByType("button");
   assert.deepEqual(viewButtons.map((b) => iconNames(b)), [["sitemap"], ["route"]], "view toggle buttons carry icons");
   // 노드에는 머리말 없이 ID만(방향은 작은 배지), 접근성 이름은 종류 + ID · 상태
@@ -1059,6 +1078,21 @@ const listCalls = () => requested.filter((r) => r.path === "/api/analysis/decisi
   assert.deepEqual(await legendOf(true), ["이상이상 징후판정 대상로그 없음", 4, 1], "graph legend with a not-logged node: dashed item added");
   assert.deepEqual(await legendOf(false), ["이상이상 징후판정 대상", 3, 0], "graph legend without missing nodes: no dashed item");
 }
+// 그래프 보기도 같은 FlowZoomControls: 맞춤 배율이 단추 범위(30%)보다 작으면 축소 꺼짐, 확대는 다음 눈금, 전체 보기는 onFit
+{
+  const { FlowZoomControls } = await import("../src/features/analysis/components/ProcessFlowCard.tsx");
+  const calls = [];
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(FlowZoomControls, { zoom: 0.15, onStep: (next) => calls.push(next), onFit: () => calls.push("fit") }));
+  });
+  const button = (name) => renderer.root.findByProps({ "aria-label": name });
+  assert.deepEqual([button("축소").props.disabled, button("확대").props.disabled], [true, false], "graph fitted below 30%: zoom out off");
+  await act(async () => { button("확대").props.onClick(); button("전체 보기").props.onClick(); });
+  assert.deepEqual(calls, [0.2, "fit"]);
+  assert.equal(text(renderer.root.findByProps({ "data-flow-zoom-level": "" }).children), "현재 배율 15%");
+  await act(async () => renderer.unmount());
+}
 
 // 그래프 보기 조각 불러오기·그리기 실패는 카드 안 ErrorState(실행 순서 불러오기 실패)로 가두고, 다시 시도하면 새로 불러온다
 {
@@ -1428,6 +1462,8 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
   const requestable = { polishRequestable: true };
   const detailOf = (id) => summaryDetail(id, mixed);
   const busy = (app) => cardOf(app)[0]?.props["aria-busy"] === true;
+  // 흘러나오기 끝 대기 한도: wait는 10ms tick을 세므로 상한(STREAM_MS.total)의 2배 시간만큼(타이머가 고운 리눅스 CI에서도 끝까지 기다리게)
+  const STREAM_WAIT_TRIES = Math.ceil((STREAM_MS.total * 2) / 10);
 
   // 카드만 따로 그려 흐름·길이·끝난 DOM을 본다(실제 시간, rAF 없으면 16ms 타이머)
   const render = async (summary, reveal) => {
@@ -1506,10 +1542,10 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
     await act(async () => collapsed.update(cardOf2({ opened: false, paragraph: polishedText })));
     await act(async () => collapsed.update(cardOf2({ opened: true, reveal: true, paragraph: polishedText })));
     assert.ok(isBusy(collapsed) && !para(collapsed), "paragraph waits for its turn after the press");
-    await wait(() => Boolean(para(collapsed)), "paragraph turn reached", 400);
+    await wait(() => Boolean(para(collapsed)), "paragraph turn reached", STREAM_WAIT_TRIES);
     assert.ok(!String(para(collapsed).props.className).includes("animate-in")
       && para(collapsed).findAll((node) => node.props?.className === "stream-in").length >= 1, "paragraph at press time streams as words (not a late swap)");
-    await wait(() => !isBusy(collapsed), "streaming ends", 400);
+    await wait(() => !isBusy(collapsed), "streaming ends", STREAM_WAIT_TRIES);
     assert.equal(text(para(collapsed).children), polishedText);
     await act(async () => collapsed.unmount());
 
@@ -1517,10 +1553,10 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
     await act(async () => { early = create(cardOf2({ opened: true, reveal: true, paragraph: null })); });
     await act(async () => early.update(cardOf2({ opened: true, reveal: true, paragraph: polishedText })));
     assert.ok(isBusy(early) && !para(early), "an early polished paragraph does not jump ahead of the summary line");
-    await wait(() => Boolean(para(early)), "paragraph turn reached", 400);
+    await wait(() => Boolean(para(early)), "paragraph turn reached", STREAM_WAIT_TRIES);
     assert.ok(String(para(early).props.className).includes("animate-in"), "an early polished paragraph fades in whole at its turn");
     assert.equal(text(para(early).children), polishedText);
-    await wait(() => !isBusy(early), "streaming ends", 400);
+    await wait(() => !isBusy(early), "streaming ends", STREAM_WAIT_TRIES);
     await act(async () => early.unmount());
   }
 
@@ -1550,7 +1586,7 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
   assert.ok(busy(app), "aria-busy while streaming");
   assert.equal(cardOf(app)[0].find((node) => node.props?.["data-evidence-summary-block"] === "line").props.tabIndex, -1, "focus target after the button disappears");
   await wait(() => posts("d-rv1").length === 1, "polish requested on press");
-  await wait(() => !busy(app), "streaming ends", 400);
+  await wait(() => !busy(app), "streaming ends", STREAM_WAIT_TRIES);
   assert.deepEqual(blocks(cardOf(app)[0]), ["line", "paragraph", "table", "checks", "notice"]);
   assert.equal(blockText(cardOf(app)[0], "paragraph"), mixed.sentences.join(" "), "paragraph text complete after streaming");
   await act(async () => app.client.invalidateQueries({ queryKey: ["analysis-decision"] }));

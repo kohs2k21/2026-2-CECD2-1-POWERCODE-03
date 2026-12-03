@@ -115,4 +115,4 @@ export const motionClasses = {
  * word = 어절 간격, row = 표 행·통째 블록 간격, block = 블록 사이 쉼, total = 마지막 조각의 페이드가 끝나는 시각 상한.
  * 자연 길이가 total을 넘으면 모든 간격을 같은 비율로 줄인다(짧으면 더 빨리 끝남). CSS는 styles.css `.stream-in`.
  */
-export const STREAM_MS = { word: 45, row: 90, block: 140, total: 3000 } as const;
+export const STREAM_MS = { word: 65, row: 130, block: 200, total: 4500 } as const;

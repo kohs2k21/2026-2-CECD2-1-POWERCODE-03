@@ -2,7 +2,7 @@ import "@xyflow/react/dist/style.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import dagre from "@dagrejs/dagre";
 import {
-  BaseEdge, Controls, EdgeLabelRenderer, getSmoothStepPath, Handle, MarkerType, Position, ReactFlow, useReactFlow, useStore,
+  BaseEdge, EdgeLabelRenderer, getSmoothStepPath, Handle, MarkerType, Position, ReactFlow, useReactFlow, useStore,
   type Edge, type FitViewOptions, type EdgeProps, type Node, type NodeProps,
 } from "@xyflow/react";
 import { ErrorState, LoadingState } from "@/components/ui/feedback";
@@ -10,8 +10,9 @@ import { cn } from "@/lib/utils";
 import { analysisErrorTitle, type DecisionFlow, type DecisionGraph, type FlowProcess, type GraphNode, type HandoffResult } from "../data/analysisApi";
 import { useDecisionGraph } from "../data/useAnalysis";
 import { DASH, graphLabels, handoffLabels, UNAVAILABLE } from "../labels";
+import { FLOW_ZOOM } from "../flowZoom";
 import {
-  fieldsOf, FLOW_NODE_W, flowNodeClass, FlowViewBox, FlowViewOverlay, FocusMarker, idOf, nameOf, NodeIcon, processToneOf, SelectedNodeFields, StatusBadge, useFlowStackClass,
+  fieldsOf, FLOW_NODE_W, flowNodeClass, FlowViewBox, FlowViewOverlay, FlowZoomControls, FocusMarker, idOf, nameOf, NodeIcon, processToneOf, SelectedNodeFields, StatusBadge, useFlowStackClass,
   type FlowTone, type FlowTreeNode,
 } from "./ProcessFlowCard";
 
@@ -22,6 +23,7 @@ import {
  *   contains는 거래 → 시작 단계(들어오는 precedes가 없는 PROCESS)만 옅은 점선.
  * - 배치: PROCESS·missing만 dagre 왼쪽 → 오른쪽, 거래는 첫 단계 위 머리 줄(가로 단계를 하나 줄인다).
  * - 처음 보기: 늘 그래프 전체를 상자에 맞춰 가운데(가로·세로)에 둔다. 작은 그래프는 100%보다 키우지 않는다.
+ * - 확대·축소: 상자 왼쪽 아래 FlowZoomControls(트리 보기와 같은 단추·범위, flowZoom.ts). 휠 확대는 끔(페이지 스크롤 유지).
  * - 노드 바탕 = 판정 결과(사용자 11/12): 판정 대상 = 판정 요약 결과(focusTone), 다른 PROCESS = 대표 시도(가장 큰 재시도 번호,
  *   attrs.status와 같은 시도)의 attempts[].grade. 모호 PROCESS는 대표 시도를 고르지 않으므로 흰 바탕. 거래·missing은 흰 바탕.
  *   id는 쪼개 읽지 않고 from·to로만 잇는다.
@@ -278,21 +280,22 @@ const buildGraph = (graph: DecisionGraph, flow: DecisionFlow, selected: string |
 
 /**
  * 처음 보기·전체 보기: 그래프 전체를 상자에 맞추고 가로·세로 가운데에 둔다.
- * 여백은 좌우 같게(가운데 정렬 유지) 하되 왼쪽 아래 조작 버튼(약 41px)을 피할 만큼 둔다.
- * 위·아래 40px: 오른쪽 위 범례·오른쪽 아래 건수 띠(FlowViewOverlay, 약 28px)를 비워 노드와 겹치지 않게 한다(사용자 11/12).
+ * 여백은 좌우 같게(가운데 정렬 유지) 48px.
+ * 위·아래 44px: 오른쪽 위 범례 띠와 아래 건수·확대·축소 단추 띠(FlowViewOverlay·FlowZoomControls, 아래 8px + 단추 32px)를 비워 노드와 겹치지 않게 한다(사용자 11/12).
  * maxZoom 1: 작은 그래프는 트리 보기와 같은 노드 크기(100%)로 두고 키우지 않는다.
  * minZoom: 긴 사슬(예: 단계 9개 이상)도 다 들어가게 낮게 둔다.
  */
 const FIT_MIN_ZOOM = 0.1;
-const fitOptions: FitViewOptions = { padding: { x: "48px", y: "40px" }, minZoom: FIT_MIN_ZOOM, maxZoom: 1 };
+const fitOptions: FitViewOptions = { padding: { x: "48px", y: "44px" }, minZoom: FIT_MIN_ZOOM, maxZoom: FLOW_ZOOM.fitMax };
 
 /**
- * 그래프 자료가 바뀌거나 상자 크기가 바뀌면(넓은 화면 전환 등) 다시 전체를 맞춘다. 노드 선택으로는 다시 맞추지 않는다.
+ * 그래프 자료가 바뀌거나 상자 크기가 바뀌면(넓은 화면 전환 등) 다시 전체를 맞춘다 — 사용자가 확대·축소 단추를 누르거나 끌어 옮긴 뒤에는
+ * 맞추지 않는다(touched, 전체 보기를 누르면 풀림). 노드 선택으로는 다시 맞추지 않는다.
  * - 첫 실행은 건너뛴다(처음 맞춤은 ReactFlow fitView 속성이 노드 측정 뒤 한다).
  * - nodesInitialized·측정 상태를 조건으로 쓰지 않는다: 노드를 속성으로만 넘기면(onNodesChange 없음) 측정 뒤에도 갱신되지 않고,
  *   노드 선택마다 노드 객체를 새로 만들어 값이 바뀌므로 선택으로 다시 맞추게 된다. 아직 측정 전이면 xyflow가 측정 뒤 맞춘다.
  */
-const FitWhole = ({ dataKey }: { dataKey: unknown }) => {
+const FitWhole = ({ dataKey, touched }: { dataKey: unknown; touched: { current: boolean } }) => {
   const { fitView } = useReactFlow();
   const width = useStore((s) => s.width);
   const height = useStore((s) => s.height);
@@ -302,9 +305,28 @@ const FitWhole = ({ dataKey }: { dataKey: unknown }) => {
       first.current = false;
       return;
     }
-    if (width > 0 && height > 0) void fitView(fitOptions);
-  }, [width, height, dataKey, fitView]);
+    if (width > 0 && height > 0 && !touched.current) void fitView(fitOptions);
+  }, [width, height, dataKey, fitView, touched]);
   return null;
+};
+
+/** 그래프 확대·축소 단추(트리와 같은 FlowZoomControls). zoomTo는 보이는 영역 가운데를 기준으로 즉시(duration 없음) 바꾼다. */
+const GraphZoom = ({ touched }: { touched: { current: boolean } }) => {
+  const { zoomTo, fitView } = useReactFlow();
+  const zoom = useStore((s) => s.transform[2]);
+  return (
+    <FlowZoomControls
+      zoom={zoom}
+      onStep={(next) => {
+        touched.current = true;
+        void zoomTo(next);
+      }}
+      onFit={() => {
+        touched.current = false;
+        void fitView(fitOptions);
+      }}
+    />
+  );
 };
 
 const ProcessGraphView = ({ decisionId, flow, stats = null, focusTone = null }: {
@@ -318,6 +340,8 @@ const ProcessGraphView = ({ decisionId, flow, stats = null, focusTone = null }: 
   const stackClass = useFlowStackClass();
   const graph = query.data;
   const [picked, setPicked] = useState<string | null>(null);
+  // 사용자가 배율·위치를 바꿨는지(단추·끌어 옮기기). 보기를 바꾸면 이 보기가 새로 그려져 풀린다.
+  const touched = useRef(false);
   const focusId = graph?.nodes.find((n) => n.kind === "process" && n.attrs.focus === true)?.id ?? graph?.nodes.find((n) => n.kind !== "message")?.id ?? null;
   const selected = picked ?? focusId;
   const built = useMemo(
@@ -360,7 +384,7 @@ const ProcessGraphView = ({ decisionId, flow, stats = null, focusTone = null }: 
             fitView
             fitViewOptions={fitOptions}
             minZoom={FIT_MIN_ZOOM}
-            maxZoom={2}
+            maxZoom={FLOW_ZOOM.max}
             nodesDraggable={false}
             nodesConnectable={false}
             nodesFocusable={false}
@@ -368,15 +392,14 @@ const ProcessGraphView = ({ decisionId, flow, stats = null, focusTone = null }: 
             elementsSelectable={false}
             zoomOnScroll={false}
             preventScrolling={false}
-            ariaLabelConfig={{
-              "controls.ariaLabel": graphLabels.controls,
-              "controls.zoomIn.ariaLabel": graphLabels.zoomIn,
-              "controls.zoomOut.ariaLabel": graphLabels.zoomOut,
-              "controls.fitView.ariaLabel": graphLabels.fitView,
+            // 실제로 끌어 옮기거나 손가락으로 확대해 배율·위치가 바뀐 때만 손댄 것으로 본다(사용자 입력이면 event가 있음).
+            // onMoveStart는 누르기만 해도 오므로 쓰지 않는다(노드를 눌러 원본 정보를 봐도 창 크기가 바뀌면 다시 맞춘다). fitView·zoomTo는 event가 null.
+            onMove={(event) => {
+              if (event) touched.current = true;
             }}
           >
-            <FitWhole dataKey={graph} />
-            <Controls showInteractive={false} fitViewOptions={fitOptions} />
+            <FitWhole dataKey={graph} touched={touched} />
+            <GraphZoom touched={touched} />
           </ReactFlow>
         </FlowViewBox>
       ) : (

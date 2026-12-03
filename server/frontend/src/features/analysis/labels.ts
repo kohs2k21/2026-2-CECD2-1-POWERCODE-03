@@ -153,10 +153,17 @@ export const graphLabels = {
   noMessages: "메시지 0건",
   graph: "실행 순서",
   loadFailed: "실행 순서 불러오기 실패",
-  controls: "실행 순서 조작",
   zoomIn: "확대",
   zoomOut: "축소",
   fitView: "전체 보기",
+} as const;
+/** Process Flow 확대·축소 단추 묶음(트리·그래프 보기 공용, 상자 왼쪽 아래). 배율 글자 앞 화면 낭독기용 이름은 level. */
+export const flowZoomLabels = {
+  group: "확대·축소",
+  zoomOut: graphLabels.zoomOut,
+  zoomIn: graphLabels.zoomIn,
+  fit: graphLabels.fitView,
+  level: "현재 배율",
 } as const;
 /**
  * Process Flow 상자 범례·건수(사용자 11/12 요청): 범례는 상자 오른쪽 위, 건수는 오른쪽 아래.

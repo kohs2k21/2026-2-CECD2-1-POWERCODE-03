@@ -425,6 +425,22 @@ assert.deepEqual([labels.flowViewLabels.tree, labels.flowViewLabels.graph, label
 assert.deepEqual([labels.graphLabels.notLogged, labels.graphLabels.ambiguous, labels.graphLabels.noMessages], ["로그 없음", "연결 모호", "메시지 0건"]);
 assert.notEqual(labels.graphLabels.ambiguous, labels.handoffLabels.undetermined, "ambiguous node badge does not reuse 판단 보류");
 assert.deepEqual([labels.graphLabels.zoomIn, labels.graphLabels.zoomOut, labels.graphLabels.fitView], ["확대", "축소", "전체 보기"]);
+// Process Flow 확대·축소(트리·그래프 공용): 단추 30~200% 10%p 눈금, 맞춤은 최대 100%·최저 10%, 0.01 내림
+{
+  const { FLOW_ZOOM, fitZoom, stepZoom, zoomText } = await import("../src/features/analysis/flowZoom.ts");
+  assert.deepEqual([FLOW_ZOOM.min, FLOW_ZOOM.max, FLOW_ZOOM.step, FLOW_ZOOM.fitMin, FLOW_ZOOM.fitMax], [0.3, 2, 0.1, 0.1, 1]);
+  assert.deepEqual([stepZoom(1, 1), stepZoom(1, -1), stepZoom(0.73, 1), stepZoom(0.73, -1)], [1.1, 0.9, 0.8, 0.7], "steps snap to the 10% grid");
+  assert.deepEqual([stepZoom(2, 1), stepZoom(1.95, 1), stepZoom(0.3, -1), stepZoom(0.35, -1)], [null, 2, null, 0.3], "limits 30%..200%");
+  assert.deepEqual([stepZoom(0.15, -1), stepZoom(0.15, 1)], [null, 0.2], "below the button range (fit 15%): zoom out off, zoom in to the next step");
+  assert.equal(fitZoom({ width: 600, height: 300 }, { width: 300, height: 100 }), 1, "small flow is not enlarged past 100%");
+  assert.equal(fitZoom({ width: 600, height: 300 }, { width: 900, height: 200 }), 0.66, "wide flow: width decides, floored to 0.01");
+  assert.equal(fitZoom({ width: 600, height: 300 }, { width: 500, height: 400 }), 0.75, "tall flow: height decides");
+  assert.equal(fitZoom({ width: 600, height: 300 }, { width: 20000, height: 100 }), 0.1, "never below 10% (rest scrolls)");
+  assert.equal(fitZoom({ width: 600, height: 300 }, { width: 0, height: 0 }), 1, "unmeasured content keeps 100%");
+  assert.deepEqual([fitZoom({ width: NaN, height: 300 }, { width: 900, height: 200 }), fitZoom({ width: 600, height: Infinity }, { width: 900, height: 200 }), stepZoom(NaN, 1), stepZoom(Infinity, -1)], [1, 1, null, null], "non-finite sizes or zoom: safe values");
+  assert.deepEqual([zoomText(0.66), zoomText(1), zoomText(1.1)], ["66%", "100%", "110%"]);
+  assert.deepEqual([labels.flowZoomLabels.group, labels.flowZoomLabels.zoomOut, labels.flowZoomLabels.zoomIn, labels.flowZoomLabels.fit], ["확대·축소", "축소", "확대", "전체 보기"]);
+}
 // 조사·조치 기록 파서·쓰기 오류 제목
 assert.deepEqual(api.parseFeedbackList({ id: "d-1", items: [{ id: "f1", kind: "action", reason: "확인", actorId: "1", actorEmail: "a@example.test", createdAt: "2026-11-03T00:00:00Z" },
   { id: "f2", kind: "label", reason: "x" }] }).items.map((i) => i.id), ["f1"], "unknown feedback kinds dropped");

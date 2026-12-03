@@ -1,5 +1,7 @@
 import { Component, createContext, lazy, Suspense, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { IconBinaryTree, IconCodeDots, IconCrosshair, IconDatabase, IconListDetails, IconMessage2, IconRoute, IconSitemap } from "@tabler/icons-react";
+import {
+  IconBinaryTree, IconCodeDots, IconCrosshair, IconDatabase, IconListDetails, IconMessage2, IconMinus, IconPlus, IconRoute, IconSitemap, IconZoomReset,
+} from "@tabler/icons-react";
 import { SectionCard } from "@/components/layout/SectionCard";
 import { Button } from "@/components/ui/button";
 import { ErrorState, LoadingState } from "@/components/ui/feedback";
@@ -10,7 +12,8 @@ import { getStored, setStored, storageKeys } from "@/lib/storage";
 import { cn } from "@/lib/utils";
 import { analysisErrorTitle, type DecisionFlow, type DecisionGraph, type DecisionItem, type FlowMessage, type FlowProcess } from "../data/analysisApi";
 import { useDecisionDetail, useDecisionGraph } from "../data/useAnalysis";
-import { DASH, flowCountsText, flowLegendLabels, flowViewGroupLabel, flowViewLabels, graphLabels, UNAVAILABLE } from "../labels";
+import { DASH, flowCountsText, flowLegendLabels, flowViewGroupLabel, flowViewLabels, flowZoomLabels, graphLabels, UNAVAILABLE } from "../labels";
+import { fitZoom, stepZoom, zoomText } from "../flowZoom";
 
 export type FlowTreeNode = Node;
 type Node =
@@ -344,8 +347,9 @@ const LegendChip = ({ className, label }: { className: string; label: string }) 
 /**
  * 상자 오른쪽 위 범례·오른쪽 아래 건수(사용자 11/12 요청, 로그 구성·실행 순서 공용). 왼쪽 아래 확대·축소 버튼과 겹치지 않는다.
  * 범례: 이상(붉은 칸)·이상 징후(노란 칸)·판정 대상(표적 아이콘), 로그 없음(점선 칸)은 그 노드가 있을 때만. 흰 바탕(정상 등)은 항목을 두지 않는다.
- * 노드와 겹치지 않게 트리는 위·아래 안쪽 여백(pt-9·pb-8), 그래프는 맞춤 여백(fitOptions y)으로 띠를 비워 둔다.
+ * 노드와 겹치지 않게 트리는 위·아래 안쪽 여백(pt-9·pb-11), 그래프는 맞춤 여백(fitOptions y)으로 띠를 비워 둔다.
  * 트리가 넘쳐 스크롤 막대가 생기면 그 폭만큼 안쪽으로 옮긴다(--flow-sb-x·--flow-sb-y, ProcessFlowCard가 잰다. 그래프는 0).
+ * 건수는 휴대폰 폭에서 왼쪽 아래 확대·축소 단추(약 112px)와 겹치지 않게 폭을 상자 - 8rem으로 묶어 줄바꿈한다(sm 이상은 한 줄).
  * pointer-events-none: 넘치는 트리를 스크롤할 때 그 아래 노드도 누를 수 있게 한다.
  * 연결 모호는 노드 안 배지 글자로 뜻이 보여 범례에 넣지 않는다.
  */
@@ -368,13 +372,66 @@ export const FlowViewOverlay = ({ stats, notLogged = false }: { stats: string | 
     {stats && (
       <p
         data-flow-counts=""
-        className="pointer-events-none absolute right-[calc(0.5rem+var(--flow-sb-x,0px))] bottom-[calc(0.5rem+var(--flow-sb-y,0px))] z-10 rounded bg-muted/90 px-1 text-xs whitespace-nowrap text-muted-foreground"
+        className="pointer-events-none absolute right-[calc(0.5rem+var(--flow-sb-x,0px))] bottom-[calc(0.5rem+var(--flow-sb-y,0px))] z-10 max-w-[calc(100%-8rem)] rounded bg-muted/90 px-1 text-right text-xs text-muted-foreground sm:max-w-none sm:whitespace-nowrap"
       >
         {stats}
       </p>
     )}
   </>
 );
+
+/**
+ * 확대·축소 단추 묶음(트리·그래프 공용, 상자 왼쪽 아래 — 오른쪽 위 범례·오른쪽 아래 건수와 겹치지 않는다). 배율 변화는 즉시(움직임 없음).
+ * 단추는 shadcn Button(outline·icon-sm), 한계 배율이면 그쪽 단추를 끈다. 휴대폰 폭(sm 미만)은 건수 글자와 겹치지 않게 배율 글자를 숨긴다.
+ * 트리가 넘쳐 가로 스크롤 막대가 생기면 그 높이(--flow-sb-y)만큼 위로 옮긴다.
+ */
+export const FlowZoomControls = ({ zoom, onStep, onFit }: { zoom: number; onStep: (next: number) => void; onFit: () => void }) => {
+  const out = stepZoom(zoom, -1);
+  const into = stepZoom(zoom, 1);
+  return (
+    <div
+      role="group"
+      aria-label={flowZoomLabels.group}
+      data-flow-zoom=""
+      className="absolute bottom-[calc(0.5rem+var(--flow-sb-y,0px))] left-2 z-10 flex items-center gap-1 rounded-md bg-muted/90"
+    >
+      <Button size="icon-sm" variant="outline" aria-label={flowZoomLabels.zoomOut} title={flowZoomLabels.zoomOut} disabled={out === null} onClick={() => out !== null && onStep(out)}>
+        <IconMinus aria-hidden="true" />
+      </Button>
+      <span data-flow-zoom-level="" className="hidden min-w-10 text-center text-xs text-muted-foreground tabular-nums sm:inline">
+        <span className="sr-only">{flowZoomLabels.level} </span>
+        {zoomText(zoom)}
+      </span>
+      <Button size="icon-sm" variant="outline" aria-label={flowZoomLabels.zoomIn} title={flowZoomLabels.zoomIn} disabled={into === null} onClick={() => into !== null && onStep(into)}>
+        <IconPlus aria-hidden="true" />
+      </Button>
+      <Button size="icon-sm" variant="outline" aria-label={flowZoomLabels.fit} title={flowZoomLabels.fit} onClick={onFit}>
+        <IconZoomReset aria-hidden="true" />
+      </Button>
+    </div>
+  );
+};
+
+/**
+ * 트리 맞춤 배율: 상자(스크롤 막대가 없다고 보고 offsetWidth/Height, 여백 제외)에 트리 100% 크기(transform이 걸리지 않는 offsetWidth/Height)가
+ * 들어오는 배율. 모두 배율과 무관한 일반 CSS px 값이라 브라우저 엔진(zoom·transform 처리 차이)에 기대지 않는다. 잴 수 없으면 null.
+ */
+const measureTreeFit = (box: HTMLElement | null, natural: { width: number; height: number } | null) => {
+  if (!box || !natural || typeof getComputedStyle !== "function" || typeof box.offsetWidth !== "number") return null;
+  const style = getComputedStyle(box);
+  const px = (value: string) => parseFloat(value) || 0;
+  return fitZoom(
+    { width: box.offsetWidth - px(style.paddingLeft) - px(style.paddingRight), height: box.offsetHeight - px(style.paddingTop) - px(style.paddingBottom) },
+    natural,
+  );
+};
+/** 트리 100% 크기: transform은 offsetWidth/Height에 들어가지 않는다. */
+const naturalSize = (content: HTMLElement | null) =>
+  content && typeof content.offsetWidth === "number" && content.offsetWidth > 0 && content.offsetHeight > 0
+    ? { width: content.offsetWidth, height: content.offsetHeight }
+    : null;
+/** 휴대폰 폭(sm 미만): 처음 열 때 맞추지 않고 100%로 시작한다(읽을 수 있는 크기 + 스크롤, 판정 대상 보이기). */
+const phoneWidth = () => typeof matchMedia === "function" && !matchMedia("(min-width: 40rem)").matches;
 
 /** 트리 상자 스크롤 막대 폭·높이를 바깥 상자 CSS 변수로 둔다(범례·건수가 막대 위에 겹치지 않게, 검토 11/12). */
 const syncScrollbarInset = (box: HTMLElement | null) => {
@@ -428,18 +485,87 @@ export const ProcessFlowCard = ({
     errors: flow.processes.filter((p) => p.status === "F").length,
   });
   const hasNodes = nodes.length > 0;
-  // 처음 그릴 때(그리고 트리 보기로 돌아올 때) Focus Process를 트리 상자 안에 보인다. 노드 선택으로는 움직이지 않는다.
+  // 트리 배율(즉시). 바깥 칸에 100% 크기 × 배율을 직접 주고 안쪽을 transform: scale로 줄인다. 그래프 보기 배율은 React Flow가 따로 가진다.
+  const [treeZoom, setTreeZoom] = useState(1);
+  const zoomRef = useRef(1);
+  // 트리 100% 크기(안쪽 칸 offsetWidth/Height). 재기 전(null)에는 바깥 칸 크기를 주지 않는다(배율 1, 내용 그대로).
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  const naturalRef = useRef<{ width: number; height: number } | null>(null);
+  const treeContent = useRef<HTMLDivElement>(null);
+  // 사용자가 확대·축소 단추를 눌렀거나 휴대폰 폭에서 100%로 시작했으면 상자·내용 크기가 바뀌어도 다시 맞추지 않는다(전체 보기·보기 전환·판정 바꿈에서 다시 정함).
+  const zoomTouched = useRef(false);
+  // 배율을 바꾼 뒤(그려진 뒤) 할 일: 맞춤 → Focus Process 보이기, 단추 → 보이던 가운데 유지.
+  const afterZoom = useRef<(() => void) | null>(null);
+  const applyTreeZoom = (next: number, after: () => void) => {
+    if (Math.abs(next - zoomRef.current) < 0.005) return after();
+    zoomRef.current = next;
+    afterZoom.current = after;
+    setTreeZoom(next);
+  };
+  const remeasure = () => {
+    const size = naturalSize(treeContent.current);
+    const old = naturalRef.current;
+    if (size && (!old || old.width !== size.width || old.height !== size.height)) {
+      naturalRef.current = size;
+      setNatural(size);
+    }
+    return naturalRef.current;
+  };
+  const fitTree = () => {
+    const next = measureTreeFit(treeBox.current, remeasure());
+    if (next === null) scrollFocusIntoBox(treeBox.current);
+    else applyTreeZoom(next, () => scrollFocusIntoBox(treeBox.current));
+  };
+  const fitTreeRef = useRef(fitTree);
+  fitTreeRef.current = fitTree;
+  const remeasureRef = useRef(remeasure);
+  remeasureRef.current = remeasure;
+  /** 단추: 보이는 영역 가운데를 기준으로(스크롤 위치를 전체 크기 비율로 옮긴다, 모두 일반 CSS px). */
+  const stepTree = (next: number) => {
+    const box = treeBox.current;
+    zoomTouched.current = true;
+    const anchor = box && box.scrollWidth > 0 && box.scrollHeight > 0
+      ? { x: (box.scrollLeft + box.clientWidth / 2) / box.scrollWidth, y: (box.scrollTop + box.clientHeight / 2) / box.scrollHeight }
+      : null;
+    applyTreeZoom(next, () => {
+      if (!box || !anchor) return;
+      box.scrollLeft = anchor.x * box.scrollWidth - box.clientWidth / 2;
+      box.scrollTop = anchor.y * box.scrollHeight - box.clientHeight / 2;
+    });
+  };
   useLayoutEffect(() => {
-    if (view === "tree" && hasNodes) scrollFocusIntoBox(treeBox.current);
+    const run = afterZoom.current;
+    afterZoom.current = null;
+    run?.();
+  }, [treeZoom]);
+  // 처음 그릴 때(그리고 트리 보기로 돌아올 때) 트리 전체를 상자에 맞추고(최대 100%) 가운데에 둔다. 10%로도 넘치면 Focus Process를 보이게 스크롤한다.
+  // 휴대폰 폭은 맞추지 않고 100%로 시작(이전 동작: 스크롤 + 판정 대상 보이기). 노드 선택으로는 움직이지 않는다. 판정을 바꾸면 카드가 새로 그려진다(DecisionDetailView key).
+  useLayoutEffect(() => {
+    if (view !== "tree" || !hasNodes) return;
+    if (phoneWidth()) {
+      zoomTouched.current = true;
+      remeasureRef.current();
+      applyTreeZoom(1, () => scrollFocusIntoBox(treeBox.current));
+      return;
+    }
+    zoomTouched.current = false;
+    fitTreeRef.current();
   }, [view, hasNodes, focusKey]);
-  // 트리 상자·트리 크기가 바뀔 때마다 스크롤 막대 폭을 다시 잰다(넓은 화면 전환·노드 수 변화).
+  // 상자 크기(넓은 화면 전환)와 트리 100% 크기(노드 수·배지 변화)를 따로 본다. 안쪽 칸은 transform만 바뀌어 자기 배율 변화로는 알림이 오지 않는다.
+  // 스크롤 막대 폭을 다시 재고, 사용자가 배율을 정하지 않았으면 다시 맞춘다(아니면 100% 크기만 갱신).
   useLayoutEffect(() => {
     const box = treeBox.current;
+    const content = treeContent.current;
     if (view !== "tree" || !hasNodes || !box || typeof ResizeObserver === "undefined") return;
     syncScrollbarInset(box);
-    const observer = new ResizeObserver(() => syncScrollbarInset(box));
+    const observer = new ResizeObserver(() => {
+      syncScrollbarInset(box);
+      if (zoomTouched.current) remeasureRef.current();
+      else fitTreeRef.current();
+    });
     observer.observe(box);
     if (box.firstElementChild) observer.observe(box.firstElementChild);
+    if (content) observer.observe(content);
     return () => observer.disconnect();
   }, [view, hasNodes]);
   const stats = counts ? flowCountsText(counts) : null;
@@ -482,25 +608,48 @@ export const ProcessFlowCard = ({
             </GraphViewBoundary>
           ) : nodes.length ? (
             <div className={fill ? flowViewBoxFillClass : flowViewBoxClass} role="group" aria-label="Process Flow">
-              <div ref={treeBox} className={cn(fill ? FLOW_FILL_INNER : "h-full", "overflow-auto px-3 pt-9 pb-8")}>
+              <div ref={treeBox} className={cn(fill ? FLOW_FILL_INNER : "h-full", "overflow-auto px-3 pt-9 pb-11")}>
                 {/*
-                  상자보다 작으면 가로·세로 가운데(my-auto·mx-auto: 넘칠 때는 위·왼쪽이 잘리지 않고 스크롤된다).
+                  상자보다 작으면 가로·세로 가운데(m-auto: 넘칠 때는 위·왼쪽이 잘리지 않고 스크롤된다).
                   w-max min-w-full: 스크롤 영역의 바로 아래 자식이 트리 폭만큼 넓어져야 가로로 넘칠 때 오른쪽 끝에도 안쪽 여백이 남는다.
-                  위·아래 여백(pt-9·pb-8)은 범례·건수 띠(FlowViewOverlay)를 비워 노드와 겹치지 않게 한다.
+                  위·아래 여백(pt-9·pb-11)은 범례 띠와 건수·확대·축소 단추 띠(FlowViewOverlay·FlowZoomControls)를 비워 노드와 겹치지 않게 한다.
+                  배율: 바깥 칸(data-flow-zoom-frame)에 100% 크기 × 배율을 직접 주어 스크롤 영역·가운데 정렬이 줄어든 크기를 따르고,
+                  안쪽 칸(트리 100% 크기, w-max)을 transform: scale(배율)·왼쪽 위 기준으로 줄인다. CSS zoom은 엔진마다 잰 값이 달라 쓰지 않는다.
+                  바깥 칸 overflow-hidden: 배치상 100% 크기인 안쪽 칸이 스크롤 영역을 넓히지 않게. 안쪽 p-1은 가장자리 노드의 초점 링이 잘리지 않을 자리.
+                  누르기·툴팁(title)은 transform 아래에서도 브라우저가 좌표를 맞춘다.
                 */}
                 <div className="flex min-h-full w-max min-w-full flex-col">
-                  <div className="my-auto">
-                    <FlowTreeLevel
-                      items={flowTree(flow, ambiguousRows)}
-                      flow={flow}
-                      tones={{ focus: focusTone, attempts: attemptTones }}
-                      activeKey={active?.key ?? null}
-                      onSelect={setSelected}
-                    />
+                  <div
+                    data-flow-zoom-frame=""
+                    className="m-auto overflow-hidden"
+                    style={natural ? { width: natural.width * treeZoom, height: natural.height * treeZoom } : undefined}
+                  >
+                    <div
+                      ref={treeContent}
+                      data-flow-zoom-content=""
+                      className="w-max p-1"
+                      style={{ transform: `scale(${treeZoom})`, transformOrigin: "0 0" }}
+                    >
+                      <FlowTreeLevel
+                        items={flowTree(flow, ambiguousRows)}
+                        flow={flow}
+                        tones={{ focus: focusTone, attempts: attemptTones }}
+                        activeKey={active?.key ?? null}
+                        onSelect={setSelected}
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
               <FlowViewOverlay stats={stats} />
+              <FlowZoomControls
+                zoom={treeZoom}
+                onStep={stepTree}
+                onFit={() => {
+                  zoomTouched.current = false;
+                  fitTree();
+                }}
+              />
             </div>
           ) : (
             <FlowViewBox overlay={<FlowViewOverlay stats={stats} />}>

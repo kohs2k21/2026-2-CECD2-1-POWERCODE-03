@@ -1462,6 +1462,8 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
   const requestable = { polishRequestable: true };
   const detailOf = (id) => summaryDetail(id, mixed);
   const busy = (app) => cardOf(app)[0]?.props["aria-busy"] === true;
+  // 흘러나오기 끝 대기 한도: wait는 10ms tick을 세므로 상한(STREAM_MS.total)의 2배 시간만큼(타이머가 고운 리눅스 CI에서도 끝까지 기다리게)
+  const STREAM_WAIT_TRIES = Math.ceil((STREAM_MS.total * 2) / 10);
 
   // 카드만 따로 그려 흐름·길이·끝난 DOM을 본다(실제 시간, rAF 없으면 16ms 타이머)
   const render = async (summary, reveal) => {
@@ -1540,10 +1542,10 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
     await act(async () => collapsed.update(cardOf2({ opened: false, paragraph: polishedText })));
     await act(async () => collapsed.update(cardOf2({ opened: true, reveal: true, paragraph: polishedText })));
     assert.ok(isBusy(collapsed) && !para(collapsed), "paragraph waits for its turn after the press");
-    await wait(() => Boolean(para(collapsed)), "paragraph turn reached", 400);
+    await wait(() => Boolean(para(collapsed)), "paragraph turn reached", STREAM_WAIT_TRIES);
     assert.ok(!String(para(collapsed).props.className).includes("animate-in")
       && para(collapsed).findAll((node) => node.props?.className === "stream-in").length >= 1, "paragraph at press time streams as words (not a late swap)");
-    await wait(() => !isBusy(collapsed), "streaming ends", 400);
+    await wait(() => !isBusy(collapsed), "streaming ends", STREAM_WAIT_TRIES);
     assert.equal(text(para(collapsed).children), polishedText);
     await act(async () => collapsed.unmount());
 
@@ -1551,10 +1553,10 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
     await act(async () => { early = create(cardOf2({ opened: true, reveal: true, paragraph: null })); });
     await act(async () => early.update(cardOf2({ opened: true, reveal: true, paragraph: polishedText })));
     assert.ok(isBusy(early) && !para(early), "an early polished paragraph does not jump ahead of the summary line");
-    await wait(() => Boolean(para(early)), "paragraph turn reached", 400);
+    await wait(() => Boolean(para(early)), "paragraph turn reached", STREAM_WAIT_TRIES);
     assert.ok(String(para(early).props.className).includes("animate-in"), "an early polished paragraph fades in whole at its turn");
     assert.equal(text(para(early).children), polishedText);
-    await wait(() => !isBusy(early), "streaming ends", 400);
+    await wait(() => !isBusy(early), "streaming ends", STREAM_WAIT_TRIES);
     await act(async () => early.unmount());
   }
 
@@ -1584,7 +1586,7 @@ const polishedReads = (id) => requested.filter((r) => r.path === `/api/analysis/
   assert.ok(busy(app), "aria-busy while streaming");
   assert.equal(cardOf(app)[0].find((node) => node.props?.["data-evidence-summary-block"] === "line").props.tabIndex, -1, "focus target after the button disappears");
   await wait(() => posts("d-rv1").length === 1, "polish requested on press");
-  await wait(() => !busy(app), "streaming ends", 400);
+  await wait(() => !busy(app), "streaming ends", STREAM_WAIT_TRIES);
   assert.deepEqual(blocks(cardOf(app)[0]), ["line", "paragraph", "table", "checks", "notice"]);
   assert.equal(blockText(cardOf(app)[0], "paragraph"), mixed.sentences.join(" "), "paragraph text complete after streaming");
   await act(async () => app.client.invalidateQueries({ queryKey: ["analysis-decision"] }));

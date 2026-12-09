@@ -41,8 +41,13 @@ export const NotificationLiveProvider = ({ children }: PropsWithChildren) => {
       if (typeof document !== "undefined") document.removeEventListener?.("visibilitychange", resume);
     };
   }, [ready, unread.refetch]);
+  // 화면 이동: 연결이 준비됐으면 기준 목록을 한 번 읽어 다른 배지·목록만 다시 조회, 아니면 배지만 다시 조회.
+  const navigateRefresh = useCallback(() => {
+    if (ready) live.reconcile();
+    else void unread.refetch();
+  }, [ready, live.reconcile, unread.refetch]);
   useRefreshOnJobFinish(refresh);
-  useRefreshOnNavigate(location.key, refresh);
+  useRefreshOnNavigate(location.key, navigateRefresh);
   const state = ready ? live.state : {
     ...live.state,
     connection: !environment.online ? "offline" as const : !environment.visible ? "paused" as const : "connecting" as const,

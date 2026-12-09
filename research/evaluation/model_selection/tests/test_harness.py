@@ -2,6 +2,8 @@
 indirect rows after a re-timed predecessor, END-less and END-before-START non-S rows), multi-budget thresholds, and a
 small end-to-end run of `run_eval` on invented data."""
 import json
+import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -1031,7 +1033,18 @@ def test_discarded_vector_share_per_adbench_cell(tmp_path):
 
 # ---------------------------------------------------------------- 3rd review
 
-GEN_PYTHON = _paths.REPO / ".venv" / "_gen" / "Scripts" / "python.exe"
+def _gen_python() -> Path:
+    """Generation env python: MODEL_SELECTION_GEN_PYTHON when set (another worktree, the Linux server), otherwise the
+    repository's .venv/_gen (Windows Scripts/python.exe or POSIX bin/python)."""
+    named = os.environ.get("MODEL_SELECTION_GEN_PYTHON")
+    if named:
+        return Path(named)
+    base = _paths.REPO / ".venv" / "_gen"
+    windows_python = base / "Scripts" / "python.exe"
+    return windows_python if windows_python.exists() else base / "bin" / "python"
+
+
+GEN_PYTHON = _gen_python()
 
 
 def _small_protocol(per_cell=5):

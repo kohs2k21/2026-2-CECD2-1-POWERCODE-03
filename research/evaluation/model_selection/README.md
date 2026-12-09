@@ -28,7 +28,7 @@
    - 실제 실패가 낀 창: S가 아닌 행(N·F·P·Z·H)이 걸친 분(시작 분~끝 분, END 없으면 시작 분)이 창 [t−W, t)에 하나라도 드는 (키, tick)은(주입 전 전체 행 사용 — 구간 첫 W분 창에 드는 전날 행 포함) `windows.failure_window_flag`로 표시해 판정선·비주입 경보 수·PR-AUC·경보율에서 뺌(제외 단위 수·그 경보 수는 따로 보고). 외부 자료의 대상 밖 라벨도 같은 `exclude` 인자로 처리
    - 채점 함수: `baselines`(한 줄 규칙, 키별 robust z 최대값) → `metrics`(PR-AUC, 고정 경보율 재현율, F1, 묶음 경보 예산 판정선, 사건 단위 재현율·탐지 지연, 시드 범위)
 8. 배선 확인: `python -m research.evaluation.model_selection.pipeline_smoke ... --gen-python <생성 환경 python> --out <runs 폴더>`(모델 없음, 수치는 동작 확인용)
-9. 본 평가 실행기: `python -m research.evaluation.model_selection.run_eval --bundle row|window|cross|rq2|speed-row|speed-window|external --plan main|later --process <PROCESS.csv> --splits <splits.json> --gen-python <생성 환경 python> [--seeds ...] [--models ...] [--inputs A B] [--threads 4] [--inject-only] [--dry-run]`
+9. 본 평가 실행기: `python -m research.evaluation.model_selection.run_eval --bundle row|window|cross|rq2|speed-row|speed-window|external|rq34 --plan main|later --process <PROCESS.csv> --splits <splits.json> --gen-python <생성 환경 python> [--seeds ...] [--models ...] [--inputs A B] [--threads 4] [--inject-only] [--dry-run]`
    - 실행 순서(안마다): ① `--bundle row --inject-only`(시드 5개 주입 묶음만 만듦) → ② `--bundle row`(행 구성) → ③ `--bundle window`(창 구성) → ④ `--bundle speed-row`·`--bundle speed-window`(판정 속도만 따로) → ⑤ `--bundle rq2`·`--bundle cross`(보고). ②·③·④는 한 번에 하나만 돌림: 같이 돌리면 판정 속도 값이 흔들림
    - 보고(`rq2`·`cross`)는 자르지 않고 `runs/report/<안>/<묶음>.json`에 저장, 터미널에는 답 요약만
    - 분할 안(실제 날짜는 Git 밖 `--splits` 파일에만): `main`(기본, 학습·튜닝·평가가 같은 주) | `later`(민감도: 같은 학습, 튜닝은 학습 주의 하루, 평가는 몇 달 뒤). 튜닝 날에 시스템 전체 유입이 0이던 예전 안은 쓰지 않음
@@ -39,7 +39,8 @@
    - 점수는 모두 float32 값(깨끗한 단위·묶음 단위·사건 tick·판정선이 같은 값). 판정선 비교(점수 ≥ 판정선)는 float64로 함: 판정선을 못 잡은 구성의 "아무것도 안 울림" 판정선은 최고 점수 바로 위 float64 값이라, float32로 비교하면 최고 점수 단위가 경보로 세어짐. 깨끗한 단위 점수(튜닝·평가)를 float32로 `<구성>.clean_scores.npz`에 저장(`unitChecksum`으로 단위 순서 확인) — 나중에 판정선을 다시 정할 때 씀
    - 평가 구간 참고 판정선: 평가 구간 깨끗한 단위 점수로 같은 예산 규칙을 다시 맞춘 판정선(`thresholds.evalCalibrated`, 사건 표 `detected_evalBudget<n>`). 평가 정보를 쓰므로 참고값만
    - 판정 속도: 평가 구간 깨끗한 단위 1,000개 묶음 30개(시드로 고름)의 채점 시간 P50·P95(`timing.perBatch1000`, 단위당 P95 µs)
-   - `cross`·`rq2`는 저장된 결과로 계산(`aggregate.bundle_report`), `external`(FlowBench·IoT-SFC)은 자리만 있음 — 자료 내려받기 승인 전이라 `external_status.json`에 상태만 씀
+   - `cross`·`rq2`는 저장된 결과로 계산(`aggregate.bundle_report`)
+   - `external`: 같은 모델·설정·시드를 외부 자료(FlowBench·IoT-SFC)에 돌림(아래 "외부 자료" 절). `rq34`: 저장된 본 평가 결과·주입 캐시·외부 결과로 RQ3·RQ4 계산 → `runs/report/<안>/rq34.json`
 10. 모으기·그림: `aggregate.load` → `choose_settings`(튜닝 사건만으로 설정 선택) → `cell_table`(칸 id별 시드 평균·최소~최대, 30건 미만 표시) → `rq1`·`rq2`·`generator_cross`·`rq5`·`rq3`·`rq4`·`easy_cells`·`recommend`·`speed_table` → `plot_matrix`(유형×난이도 표 그림, matplotlib). 규칙의 수치는 protocol `rqRules`에서 읽음(아래 표)
 
 ## 판정 규칙(protocol `rqRules`, 본 평가 전 사용자 확인 필요)
@@ -53,11 +54,11 @@
 | `evalBudget` | 튜닝 날과 평가 날의 경보량이 다르므로, RQ1·RQ2·RQ5·추천에 재현율을 두 가지로 냄: (가) 튜닝 판정선 그대로(주 값), (나) 평가 구간 깨끗한 점수로 하루 24건을 다시 맞춘 판정선(참고값, "평가 구간에서 예산을 맞춤" — 평가 정보를 쓰므로 주 값이 아님). 답은 (가)와 (나)가 같을 때만 그대로, 다르면 "두 판정선 불일치"(`partial_budget_disagreement` — RQ 자체의 "일부"와 다른 글자). 터미널 요약에 (가)·(나) 답을 함께 보임. 표마다 구성별 평가 날 비주입 묶음 경보 수/일을 함께 실음 |
 | `rq1` | 중간 난이도에서 처리시간 Spike·점진 드리프트·특징 불일치 유형마다, 시드 범위가 안 겹치고 평균 차이가 0.2 이상이면 그 틀이 이김. 자료 없음·쉬운 시험·시드마다 30건 미만인 유형은 판정에서 빼고 판정한 유형 수를 함께 냄. 두 틀이 각자 이기는 유형이 있으면 "예", 한쪽만이면 "일부", 없으면 "아니오", 판정한 유형이 0개면 "판정 불가". (가)·(나) 두 판정선으로 하고 결론이 다르면 "두 판정선 불일치". 두 틀의 무작위 기준선 값을 옆에 둠 |
 | `rq2` | 주 생성기(Numalogic·자체) 중간 난이도 주장 칸에서(구조상 못 보는 칸·고정값 칸·쉬운 시험 칸 제외, P02 등은 생성기 교차에서만) 같은 하루 경보 예산(24건)으로 병렬(행 또는 창)이 각 틀 혼자보다 낫나. 행·창·병렬은 같은 칸만 씀. 예산 나눔(25:75·50:50·75:25)은 튜닝 사건으로 고름. 병렬의 시드 최소가 두 틀 혼자의 시드 최대보다 모두 높으면 "예", 자료가 없으면 "판정 불가". (가)·(나) 결론이 다르면 "두 판정선 불일치". "모든 칸" 민감도 보고에는 쓴 칸 목록(`cells`)이 함께 나옴. 유형별 값도 냄. 무작위 기준선끼리 같은 계산. 민감도 = 모든 칸(구조상 칸·고정값 칸 포함, 한 틀만 채점하는 ADBench 칸은 빠짐)과 하루 48건 예산 |
-| `rq3` | 유형마다 합성 이상과 실제 이상을 각자 정상 중앙값 기준으로 비교. 통계 4개(중앙값 배수, 정상 p95 넘는 비율, KS+Wasserstein 한 묶음, 값 하나로 가르는 AUC) 중 3개 이상이 맞으면 "비슷함". 배수·비율·AUC는 양쪽 95% 부트스트랩 구간(2.5~97.5백분위)이 겹치면, KS·W는 합성-실제 거리가 둘 다 실제-실제 부트스트랩 거리의 95백분위 이하이면(거리는 한쪽 방향) 맞음. 실제 자료가 없는 유형은 "판단 못 함" |
-| `rq4` | (틀, 외부 자료)마다 모델×설정의 합성 PR-AUC 순위와 외부 PR-AUC 순위가 얼마나 같은지(Spearman). 0.6 이상이고 1등 모델 종류가 같으면 "예", 0.3 미만이면 "아니오", 그 사이는 "일부". 유의성은 주장 안 함 |
+| `rq3` | 유형마다 합성 이상과 실제 이상을 각자 정상 중앙값 기준으로 비교. 통계 4개(중앙값 배수, 정상 p95 넘는 비율, KS+Wasserstein 한 묶음, 값 하나로 가르는 AUC) 중 3개 이상이 맞으면 "비슷함". 배수·비율·AUC는 양쪽 95% 부트스트랩 구간(2.5~97.5백분위)이 겹치면, KS·W는 합성-실제 거리가 둘 다 실제-실제 부트스트랩 거리의 95백분위 이하이면(거리는 한쪽 방향) 맞음. 실제 자료가 없는 유형은 "판단 못 함". 값은 각자 키(또는 워크플로)의 정상 중앙값으로 나눈 뒤 모음, 표본마다 최대 2만 값(시드 고정 추출). 실제 쪽: Spike = IoT-SFC flood·DoS 구간의 5분 유입 수, 고객 자료의 몰림 날(원인 미확인, 따로 표시), 특징 불일치 = FlowBench 라벨 1의 runtime. 유형의 답은 주 출처의 판정(Spike = IoT-SFC, 특징 불일치 = FlowBench). 고객 몰림 날은 참고 출처로 비교값만 싣고 답을 정하지 않음(원인 미확인 표시). 주 출처가 없으면 "판단 못 함"에 참고값만. 고객 몰림 날 키는 그 시간에 1건 이상 들어오고 몰림 배수(구간 안 값의 중앙값)가 정상 중앙값의 2배 이상인 키만(`customerBurstKeyMinMultiple`) |
+| `rq4` | (틀, 외부 자료)마다 모델×설정의 합성 PR-AUC 순위와 외부 PR-AUC 순위가 얼마나 같은지(Spearman). 0.6 이상이고 1등 모델 종류가 같으면 "예", 0.3 미만이면 "아니오", 그 사이는 "일부". 유의성은 주장 안 함. 주 값의 합성 쪽은 외부 자료와 짝인 유형의 주장 칸만(FlowBench → 특징 불일치, IoT-SFC 창 → 건수 Spike 두 칸; (행, IoT-SFC)는 처리시간 Spike 칸만 쓰는 참고값으로 주 값·ρ 중앙값에서 뺌), 외부 쪽은 정상 단위로 학습한 결과(`normal_only`)를 모든 모델이 가진 같은 (워크플로, 시드) 묶음으로만 평균(공통 묶음 없음·한쪽 점수가 모두 같음 → "판단 못 함"). 라벨 안 쓴 외부 결과(`unlabeled_all`)와 모든 주장 칸 평균은 민감도로 나란히 실음. 짝이 없는 (창, FlowBench)·점이 3개 미만인 쌍은 "판단 못 함" |
 | `rq5` | 유형 하나를 빼고 나머지로 설정을 골라 뺀 유형에 써 봄. 모든 유형으로 고른 설정 재현율의 0.8배 이상이고 한 줄 규칙보다 높으면 "예". 행 = 입력 B의 ADBench 4가지(local·global·cluster·dependency=특징 불일치, 주장 안 하는 강건성 칸 포함). 창 = 주장 칸 4유형: Spike·Zero-Drop·Gradual Drift는 Numalogic, Feature Mismatch는 자체 처리시간 이동(생성기가 다름을 결과에 표시). 한 줄 규칙은 판정선이 있는 시드만으로 재현율을 내고, 그런 시드가 3개 미만이거나 결과가 없으면 넘을 대상이 없으므로 "판정 불가"(0.8배 조건만 본 값은 `ratioOnly`로 따로). (가)·(나) 결론이 다르면 "두 판정선 불일치". 설정이 하나뿐인 모델·기준선·민감도 구성은 해당 없음 |
 | `easyTest` | 한 줄 규칙이 평가 사건 재현율 0.9 이상을 내는 칸은 "시험이 쉬움"으로 표시하고 RQ1·RQ2 판정에서 뺌 |
-| `recommendation` | 틀이 볼 수 있는 주장 칸만(행: 구조상 못 보는 칸 제외). 먼저 뺌: 평가 날 비주입 묶음 경보가 예산의 2배(하루 48건)를 넘는 구성, 비용 초과(행: 단위당 P95 50µs 이하이면서 기준 모델의 2배 이하, 창: 기준 모델의 2배 이하) — 뺀 이유를 남김. 기준선을 넘어야 함: 유형별 최저 재현율(유형 안 칸 평균 → 유형 사이 최솟값)이 살아 있는 기준선(규칙·robust z) 중 가장 높은 값보다 0.05 이상 높음. 기준선 평균은 판정선이 있는 시드만으로 내고, 그런 시드가 3개 미만이면 "비교 대상 없음". 남은 기준선이 없으면 추천하지 않음. 기준선은 넘었는데 경보 초과로만 빠지면 상태 `none_over_alert_budget`. 순서: 유형별 최저 재현율, PR-AUC, 비주입 경보 수, 단순한 모델. (나) 값을 옆에 둠 |
+| `recommendation` | 틀이 볼 수 있는 주장 칸만(행: 구조상 못 보는 칸 제외). 먼저 뺌: 평가 날 비주입 묶음 경보가 예산의 2배(하루 48건)를 넘는 구성, 비용 초과(행: 단위당 P95 50µs 이하이면서 기준 모델의 2배 이하, 창: 기준 모델의 2배 이하) — 뺀 이유를 남김. 기준선을 넘어야 함: 유형별 최저 재현율(유형 안 칸 평균 → 유형 사이 최솟값)이 살아 있는 기준선(규칙·robust z) 중 가장 높은 값보다 0.05 이상 높음. 기준선 평균은 판정선이 있는 시드만으로 내고, 그런 시드가 3개 미만이면 "비교 대상 없음". 남은 기준선이 없으면 추천하지 않음. 추천이 없을 때 상태: 기준선을 넘은 후보가 없으면 `none_baseline_is_not_beaten`, 넘은 후보가 있는데 빠졌으면 그 후보들이 빠진 이유를 모아 경보 초과만 `none_over_alert_budget`, 비용 초과만 `none_over_cost_limit`, 둘 다 `none_over_alert_budget_and_cost`(기준선을 넘고 빠진 모델과 이유는 `excludedAfterBeatingBaseline`). 후보마다 속도 출처(`speedSource`)를 달고, 비용 비교에 따로 잰 값과 본 실행 값이 섞이면 `speedSourcesMixed` 참. 순서: 유형별 최저 재현율, PR-AUC, 비주입 경보 수, 단순한 모델. (나) 값을 옆에 둠 |
 | `speed` | 판정 속도 = 깨끗한 평가 단위 1,000개 묶음 30개를 채점한 시간의 P50·P95. 다른 묶음과 동시에 돌리면 값이 흔들리므로 따로 다시 잰 값(`--bundle speed-row|speed-window`)이 있는 구성만 그 값을 쓰고 나머지는 본 실행 값 유지(`speedSource` 열: `measured_alone`|`main_run`) |
 | `emptyBins` | 아무것도 바꾸지 못한 사건은 버리고 수를 셈. 일부만 바뀐 사건은 realize 기록으로 보고 |
 
@@ -133,6 +134,45 @@
 - 점수는 모두 "클수록 이상", 유한값이어야 함(`checked_scores`). 한 단위의 점수는 그 단위에만 달림(묶음 효과 없음 — 시험)
 - CPU만 씀: torch 장치 cpu, 실이 수는 `--threads`. GPU 쓰지 않음
 
+## 외부 자료(계획 4절, `external/`, 설정 `external_protocol.json`)
+
+- 설정은 protocol 해시 밖 별도 파일(`external_protocol.json`). 외부 결과의 실행 설정에는 자료별 해시가 들어감: 공통 부분(`version`·`training`·`thresholds`·`scoring`) + 그 자료의 `datasets.<자료>` 부분만(`common.external_sha`). 그래서 IoT-SFC 쪽 글자를 고쳐도 FlowBench 결과의 이어 하기는 막히지 않음. 설명용 표(`note`·`structureMap`·`typeMap`·`metricSubstitutes`)는 해시에 들어가지 않음. 본 평가 결과에는 영향 없음
+- **이번 평가에서는 FlowBench만 돌림. IoT-SFC는 돌리지 않음**(파일을 받지 못함, 실제 zip으로 확인하지 못함). 코드는 남겨 두었고 `--datasets iot_sfc`를 명시해야만 돎(`--bundle external`의 기본 대상은 FlowBench만)
+- 같은 규칙: 등록된 모든 후보·기준선(+ trend-IF 모든 키 민감도)과 같은 설정·시드. 판정선은 튜닝 구간 점수로만, 평가 구간은 채점만
+- 학습 방식 두 가지(결과·보고의 `trainScope`): `normal_only`(주 값, 계획서 4절) = 학습 구간의 정상 라벨 단위로 학습하고 튜닝 구간 정상 단위의 1% 경보율로 판정선(본 평가가 정상 구간으로 학습하고 비주입 단위로 판정선을 잡는 것과 같은 조건), `unlabeled_all`(민감도) = 라벨을 쓰지 않고 모든 학습 단위로 학습하고 제외 아닌 모든 튜닝 단위의 1% 경보율로 판정선. 시간이 있으면 같은 방식의 하루 24건 묶음 예산도 함께 냄. 라벨은 정상 단위를 고르는 데만 쓰고 설정·모델 고르기에는 쓰지 않음
+- 행 가운데 맞춤 중앙값도 그 방식이 학습하는 행에서 냄. IoT-SFC 창의 키 기준값(중앙값·MAD·기대 유입)과 계열 크기 맞춤은 두 방식 모두 학습 날 모든 행에서 냄(서버는 라벨이 없으므로)
+- 채점: 라벨 1 = 대상 이상, 0 = 정상, 대상 밖·짝 없는 라벨은 제외(PR-AUC·경보율·판정선에서 빠지고 수만 셈). 값: PR-AUC, 판정선별 단위 재현율·정밀도·F1·정상 단위 경보 비율, 시간이 있으면 하루 정상 묶음 경보 수, 사건이 있으면 사건 재현율·지연, 라벨별 재현율
+- 대신 쓴 값: FlowBench는 시간이 없어 하루 묶음 경보·사건 재현율·지연을 낼 수 없음 → 정상 단위 경보 비율과 단위 재현율로 대신
+- 결과: `runs/external/<자료>/<틀>/<학습 방식>/<묶음>/<구성>.json`(+ `.scores.npz`), 실행마다 상태 파일 `runs/external/external_status_<해시>.json`. 이어 하기·다른 설정 거부 규칙은 본 평가와 같음(종료 코드 2). (자료, 틀, 학습 방식, 묶음)마다 폴더가 달라 워크플로·학습 방식별로 프로세스를 나눠 나란히 돌릴 수 있음(캐시 없음, 원본 parquet은 읽기만)
+
+| ESB(이 틀) | FlowBench(Hugging Face 판) | IoT-SFC | 쓰는 곳 |
+|---|---|---|---|
+| PROCESS 행(행 단위) | 워크플로 실행의 작업 1개 | conn 행 1개(표본) | 행 틀 단위 |
+| 처리시간(END − START) | runtime | duration(초 → ms) | 행 입력, RQ3 지연 통계, 행 규칙 기준선 |
+| 그 밖의 행 입력 | queue·wms·post script·stage in·stage out delay | orig·resp bytes, orig·resp pkts | 행 입력만 |
+| 어댑터 유형(행 가운데 맞춤 묶음) | 워크플로(워크플로마다 모델 1개) | proto | 행 가운데 맞춤 |
+| 키(어댑터, PROCESS_ID) | 짝 없음(작업 종류·시각 없음) | (proto, service) | 창 키 |
+| 1분 유입(START 분) | 짝 없음 | ts 분의 conn 수 | 창 유입, RQ3 건수 통계 |
+| 완료·처리시간(END 분) | 짝 없음 | ts + duration 분(duration 없으면 ts 분, 처리시간 없음) | 창 완료·처리시간 |
+| 실패(STATUS F) | 짝 없음 | conn_state S0·REJ | 창 실패율 |
+| S 아닌 행 제외 | 짝 없음 | 대상 밖·짝 없는 공격 라벨 | 제외 표시 |
+
+| 4유형 | FlowBench | IoT-SFC | RQ3 |
+|---|---|---|---|
+| 건수 Spike(두 칸) | 짝 없음 | flood·DDoS·DoS 라벨 | 판정(IoT-SFC — 이번에는 돌리지 않아 판단 못 함; 고객 몰림 날은 원인 미확인 참고 출처) |
+| 특징 불일치 | 라벨 1 = 자원 제한 주입(cpu·hdd 제한으로 일부 작업이 느려짐) | 짝 없음 | 판정(FlowBench runtime) |
+| 점진 드리프트 | 일부만: 느려진 뒤 상태만 있고 서서히 오르는 모양은 없음 → 판정에 안 씀 | 짝 없음 | 판단 못 함 |
+| 0건 중단 | 짝 없음 | 짝 없음 | 판단 못 함 |
+| (유형 밖) | — | Slowloris: 탐지 대상(DoS)이지만 연결 붙잡기라 Spike가 아님 → RQ3에서 뺌. 스캔·무차별 대입·스푸핑·스니핑·변조 패킷·카메라 공격: 대상 밖(제외) | — |
+
+- FlowBench: Hugging Face `cshjin/poseidon`의 `_v2`가 아닌 12개 워크플로 parquet(공개 train/validation/test = 학습/튜닝/평가). 행 1,735,215개(학습 1,214,645 / 튜닝 173,521 / 평가 347,049), 워크플로별 라벨 1 비율 약 16~33%, 빈 값 없음. 카드의 라이선스 표기는 MIT(계획서 기록은 GitHub 판 CC BY 4.0)
+- IoT-SFC: Mendeley `10.17632/j9xffc2psb.6`의 `iot_dataset_complete.zip`(898,729,127바이트). 압축을 풀지 않고 zip 안 CSV를 조각으로 읽음: `python -m research.evaluation.model_selection.external.iot_sfc inspect --zip <zip>` → `reduce --zip <zip> --out <폴더>`(분 단위 정확한 건수 + 모든 라벨 균일 5% 표본; 시작 전 크기 추정이 900MB를 넘으면 쓰지 않고 멈춤). 구간은 활동한 날(서울 날짜)의 시간 순 50/20/30%(`--iot-splits`로 바꿀 수 있음)
+- 실행: `run_eval --bundle external --flowbench <HF parquet 폴더> [--workflows ...] [--train-scopes normal_only unlabeled_all] [--models ...] [--seeds ...] --threads 2`. IoT-SFC는 `--datasets iot_sfc --iot-sfc <reduce 폴더> [--frames row window]`를 줄 때만(`--datasets`에 없는 자료의 폴더를 주면 종료 코드 2로 멈춤)
+- RQ3·RQ4: `run_eval --bundle rq34 --plan main --cache <cache 폴더> --process <PROCESS.csv> --splits <splits.json> --flowbench <HF parquet 폴더> [--burst <고객 몰림 표본 .npz>]`. `--process`·`--splits`는 RQ3 특징 불일치 합성 쪽의 정상 표본용: 사건이 놓인 키의 깨끗한 평가 행(본 평가와 같은 방식 `dataset.load` + 깨끗한 행 단위 — 주입·간접 영향·실제 실패 창 없음)을 그 키들만 읽어 처리시간 비율 숫자만 씀(주입 묶음 파일의 주입 안 된 행은 모두 제외로 표시돼 정상 표본이 될 수 없음). 둘이 없으면 그 유형은 "판단 못 함". 고객 몰림 표본은 따로: `python -m research.evaluation.model_selection.external.rq34 customer-burst --process <PROCESS.csv> --splits <splits.json> --plan main --day <날짜> --window <HH:MM-HH:MM> --out runs/burst/customer_burst.npz`(날짜·시각은 Git 밖 인자로만, 숫자만 저장). 몰림 배수 2배 이상인 키만 골랐으므로 늘 Spike처럼 보임 — 참고 출처로만 씀
+- RQ4 (행 틀, IoT-SFC)는 주 값에서 빼고 참고로만 실음(`rqRules.rq4.referenceOnly`): 행 틀은 건수만 바뀐 Spike를 구조상 못 보므로 그 칸(`sudden_spike_count`)을 빼고, flood 행은 연결시간이 짧아지는 쪽이라 방향도 반대. 외부 점수는 모든 모델이 가진 같은 (워크플로, 시드) 묶음으로만 평균(빠진 묶음은 `missingRuns`, 공통 묶음이 없으면 "판단 못 함"). 한쪽 점수가 모두 같아 ρ를 못 구하면 "판단 못 함"
+- 본 평가와 다른 지표(`rq34.json`의 `metricNote`): FlowBench는 시간이 없어 하루 묶음 경보·사건 재현율 대신 정상 단위 경보 비율·단위(작업) 재현율. IoT-SFC 창 단위는 [t−W, t)에 공격 행이 있으면 대상이라 공격이 끝난 뒤 W분도 맞힌 것으로 셈 → 본 평가와는 사건 재현율로 견줌
+- 산출물은 Git 밖: 점수 `.npz`, IoT 줄인 자료 폴더(`iot_reduced/` 등, `reduce_manifest.json`), 고객 몰림 표본(`customer_burst*`, `burst*.json`)은 패키지 `.gitignore`에 들어 있음. 그래도 `runs/` 아래에 두는 것을 권함
+
 ## 한계(결과 해석 때 함께 적을 것)
 
 1. Numalogic 크기를 난이도에 맞춰 다시 조정함: 위치·길이·모양은 Numalogic이 정하지만 크기는 원래 크기가 아님(`native_sigma`에 원래 크기; 원래 크기 참고 칸 1개를 함께 돌림)
@@ -145,11 +185,16 @@
 8. 실패 창에 닿은 사건: 사건 채점 구간 [시작+1, 끝+W]에 실제 실패 제외 단위가 있으면 그 사건은 경보 기회가 줄어듦. 재현율을 그 사건을 뺀 값(`eventRecallWithoutTouching`)과 함께 보고. S가 아닌 행 중 END 분이 START 분보다 앞선 행은 작은 분~큰 분 전체를 걸친 것으로 봄(`windows.row_minute_span`)
 9. 대상 키 규칙은 운영과 다름: 운영 서버는 기대 유입 0인 키도 그 창 유입이 5건 이상이면 채점함(`server/worker/trend_aggregation.py` `tick_status`: 유입 < 5 이면서 기대 유입 < 5일 때만 준비 안 됨, 524행 근처; 기대 유입 = 학습 tick 유입의 중앙값, `key_reference` 471행 근처; 정규화 `normalize`는 중앙값·MAD 바닥으로 그런 키의 유입 z를 크게 냄). 여기서는 그 키를 평가에서 빼므로 비주입 경보 수가 운영보다 적게 나옴. 서버처럼 모든 키로 학습한 trend-IF 민감도 구성을 함께 보고
 10. ADBench 벡터는 실제로 있을 수 있는 행만 남김(음수 처리시간·선행 있는 행의 음수 간격 벡터를 버리고 다음 벡터를 씀): 남은 이상은 대부분 "느려지는" 쪽. 칸별 버린 벡터 비율(버린 수 ÷ 소비한 수, `aggregate.discarded_vectors` → `discardedVectorShare`, rq2 보고의 `adbenchDiscarded`)을 칸 표와 함께 적음
+11. FlowBench Hugging Face 판에는 실행 id·작업 종류·시각이 없음: 계획의 실행 단위 분할 대신 공개 분할을 쓰고, 창 틀·사건·하루 묶음 예산이 없음. 이상 종류(cpu·hdd 제한)도 나뉘어 있지 않음
+12. IoT-SFC는 이번 실행에서 돌리지 않음(파일을 받지 못함). 코드는 지어낸 zip으로만 시험했고 실제 zip으로는 확인하지 못함. 실제 열·라벨 이름은 `inspect`로 확인한 뒤 `external_protocol.json`의 정규식으로 나눔; 짝 없는 라벨은 제외하고 이름별로 셈. 창 처리시간 값은 5% 표본에서 나옴(건수·완료·실패는 정확)
+13. RQ3는 통계 모양만 비교함: 모양이 비슷해도 원인이 같다는 뜻은 아님. 고객 몰림 날은 원인이 확인되지 않은 이상 후보
+14. 같은 IoT 자료로 한 다른 팀 실험 수치와는 채점 대상(공격 전체 대 flood·DoS)과 입력이 달라 바로 견줄 수 없음
 
 ## 시험
 
 - 주 환경: `python -m pytest research/evaluation/model_selection/tests -m "not generation_env" -rs` (`-rs`: 생성 환경이 없어 실제 주입 RQ5 시험을 건너뛰면 사유가 보임)
 - 생성 전용 환경: `<생성 환경 python> -m pytest research/evaluation/model_selection/tests -m generation_env`
+- 실제 주입 RQ5 시험은 생성 환경 python을 환경 변수 `MODEL_SELECTION_GEN_PYTHON`으로 받음(없으면 저장소 `.venv/_gen`의 `Scripts/python.exe` 또는 `bin/python`, 그것도 없으면 사유와 함께 건너뜀)
 - 고객 자료 없이 작은 지어낸 자료만 씀
 
 ## Git 제외

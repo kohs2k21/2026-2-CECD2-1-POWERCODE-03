@@ -289,24 +289,31 @@ def fit_forecast(train: Inputs, setting: Mapping[str, Any], seed: int, threads: 
     the two channels of |residual| / (1.4826 MAD of training residuals, floor 0.05)."""
     from sklearn.ensemble import HistGradientBoostingRegressor
 
+    from threadpoolctl import threadpool_limits
+
     lags = int(setting.get("lags", 15))
     past, now = _lags(train.X, lags)
     models, scales = [], []
-    for channel in FORECAST_TARGETS:
-        regressor = HistGradientBoostingRegressor(max_iter=int(setting.get("max_iter", 100)), early_stopping=False,
-                                                  random_state=int(seed)).fit(past, now[:, channel])
-        residual = now[:, channel] - regressor.predict(past)
-        mad = float(np.median(np.abs(residual - np.median(residual))))
-        models.append(regressor)
-        scales.append(max(1.4826 * mad, 0.05))
-    return {"lags": lags, "models": models, "scales": scales}
+    threads = max(1, int(threads))
+    with threadpool_limits(limits=threads):  # HistGradientBoosting uses OpenMP: keep it to `threads` cores
+        for channel in FORECAST_TARGETS:
+            regressor = HistGradientBoostingRegressor(max_iter=int(setting.get("max_iter", 100)), early_stopping=False,
+                                                      random_state=int(seed)).fit(past, now[:, channel])
+            residual = now[:, channel] - regressor.predict(past)
+            mad = float(np.median(np.abs(residual - np.median(residual))))
+            models.append(regressor)
+            scales.append(max(1.4826 * mad, 0.05))
+    return {"lags": lags, "models": models, "scales": scales, "threads": threads}
 
 
 def score_forecast(model, units: Inputs) -> np.ndarray:
+    from threadpoolctl import threadpool_limits
+
     past, now = _lags(units.X, model["lags"])
     total = np.zeros(len(past))
-    for channel, regressor, scale in zip(FORECAST_TARGETS, model["models"], model["scales"]):
-        total += np.abs(now[:, channel] - regressor.predict(past)) / scale
+    with threadpool_limits(limits=model.get("threads", 1)):  # prediction uses OpenMP too
+        for channel, regressor, scale in zip(FORECAST_TARGETS, model["models"], model["scales"]):
+            total += np.abs(now[:, channel] - regressor.predict(past)) / scale
     return total
 
 

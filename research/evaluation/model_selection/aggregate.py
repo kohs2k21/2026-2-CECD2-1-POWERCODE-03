@@ -11,6 +11,7 @@ here. Summary (plan 3.4/3.5, proposed until the user confirms):
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
@@ -640,7 +641,8 @@ def rq3_compare(synthetic_anomaly: Sequence[float], synthetic_normal: Sequence[f
 
 def rq3(samples: Mapping[str, Mapping | None], rules: Mapping) -> dict:
     """samples = {type: {"synthetic_anomaly", "synthetic_normal", "real_anomaly", "real_normal"} or None}; a type
-    without real data is 'cannot_judge'. External data is not available yet (placeholder in run_eval)."""
+    without real data is 'cannot_judge'. The samples per real source come from `external.rq34` (`run_eval --bundle
+    rq34`)."""
     out = {}
     for name, item in samples.items():
         if not item or item.get("real_anomaly") is None or not len(item["real_anomaly"]):
@@ -663,18 +665,26 @@ def rank_agreement(synthetic: Mapping[str, float], external: Mapping[str, float]
     a = [synthetic[k] for k in common]
     b = [external[k] for k in common]
     top = lambda d: max(common, key=lambda k: d[k]).split("__")[0]
-    return {"points": len(common), "spearman": float(spearmanr(a, b).statistic), "kendall": float(kendalltau(a, b).statistic),
-            "sameTop": top(synthetic) == top(external)}
+    with warnings.catch_warnings():  # all-equal scores give NaN (rq4: cannot judge), not a warning
+        warnings.simplefilter("ignore")
+        rho, tau = float(spearmanr(a, b).statistic), float(kendalltau(a, b).statistic)
+    return {"points": len(common), "spearman": rho, "kendall": tau, "sameTop": top(synthetic) == top(external)}
 
 
-def synthetic_rank_points(results: dict, frame: str, kind: str) -> dict:
+def synthetic_rank_points(results: dict, frame: str, kind: str, *, design_types: Sequence[str] | None = None) -> dict:
     """RQ4 points of the synthetic side: model__setting -> mean evaluation PR-AUC over claim cells and seeds
-    (candidates only)."""
+    (candidates only). `design_types` keeps only the claim cells of those design types (rqRules.rq4.typeMatched: the
+    types an external dataset maps to)."""
     configs = results["configs"]
+    if not len(configs):
+        return {}
     configs = configs[(configs["frame"] == frame) & (configs["input"] == kind) & ~configs["baseline"].astype(bool)]
     if "sensitivity" in configs:
         configs = configs[~configs["sensitivity"].astype(bool)]
-    claim_cells = set(_claim(results["eval"])["cell"]) if len(results["eval"]) else set()
+    claimed = _claim(results["eval"]) if len(results["eval"]) else results["eval"]
+    if design_types is not None and len(claimed):
+        claimed = claimed[claimed["design_type"].isin(list(design_types))]
+    claim_cells = set(claimed["cell"]) if len(claimed) else set()
     table = results.get("cellPrAuc", pd.DataFrame())
     if not len(table) or not len(configs):
         return {}
@@ -690,8 +700,13 @@ def rq4(points: Mapping[tuple[str, str], tuple[Mapping[str, float], Mapping[str,
     for (frame, dataset), (synthetic, external) in points.items():
         found = rank_agreement(synthetic, external)
         rho = found["spearman"]
+        reason = None
+        if rho is not None and not np.isfinite(rho):  # one side's scores are all equal: no ranking to compare
+            found = {**found, "spearman": None, "kendall": None}
+            rho, reason = None, "constant_scores"
         if rho is None:
             verdict = "cannot_judge"
+            reason = reason or ("too_few_points" if found["points"] < 3 else None)
         elif rho >= rule["rhoYes"] and found["sameTop"]:
             verdict = "yes"
         elif rho < rule["rhoNo"]:
@@ -700,7 +715,7 @@ def rq4(points: Mapping[tuple[str, str], tuple[Mapping[str, float], Mapping[str,
             verdict = "partial"
         if rho is not None:
             rhos.append(rho)
-        pairs.append({"frame": frame, "dataset": dataset, **found, "verdict": verdict})
+        pairs.append({"frame": frame, "dataset": dataset, **found, "verdict": verdict, "reason": reason})
     return {"pairs": pairs, "medianSpearman": float(np.median(rhos)) if rhos else None}
 
 
@@ -795,17 +810,31 @@ def recommend(results: dict, rules: Mapping, frame: str) -> dict:
         baseline_values[model] = lowest_type_recall(own[own["model"] == model] if len(own) else own)[0]
     bar = max((v for v in baseline_values.values() if v is not None), default=None)
 
-    def p95(model):
+    def speed_row(model):
         item = chosen[chosen["model"] == model]
         if not len(item):
             return None
         hit = speed[(speed["frame"] == frame) & (speed["input"] == kind) & (speed["model"] == model)
                     & (speed["setting"] == item.iloc[0]["setting"])]
-        if not len(hit) or "p95UsPerUnit" not in hit or pd.isna(hit["p95UsPerUnit"].iloc[0]):
+        return hit.iloc[0] if len(hit) else None
+
+    def p95(model):
+        hit = speed_row(model)
+        if hit is None or "p95UsPerUnit" not in hit or pd.isna(hit["p95UsPerUnit"]):
             return None
-        return float(hit["p95UsPerUnit"].iloc[0])
+        return float(hit["p95UsPerUnit"])
+
+    def source(model):
+        """Where the decision speed came from (rqRules.speed): measured alone or inside the main run (default when the
+        speed bundle was never run)."""
+        hit = speed_row(model)
+        if hit is None or p95(model) is None:
+            return None
+        value = hit.get("speedSource") if "speedSource" in hit else None
+        return value if isinstance(value, str) else "main_run"
 
     reference = p95(rule["reference"][frame])
+    reference_source = source(rule["reference"][frame])
     order = list(models.REGISTRY)
     alert_cap = rule["maxEvalAlertsFactor"] * rules["rq2"]["totalBudget"]
     candidates = []
@@ -835,11 +864,19 @@ def recommend(results: dict, rules: Mapping, frame: str) -> dict:
             reasons.append("cost_over_limit")
         if beats is False:
             reasons.append("baseline_not_beaten")
-        candidates.append({"model": model, "setting": setting, "p95UsPerUnit": cost, "costOk": cost_ok,
+        candidates.append({"model": model, "setting": setting, "p95UsPerUnit": cost, "speedSource": source(model),
+                           "costOk": cost_ok,
                            "lowestTypeRecall": lowest, "typeRecall": per_type, "lowestTypeRecallEvalBudget": lowest_ref,
                            "prAuc": None if pd.isna(auc) else float(auc), "evalAlertsPerDay": alerts,
                            "beatsBaseline": beats, "excludedBecause": reasons, "order": order.index(model)})
+    # speed sources (rqRules.speed): the cost comparison mixes values measured alone and inside the main runs when the
+    # candidates with a cost and the reference model do not share one source
+    sources = {c["speedSource"] for c in candidates if c["speedSource"] is not None}
+    if reference_source is not None:
+        sources.add(reference_source)
     out = {"frame": frame, "input": kind, "candidates": candidates, "referenceP95UsPerUnit": reference,
+           "referenceSpeedSource": reference_source, "speedSources": sorted(sources),
+           "speedSourcesMixed": len(sources) > 1,
            "baselineLowestTypeRecall": baseline_values, "baselineBar": bar, "deadBaselines": dead,
            "liveBaselines": sorted(live), "evalAlertCap": alert_cap}
     if bar is None:
@@ -847,13 +884,29 @@ def recommend(results: dict, rules: Mapping, frame: str) -> dict:
     eligible = [c for c in candidates if not c["excludedBecause"] and c["beatsBaseline"] is True]
     eligible.sort(key=lambda c: (-c["lowestTypeRecall"], -(c["prAuc"] if c["prAuc"] is not None else -1),
                                  c["evalAlertsPerDay"] if c["evalAlertsPerDay"] is not None else np.inf, c["order"]))
-    if eligible:
-        status = "ok"
-    elif any(c["beatsBaseline"] is True and c["excludedBecause"] == ["eval_alerts_over_cap"] for c in candidates):
-        status = "none_over_alert_budget"  # a candidate beat the baselines but alerts too much on evaluation days
-    else:
-        status = "none_baseline_is_not_beaten"
-    return {**out, "recommended": eligible[0]["model"] if eligible else None, "status": status}
+    out["excludedAfterBeatingBaseline"] = {c["model"]: c["excludedBecause"] for c in candidates
+                                           if c["beatsBaseline"] is True and c["excludedBecause"]}
+    return {**out, "recommended": eligible[0]["model"] if eligible else None,
+            "status": "ok" if eligible else recommendation_status(candidates)}
+
+
+NOT_RECOMMENDED = {  # reasons of the candidates that beat the baselines -> status (rqRules.recommendation)
+    frozenset({"eval_alerts_over_cap"}): "none_over_alert_budget",
+    frozenset({"cost_over_limit"}): "none_over_cost_limit",
+    frozenset({"eval_alerts_over_cap", "cost_over_limit"}): "none_over_alert_budget_and_cost",
+}
+
+
+def recommendation_status(candidates: Sequence[Mapping]) -> str:
+    """Status when nothing is recommended: no candidate beat the baselines -> `none_baseline_is_not_beaten`; otherwise
+    the reasons that left out the candidates that DID beat them (union over those candidates): alerts only ->
+    `none_over_alert_budget`, cost only -> `none_over_cost_limit`, both (one candidate with both, or one with each) ->
+    `none_over_alert_budget_and_cost`."""
+    beaten = [c for c in candidates if c.get("beatsBaseline") is True]
+    if not beaten:
+        return "none_baseline_is_not_beaten"
+    reasons = frozenset(r for c in beaten for r in c.get("excludedBecause", ()) if r != "baseline_not_beaten")
+    return NOT_RECOMMENDED.get(reasons, "none_baseline_is_not_beaten")
 
 
 def apply_speed(results: dict, speed_dir: Path | None) -> dict:
@@ -955,20 +1008,37 @@ def plot_matrix(table: pd.DataFrame, path: Path, *, title: str = "") -> Path:
     return path
 
 
-def bundle_report(bundle: str, runs: Path, plan: str, cache: Path | None = None) -> dict:
-    protocol = _paths.load_protocol()
-    rules = protocol["rqRules"]
+def _plan_frames(runs: Path, plan: str) -> dict:
+    """{frame: load(runs/<frame>/<plan>)} for the frames that have a result folder."""
     results = {}
     for frame in ("row", "window"):
         folder = Path(runs) / frame / plan
         if folder.exists():
             results[frame] = load(folder)
-    if not results:
-        return {"status": "no_results"}
+    return results
+
+
+def _merge_frames(results: Mapping, runs: Path, plan: str) -> dict:
     merged = {key: pd.concat([r[key] for r in results.values()], ignore_index=True)
               for key in ("configs", "tune", "eval", "cellPrAuc")}
     merged["dir"] = _MultiDir([Path(runs) / f / plan for f in results])
-    merged = apply_speed(merged, Path(runs) / "speed" / plan)
+    return apply_speed(merged, Path(runs) / "speed" / plan)
+
+
+def load_plan(runs: Path, plan: str) -> dict | None:
+    """Row and window results of one plan merged (`runs/<frame>/<plan>`), speeds measured alone applied — the same
+    dict `bundle_report` works on; None when there is no result folder."""
+    results = _plan_frames(runs, plan)
+    return _merge_frames(results, runs, plan) if results else None
+
+
+def bundle_report(bundle: str, runs: Path, plan: str, cache: Path | None = None) -> dict:
+    protocol = _paths.load_protocol()
+    rules = protocol["rqRules"]
+    results = _plan_frames(runs, plan)
+    if not results:
+        return {"status": "no_results"}
+    merged = _merge_frames(results, runs, plan)
     if bundle == "rq2":
         return {"rq1": rq1(merged, rules), "rq2": rq2(merged, rules, protocol),
                 "rq1InputA": rq1(merged, rules, input_by_frame={"row": rules["rowMainInput"]["sensitivity"], "window": "W"}),

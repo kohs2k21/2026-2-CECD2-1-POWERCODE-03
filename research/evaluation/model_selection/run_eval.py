@@ -21,7 +21,8 @@ time, peak process memory (sampled), seeds, package versions, git commit and pro
 Bundles: `row` / `window` (model runs; `--inject-only` builds the batches and stops), `cross` and `rq2` (computed from
 saved results by `aggregate.py`, no model runs; the full report goes to `runs/report/<plan>/<bundle>.json`, the
 terminal gets a summary), `speed-row` / `speed-window` (decision speed measured again alone, `speed_only`), `external`
-(FlowBench / IoT-SFC: placeholder only — the data is not downloaded; see `external_placeholder`).
+(the same models on FlowBench / IoT-SFC, `external/run.py`; `--flowbench`, `--iot-sfc`) and `rq34` (RQ3 / RQ4 from saved
+results, `runs/report/<plan>/rq34.json`).
 """
 from __future__ import annotations
 
@@ -620,23 +621,6 @@ def configs_for(bundle: str, plan: str, adapters: Sequence[models.ModelAdapter],
     return out
 
 
-def external_placeholder(out: Path) -> dict:
-    """FlowBench / IoT-SFC slot (plan 4). Nothing is downloaded here: the loaders, field mapping and runs are added
-    after the user approves the downloads (FlowBench parquet about 62 MB, IoT-SFC zip 899 MB)."""
-    status = {"bundle": "external", "status": "not_available",
-              "reason": "external data download not approved yet; no loader runs without local files",
-              "datasets": {"flowbench": {"expected": "local parquet/CSV path via --flowbench", "unit": "workflow job",
-                                         "columns": ["runtime", "queue_delay", "wms_delay", "post_script_delay",
-                                                     "stage_in_delay", "stage_out_delay"]},
-                           "iot_sfc": {"expected": "local zip path via --iot-sfc (streamed, conn rows only)",
-                                       "unit": "conn row / 1-minute window",
-                                       "columns": ["duration", "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts"],
-                                       "outOfScopeLabels": "scan, brute force, spoofing, sniffing: excluded mask"}}}
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "external_status.json").write_text(json.dumps(status, indent=1), encoding="utf-8")
-    return status
-
-
 def run_settings(protocol_sha: str, plan: str, inputs: Sequence[str], cells: Sequence[injection.Cell],
                  generators: Sequence[str] | None, keys_limit: int | None, gen_python: Path | None, *,
                  split: Mapping | None = None, process: Path | None = None) -> dict:
@@ -684,8 +668,8 @@ def ensure_injections(base: dataset.Base, protocol: Mapping, plan: str, seeds: S
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--bundle", choices=("row", "window", "cross", "rq2", "external", "speed-row", "speed-window"),
-                        required=True)
+    parser.add_argument("--bundle", choices=("row", "window", "cross", "rq2", "external", "rq34", "speed-row",
+                                             "speed-window"), required=True)
     parser.add_argument("--plan", default="main", help="split plan name in --splits (main | later)")
     parser.add_argument("--process", type=Path)
     parser.add_argument("--splits", type=Path)
@@ -700,11 +684,43 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--cache", type=Path, default=CACHE)
     parser.add_argument("--dry-run", action="store_true", help="list configurations and exit")
     parser.add_argument("--inject-only", action="store_true", help="build the injection batches of the seeds and exit")
+    parser.add_argument("--flowbench", type=Path, help="external: FlowBench Hugging Face parquet folder (<workflow>/<split>-*.parquet)")
+    parser.add_argument("--iot-sfc", type=Path, help="external: folder written by `external.iot_sfc reduce` (needs --datasets iot_sfc)")
+    parser.add_argument("--datasets", nargs="*", default=["flowbench"],
+                        help="external: datasets to run (default flowbench only; IoT-SFC only when asked: iot_sfc)")
+    parser.add_argument("--iot-splits", type=Path, help="external: explicit IoT-SFC split file {train, tune, eval: [days]}")
+    parser.add_argument("--workflows", nargs="*", help="external: FlowBench workflows to run (default: all configured)")
+    parser.add_argument("--frames", nargs="*", default=["row", "window"], help="external: frames to run")
+    parser.add_argument("--train-scopes", nargs="*", default=["normal_only", "unlabeled_all"],
+                        help="external: training scopes (normal_only = main, unlabeled_all = sensitivity)")
+    parser.add_argument("--burst", type=Path, help="rq34: customer burst sample (.npz from `external.rq34 customer-burst`)")
     args = parser.parse_args(argv)
     protocol = _paths.load_protocol()
     out = args.runs / args.bundle / args.plan
     if args.bundle == "external":
-        print(json.dumps(external_placeholder(out)))
+        from .external import run as external_run
+
+        try:
+            summary = external_run.run_external(runs=args.runs, flowbench_dir=args.flowbench, iot_dir=args.iot_sfc,
+                                                iot_splits=args.iot_splits, model_names=args.models, seeds=args.seeds,
+                                                threads=args.threads, workflows=args.workflows, frames=args.frames,
+                                                train_scopes=args.train_scopes, datasets=args.datasets,
+                                                dry_run=args.dry_run)
+        except (SettingsMismatch, external_run.ExternalArgumentError) as error:  # own errors only; others keep the traceback
+            parser.exit(2, f"{error}\n")
+        print(json.dumps({k: summary.get(k) for k in ("status", "failed", "reason", "statusFile")} |
+                         {"sets": len(summary.get("sets", []))}))
+        return
+    if args.bundle == "rq34":
+        from .external import run as external_run
+
+        report = external_run.rq34_report(runs=args.runs, plan=args.plan, cache=args.cache, flowbench_dir=args.flowbench,
+                                          iot_dir=args.iot_sfc, iot_splits=args.iot_splits, burst=args.burst,
+                                          seeds=args.seeds, process=args.process, splits=args.splits)
+        target = args.runs / "report" / args.plan / "rq34.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        print(json.dumps({"report": str(target), **external_run.rq34_summary(report)}, ensure_ascii=False, default=str))
         return
     if args.bundle in ("cross", "rq2"):
         from . import aggregate

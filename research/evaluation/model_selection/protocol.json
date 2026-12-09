@@ -429,12 +429,30 @@
       "level": "medium",
       "minAgreeing": 3,
       "bootstrap": 200,
-      "interval": 0.95
+      "interval": 0.95,
+      "maxValuesPerSample": 20000,
+      "customerBurstKeyMinMultiple": 2.0,
+      "realSources": {
+        "text": "values are divided by their own key's (workflow's) normal median before pooling; each sample is capped at maxValuesPerSample values (seeded). The type's answer is the primary source's verdict; reference sources are compared and shown but never decide; without the primary source the answer is cannot_judge with the reference values. Customer burst keys: >= 1 arrival in the burst window and a median burst multiple >= customerBurstKeyMinMultiple x the key's normal median (cause unconfirmed); because only keys with a multiple >= 2 are kept it always looks like a spike: a reference source only",
+        "sudden_spike_count": {"primary": "iot_sfc", "reference": ["customer_burst"], "statistic": "arrivals_5 (IoT-SFC flood / DDoS / DoS intervals; customer burst day)"},
+        "feature_mismatch": {"primary": "flowbench", "reference": [], "statistic": "label 1 runtime"},
+        "gradual_drift": {"primary": null, "reference": []},
+        "zero_drop": {"primary": null, "reference": []}
+      }
     },
     "rq4": {
-      "text": "per (frame, external dataset): points = model x setting candidates (baselines out), synthetic PR-AUC rank vs external PR-AUC rank; yes when Spearman rho >= rhoYes and the top model kind is the same, no when rho < rhoNo, partial otherwise; the median rho over (frame, dataset) is reported; no significance claim",
+      "text": "per (frame, external dataset): points = model x setting candidates (baselines out), synthetic PR-AUC rank vs external PR-AUC rank; main = synthetic PR-AUC over the claim cells of the design types the dataset maps to (typeMatched) vs external runs trained on normal units with the threshold on normal tuning units (trainScope normal_only, plan 4); shown next to it: label-blind external runs (unlabeled_all) and the synthetic side over every claim cell; a pair without a mapping is cannot_judge; external points average only the (group, seed) runs every point has (left-out runs listed as missingRuns; no shared run -> cannot_judge); all-equal scores on one side (rho undefined) -> cannot_judge; pairs in referenceOnly are shown apart and never enter the main value or the median rho; yes when Spearman rho >= rhoYes and the top model kind is the same, no when rho < rhoNo, partial otherwise; the median rho over (frame, dataset) is reported; no significance claim",
       "rhoYes": 0.6,
-      "rhoNo": 0.3
+      "rhoNo": 0.3,
+      "typeMatched": {
+        "flowbench": {"row": ["feature_mismatch"]},
+        "iot_sfc": {"row": ["sudden_spike_count_elapsed"],
+                    "window": ["sudden_spike_count", "sudden_spike_count_elapsed"]}
+      },
+      "referenceOnly": {
+        "pairs": [["row", "iot_sfc"]],
+        "text": "(row, IoT-SFC) is a reference only, never a main value: the row frame cannot see a count-only spike (sudden_spike_count is left out of its cells), and flood rows get shorter connections, the opposite of the synthetic count+elapsed spike"
+      }
     },
     "rq5": {
       "ratio": 0.8,
@@ -505,7 +523,7 @@
       }
     },
     "recommendation": {
-      "text": "per frame over the claim cells the frame can see (row: structural cells left out). Out: configurations whose evaluation-day non-injected grouped alerts exceed maxEvalAlertsFactor x the 24/day budget (seed mean), and cost over the limit (row: P95 decision time per unit <= rowMaxUsPerUnit and <= maxVsReference x the reference model; window: <= maxVsReference x the reference model); the reason is recorded. A candidate must beat the baselines: its lowest per-type recall (mean over the cells of a type, minimum over types) >= the highest lowest per-type recall of the live baselines (rules, robust z) + minMargin; a baseline is averaged over its seeds with a usable threshold only, and with fewer than minLiveSeeds such seeds it is 'no comparison target'; no live baseline -> no recommendation. Order: lowest per-type recall, PR-AUC, fewer non-injected alerts per day, simpler model (registry order). Values at the evaluation-budget reference are shown next to them; status none_over_alert_budget when a candidate beat the baselines but was left out only for evaluation-day alerts",
+      "text": "per frame over the claim cells the frame can see (row: structural cells left out). Out: configurations whose evaluation-day non-injected grouped alerts exceed maxEvalAlertsFactor x the 24/day budget (seed mean), and cost over the limit (row: P95 decision time per unit <= rowMaxUsPerUnit and <= maxVsReference x the reference model; window: <= maxVsReference x the reference model); the reason is recorded. A candidate must beat the baselines: its lowest per-type recall (mean over the cells of a type, minimum over types) >= the highest lowest per-type recall of the live baselines (rules, robust z) + minMargin; a baseline is averaged over its seeds with a usable threshold only, and with fewer than minLiveSeeds such seeds it is 'no comparison target'; no live baseline -> no recommendation. Order: lowest per-type recall, PR-AUC, fewer non-injected alerts per day, simpler model (registry order). Values at the evaluation-budget reference are shown next to them. Status when nothing is recommended: none_baseline_is_not_beaten when no candidate beat the baselines; otherwise by the reasons that left out the candidates that did beat them: none_over_alert_budget (evaluation-day alerts only), none_over_cost_limit (cost only), none_over_alert_budget_and_cost (both). Every candidate carries its speedSource (measured_alone | main_run); speedSourcesMixed is true when the cost comparison mixes the two",
       "rowMaxUsPerUnit": 50.0,
       "maxVsReference": 2.0,
       "reference": {

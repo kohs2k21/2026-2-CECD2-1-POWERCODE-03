@@ -1,3 +1,5 @@
+import { decisionSignalUnknownSql, decisionSignalYesSql } from './decisionSignal.js';
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
 export class ReportRequestError extends Error {
@@ -129,28 +131,49 @@ SELECT days.day,coalesce(c.total,0) AS total,coalesce(c.decidable,0) AS decidabl
  FROM days LEFT JOIN counts c USING(day) LEFT JOIN pending p USING(day)
  ORDER BY days.day LIMIT $7 OFFSET $8`;
 
-/** Replaces one exact, unique part of a query (module load fails if the source text changed). */
-const swapOnce = (text: string, from: string, to: string) => {
-  if (text.split(from).length !== 2) throw new Error(`query part not found exactly once: ${from.slice(0, 40)}`);
-  return text.replace(from, () => to);
-};
+/** SCOPED_OBSERVATIONS의 report_scope 식(같은 글자). `i` = data_input_origins, `s` = ops_sources 별칭. */
+const reportScopeSql = (i: string, s: string) => `CASE WHEN ${i}.mode='api' THEN 'live' WHEN ${i}.mode='csv' THEN 'replay'
+   WHEN ${s}.ingestion_method='customer-api' THEN 'live'
+   WHEN ${s}.ingestion_method IN ('demo-replay','csv-replay-v1') THEN 'replay' ELSE 'unknown' END`;
 /**
- * Daily decision count, decidable and alarm counts only (GET /api/operations/decision-trend). SCOPED_OBSERVATIONS with only the
- * latest-decision lateral's columns narrowed, so scope, latest-revision and latest-decision rules are the same, and the same count
- * filters as OPERATIONAL_SQL counts. evidence is decompressed once per observation inside the lateral (not flattened because of its
- * LIMIT): OPERATIONAL_SQL reads evidence in every filter and per day for comparisons (several seconds at tens of thousands of decisions).
+ * Daily decision count, decidable and alarm counts (GET /api/operations/decision-trend), live and replay scopes of one source summed
+ * (unknown-scope observations excluded). $1 source, $2 config (NULL = any), $3 from, $4 until (cutoff), $5 timezone.
+ * Same population as SCOPED_OBSERVATIONS `cohort` per scope: per scope and execution the latest revision persisted before the cutoff
+ * (row_number over revision_no, persisted_at, id descending), its latest decision before the cutoff (decided_at, id descending,
+ * same config filter), counted when that decision falls in [from, until). The ranking is per execution within one scope, as there.
+ * Only the starting point differs, so the rows read follow the decisions in the period (038 decided index), not the source's history:
+ * - win: per observation the latest decision in [from, until). A later decision before the cutoff is also in the period (it is later than
+ *   one that is >= from), so this is the latest decision before the cutoff exactly when that one falls in the period.
+ * - ranked: SCOPED_OBSERVATIONS scoped/ranked restricted to the executions of those observations (whole partitions, so the ranks agree).
+ * Signal sets come from the 038 partial indexes (decisionSignal.ts) instead of decompressing evidence: alarms = yes,
+ * decidable = yes + no = not unknown — the same count filters as OPERATIONAL_SQL counts. The sets are tested with uncorrelated IN
+ * (one hash per set) rather than joins: the cohort row estimate is poor and joins turned into per-row lookups.
  */
-export const DECISION_TREND_SQL = swapOnce(swapOnce(SCOPED_OBSERVATIONS,
-  ` SELECT o.*,d.id AS decision_id,d.status AS decision_status,d.rule_status,d.ml_status,d.evidence,d.decided_at,
- d.source_latency_ms,d.latency_status
-`, ` SELECT o.*,d.id AS decision_id,d.status AS decision_status,d.anomalous,d.decided_at
-`),
-  '  SELECT d.* FROM run_process_decisions d ', "  SELECT d.id,d.status,d.decided_at,d.evidence->'anomalous' AS anomalous FROM run_process_decisions d ")
-  + `SELECT (decided_at AT TIME ZONE $5)::date::text AS day,count(*)::integer AS total,
- count(*) FILTER(WHERE decision_status<>'unavailable' AND
-   (anomalous='true'::jsonb OR (decision_status='complete' AND anomalous='false'::jsonb)))::integer AS decidable,
- count(*) FILTER(WHERE decision_status<>'unavailable' AND anomalous='true'::jsonb)::integer AS alarms
- FROM cohort GROUP BY 1`;
+export const DECISION_TREND_SQL = `WITH win AS (
+ SELECT DISTINCT ON (d.process_observation_id) d.id,d.process_observation_id,d.decided_at FROM run_process_decisions d
+ WHERE d.decided_at>=$3::timestamptz AND d.decided_at<$4::timestamptz AND ($2::uuid IS NULL OR d.config_version_id=$2)
+ ORDER BY d.process_observation_id,d.decided_at DESC,d.id DESC
+), obs AS (
+ SELECT w.id AS decision_id,w.decided_at,o.id,o.execution_id FROM win w JOIN data_observations o ON o.id=w.process_observation_id
+ WHERE o.source_id=$1 AND o.layer='P' AND o.persisted_at<$4::timestamptz AND o.execution_id IS NOT NULL
+), ranked AS (
+ SELECT r.id,r.report_scope,row_number() OVER(PARTITION BY r.execution_id,r.report_scope ORDER BY r.revision_no DESC,r.persisted_at DESC,r.id DESC) AS rank
+ FROM (SELECT o.id,o.execution_id,o.revision_no,o.persisted_at,${reportScopeSql('i', 's')} AS report_scope
+  FROM data_observations o JOIN ops_sources s ON s.id=o.source_id LEFT JOIN data_input_origins i ON i.observation_id=o.id
+  WHERE o.source_id=$1 AND o.layer='P' AND o.persisted_at<$4::timestamptz AND o.execution_id IN (SELECT execution_id FROM obs)) r
+), cohort AS (
+ SELECT obs.decision_id,obs.decided_at FROM obs JOIN ranked r ON r.id=obs.id AND r.rank=1 AND r.report_scope IN ('live','replay')
+), yes AS (
+ SELECT y.id FROM run_process_decisions y WHERE ${decisionSignalYesSql('y')}
+  AND y.decided_at>=$3::timestamptz AND y.decided_at<$4::timestamptz
+), unknown AS (
+ SELECT u.id FROM run_process_decisions u WHERE ${decisionSignalUnknownSql('u')}
+  AND u.decided_at>=$3::timestamptz AND u.decided_at<$4::timestamptz
+)
+SELECT (c.decided_at AT TIME ZONE $5)::date::text AS day,count(*)::integer AS total,
+ count(*) FILTER(WHERE NOT (c.decision_id IN (SELECT id FROM unknown)))::integer AS decidable,
+ count(*) FILTER(WHERE c.decision_id IN (SELECT id FROM yes))::integer AS alarms
+ FROM cohort c GROUP BY 1`;
 
 export const COVERAGE_SQL = `${SCOPED_OBSERVATIONS}
 SELECT count(*) FILTER(WHERE report_scope='unknown')::integer AS "unknownScopeObservations",

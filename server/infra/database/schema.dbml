@@ -599,6 +599,10 @@ Table run_process_decisions {
   indexes {
     (execution_id, process_observation_id, config_version_id, input_manifest_hash) [unique]
     (process_observation_id, decided_at, id) [name: 'run_process_decisions_observation_latest_idx', note: 'decided_at DESC, id DESC']
+    (decided_at, id) [name: 'run_process_decisions_decided_idx', note: '038 decision trend period range']
+    (decided_at, id) [name: 'run_process_decisions_signal_yes_idx', note: '038 partial: status <> unavailable AND evidence.anomalous = true']
+    (decided_at, id) [name: 'run_process_decisions_signal_unknown_idx', note: '038 partial: neither signal yes nor (complete AND evidence.anomalous = false), null-safe']
+    (id) [name: 'run_process_decisions_protocol_review_idx', note: '038 partial: evidence.protocolReview is an object']
   }
   Note: 'Existing job/manifest/attempt NULL rows remain legacy. v03 result checks current attempt/token/lease and fixed config/input/hash/as-of; content immutable after insert, published_at may update. Job success and result insert must share one transaction. 016: config_version_id NULL only for v04 job decisions (legacy CHECK, v03 trigger, no UPDATE to NULL); partial unique run_process_decisions_no_config_idx covers the NULL gap of the 4-column unique.'
 }

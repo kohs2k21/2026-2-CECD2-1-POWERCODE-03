@@ -13,6 +13,7 @@ later=('027_explain_protocol.sql','028_job_notifications.sql','029_feedback_outc
 later+=('035_trend_decisions.sql',)  # 035(시계열 판정)는 034와 의존 없음, 다른 줄과 겹치지 않게 따로 둔다
 later+=('036_trend_decision_time_index.sql',)  # 036(시계열 판정 시각 색인)은 035 뒤, 다른 줄과 겹치지 않게 따로 둔다
 later+=('037_push_alerts.sql',)  # 037(웹 푸시 알림)은 새 표만, 다른 줄과 겹치지 않게 따로 둔다
+later+=('038_decision_read_indexes.sql',)  # 038(판정 표 조회 색인)은 색인만, 다른 줄과 겹치지 않게 따로 둔다
 files=('001_postgres_queues.sql','002_core_erd.sql','003_erd_v03_enums.sql','004_erd_v03_contracts.sql',
        '003_rule_versions_immutable.sql','004_feature_pipeline.sql','005_research_runtime.sql',
        '006_service_transition.sql','007_api_collection_metrics.sql','008_demo_replay.sql','009_switchable_inputs.sql',
@@ -35,7 +36,7 @@ def main():
     if parsed.hostname not in ('localhost','127.0.0.1') or parsed.path!='/postgres':
         raise SystemExit('only a local postgres admin URL is permitted')
     with psycopg.connect(url,autocommit=True) as admin:
-        for name in ('qa_research_pipeline','qa_pipeline','qa_trainer_service','qa_metrics_service','qa_synthetic_service','qa_prepared_csv_service','qa_operations_service','qa_rule_set_service','qa_rule_set_models','qa_active_models_service','qa_analysis_service','qa_analysis_trend_service','qa_detection_decision','qa_notifications_service','qa_feature_sets_service','qa_response_codes_service','qa_email_alerts_service','qa_push_alerts_service'):
+        for name in ('qa_research_pipeline','qa_pipeline','qa_trainer_service','qa_metrics_service','qa_synthetic_service','qa_prepared_csv_service','qa_operations_service','qa_rule_set_service','qa_rule_set_models','qa_active_models_service','qa_analysis_service','qa_analysis_trend_service','qa_detection_decision','qa_notifications_service','qa_feature_sets_service','qa_response_codes_service','qa_email_alerts_service','qa_push_alerts_service','qa_read_parity_service'):
             # Existing QA databases fail here; no DROP or existing-schema changes.
             admin.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(name)))
             database_url=urlunsplit(parsed._replace(path='/'+name))

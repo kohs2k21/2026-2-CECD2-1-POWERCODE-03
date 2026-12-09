@@ -417,6 +417,20 @@ SELECT r.rolname,
 - 시험: `backend/tests/push-alerts.integration.mjs`(001~037 + 역할 스크립트, 실제 API 역할 연결로 저장·감지·발송, 다른 실행 역할 42501). `erd-v03.mjs`의 DBML 대조(93 표)에 새 표 5개 포함 — 전용 `erd-v03-*.mjs` 시나리오는 없음
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 묶음에 037·`qa_push_alerts_service` 추가. 역할 스크립트의 037 블록은 035 블록 뒤 `#78-Q10` 앞에 두어 `erd-v03.mjs`의 `rolesBefore030`·`033`·`035`(그 시점 역할 스크립트)에서 함께 빠진다
 
+## 038 판정 표 조회 색인
+
+- 파일 `038_decision_read_indexes.sql`, 037 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 표 소유자로 실행. 색인 4개만, 단일 BEGIN..COMMIT. 표·열·제약·트리거·함수·enum·권한 변경 없음 → `database-roles.sql` 변경 없음. 자동 down migration 없음
+- 왜: 판정 추이(`GET /api/operations/decision-trend`)·이상 분석 목록(`GET /api/analysis/decisions`)·알림(`GET /api/notifications`, `/unread-count`)이 판정마다 evidence(TOAST 압축 JSON)를 풀어 이상 여부를 꺼냈다(운영 판정 19만 건에서 약 3초·3초·0.7초). 이상 신호·미확인·프로토콜 검토 판정은 전체의 일부라 그 판정만 담는 부분 색인으로 evidence 없이 집합을 얻는다
+- 색인: `run_process_decisions_decided_idx (decided_at, id)` 전체 / `_signal_yes_idx (decided_at, id) WHERE status<>'unavailable' AND evidence->'anomalous'='true'` / `_signal_unknown_idx (decided_at, id) WHERE` (이상 신호도 아니고 complete ∧ anomalous=false도 아님, null-safe `IS NOT TRUE`) / `_protocol_review_idx (id) WHERE jsonb_typeof(evidence->'protocolReview')='object'`. 정상 = 두 신호 색인 어디에도 없는 판정
+- 술어 식은 `backend/src/services/decisionSignal.ts`와 같아야 한다(조회 조건에 같은 식이 있어야 PostgreSQL이 부분 색인을 쓴다). 식을 바꾸려면 새 색인을 만들고 이 색인을 지운다
+- 적용 방식: 일반 `CREATE INDEX`(018·036과 같은 근거). 실패하면 아무것도 남지 않고 같은 파일을 다시 실행하면 된다. 성공 뒤 재실행은 42P07로 멈추고 아무것도 바뀌지 않음(`IF NOT EXISTS`를 쓰지 않음)
+- 잠금: COMMIT까지 `run_process_decisions`에 SHARE. 읽기는 막지 않고 판정 INSERT·`published_at` UPDATE는 기다렸다 진행된다(거부되지 않음). 부분 색인 3개는 만들 때 판정마다 evidence를 한 번씩 푼다 — 운영 규모 생성 시간은 적용 전에 같은 크기 복사본에서 잰다(작성 시점 미측정). 판정 입력이 없는 시간에 적용
+- 쓰기 비용(2026-12-09, 1회): 판정 20,000건(evidence 평균 저장 약 3KB) 일괄 INSERT가 색인 4개 추가로 0.71초 → 1.26초(판정당 약 +27µs)
+- 되돌리기: API를 이전 이미지로 돌린 뒤 `DROP INDEX run_process_decisions_decided_idx, run_process_decisions_signal_yes_idx, run_process_decisions_signal_unknown_idx, run_process_decisions_protocol_review_idx`
+- **배포 순서: migration 038 → API**. 이전 API는 색인을 쓰지 않아 그대로 동작. 새 API는 038 없이도 같은 값을 돌려주지만 부분 색인이 없으면 이전보다 느리다
+- 시험: `backend/tests/read-model-parity.integration.mjs`(001~038, `qa_read_parity_service`) — 같은 DB 상태에서 기준 질의(알림 이벤트 CTE는 이전 본문 고정, 추이·목록은 이전 조립 방식 + 운영 모듈의 현재 재료 SCOPED_OBSERVATIONS·ITEMS_CTE)와 새 SQL의 판정 추이(기간·구성 21조합)·목록(필터 58개 × 관리자/일반)·알림·미확인 수(설정·범위·보기·쪽 넘김)를 행 단위로 비교하고, 새 조회 계획이 부분 색인을 쓰는지 본다(순차 탐색을 끈 작은 표 — 운영 크기 계획은 별도)
+- 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 뒤에 038 한 줄·`qa_read_parity_service` 추가. `erd-v03.mjs`는 migration 폴더를 번호 순서로 적용하므로 변경 없음
+
 ## 큐와 소유권
 
 - 001의 `detection_logs/training_jobs`는 기존 물리 큐. 기존 Python helper의 payload·물리 lease 경로 보존

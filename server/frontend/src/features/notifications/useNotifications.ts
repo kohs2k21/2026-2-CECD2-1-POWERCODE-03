@@ -1,10 +1,10 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import { accountQueryKey, useAccountQuery } from "@/lib/query";
 import { useAuthSession } from "@/services/auth/AuthSessionProvider";
 import { getStoredToken } from "@/services/auth/session";
 import { DECISION_STREAM_RETRY_MS, subscribeDecisionStream } from "@/services/api/decision-stream-hub";
-import { createNotificationMonitor, initialNotificationLiveState, type NotificationMonitor, type NotificationLiveState } from "./notificationLive";
+import { createNotificationMonitor, initialNotificationLiveState, sameUnreadState, type NotificationMonitor, type NotificationLiveState } from "./notificationLive";
 import { NotificationLiveContext } from "./NotificationLiveContext";
 import {
   markNotificationsRead,
@@ -13,11 +13,41 @@ import {
   readUnreadCount,
   saveMySettings,
   type MySettings,
+  type NotificationList,
   type NotificationSettings,
   type NotificationView,
   type ReadRequest,
   type StoredLayout,
   type UnreadCount, keepProtocolAlert } from "./notificationsApi";
+
+/**
+ * 기준 목록 응답(snapshot)에 맞춰 배지·목록 캐시를 맞춘다: 경계·미확인 수가 다르거나, 마지막 조회가 실패했거나(이전 값이 남아 있어도),
+ * 이미 무효화된 조회만 다시 조회한다. 조회가 진행 중이면 끝난 뒤 그 결과로 비교한다(먼저 시작한 조회가 새 알림 전 값을 돌려준 경우도 잡는다).
+ */
+const reconcileNotifications = (cache: QueryClient, userId: string | undefined, snapshot: NotificationList) => {
+  const queries = [
+    ...cache.getQueryCache().findAll({ queryKey: accountQueryKey(unreadCountQueryName, userId) }),
+    ...cache.getQueryCache().findAll({ queryKey: accountQueryKey(notificationListQueryName, userId) }),
+  ];
+  for (const query of queries) {
+    const check = () => {
+      const { status, isInvalidated, data } = query.state;
+      if (status === "error" || isInvalidated || !sameUnreadState(data as UnreadCount | NotificationList | undefined, snapshot))
+        void cache.invalidateQueries({ queryKey: query.queryKey, exact: true });
+    };
+    if (query.state.fetchStatus !== "fetching") {
+      check();
+      continue;
+    }
+    const unsubscribe = cache.getQueryCache().subscribe((event) => {
+      if (event.query !== (query as Query)) return;
+      if (event.type === "removed") return unsubscribe();
+      if (event.type !== "updated" || query.state.fetchStatus === "fetching") return;
+      unsubscribe();
+      check();
+    });
+  }
+};
 
 /** 읽음·이상 유지 응답의 배지 값(미확인 수 조회와 같은 모양). */
 const countOf = ({ latestSeq, latestJobAt, latestTrendAt, unreadCount, unreadByType }: UnreadCount): UnreadCount => ({ latestSeq, latestJobAt, latestTrendAt, unreadCount, unreadByType });
@@ -31,9 +61,12 @@ export const NOTIFICATION_PAGE_SIZE = 20;
 export { NOTIFICATION_REFRESH_MS } from "./notificationLive";
 export const NOTIFICATION_RETRY_MS = DECISION_STREAM_RETRY_MS;
 
-/** 배지 숫자(서버 미확인 수). 화면 이동·패널 열기·새 판정 이벤트 때 다시 조회한다(주기 조회 없음). */
+/**
+ * 배지 숫자(서버 미확인 수). 화면 이동·패널 열기·새 판정 이벤트 때 다시 조회한다(주기 조회 없음).
+ * 다시 조회는 위 경우에 명시적으로만 한다: 화면마다 배지를 쓰는 부품이 새로 붙을 때 저절로 다시 읽지 않는다(staleTime 무한, 무효화하면 다시 읽음).
+ */
 export const useUnreadCount = () =>
-  useAccountQuery({ name: unreadCountQueryName, read: (signal) => readUnreadCount(signal), staleTime: 0 });
+  useAccountQuery({ name: unreadCountQueryName, read: (signal) => readUnreadCount(signal), staleTime: Infinity });
 
 /** 패널 한 쪽(cursor null = 첫 쪽). 더 보기는 쪽마다 이 조회를 하나씩 더한다. */
 export const useNotificationPage = (view: NotificationView, cursor: string | null, enabled: boolean) =>
@@ -121,6 +154,7 @@ export const useSaveMySettings = () => {
  */
 export const useNotificationLiveUpdates = (latestSeq: string | undefined) => {
   const { user } = useAuthSession();
+  const cache = useQueryClient();
   const invalidate = useInvalidateNotifications();
   const invalidateRef = useRef(invalidate);
   invalidateRef.current = invalidate;
@@ -134,6 +168,7 @@ export const useNotificationLiveUpdates = (latestSeq: string | undefined) => {
   const [result, setResult] = useState<{ owner: object; state: NotificationLiveState } | null>(null);
   const refresh = useCallback(() => monitorRef.current?.refresh(), []);
   const reset = useCallback(() => monitorRef.current?.reset(), []);
+  const reconcile = useCallback(() => monitorRef.current?.reconcile(), []);
   const dismiss = useCallback(() => monitorRef.current?.dismiss(), []);
   useEffect(() => {
     if (!userId || !ready) return;
@@ -145,7 +180,12 @@ export const useNotificationLiveUpdates = (latestSeq: string | undefined) => {
       visible,
       online,
       read: (signal) => readNotificationList({ view: "unread", cursor: null, limit: 50 }, signal),
-      invalidate: () => invalidateRef.current(),
+      // 첫 기준 조회·설정 변경 뒤·화면 이동(reconcile)은 이 응답과 다른 배지·목록만 다시 조회한다(진입·이동마다 배지·목록이 한 번씩
+      // 더 나가던 중복). 새 판정 이벤트·복귀·수동 확인·작업 완료(full)는 그대로 전체를 다시 조회한다.
+      invalidate: (snapshot, mode) => {
+        if (mode === "reconcile") reconcileNotifications(cache, userId, snapshot);
+        else invalidateRef.current();
+      },
       subscribe: (subscriber) => subscribeDecisionStream(subscriber),
       publish: (state) => setResult({ owner, state }),
     });
@@ -167,7 +207,7 @@ export const useNotificationLiveUpdates = (latestSeq: string | undefined) => {
       if (monitorRef.current === monitor) monitorRef.current = null;
     };
   }, [ready, owner]);
-  return { state: result?.owner === owner ? result.state : initialNotificationLiveState(), refresh, reset, dismiss };
+  return { state: result?.owner === owner ? result.state : initialNotificationLiveState(), refresh, reconcile, reset, dismiss };
 };
 
 /** 작업 상태를 담은 조회(작업 목록·작업 상세·학습 진행·비교 평가 목록·상세). 행마다 [작업 ID, 상태]를 꺼낸다. */
@@ -226,7 +266,10 @@ export const useRefreshOnJobFinish = (onFinish?: () => void) => {
   }, [cache, userId]);
 };
 
-/** 화면 이동 때 배지를 다시 조회한다(첫 마운트 제외). */
+/**
+ * 화면 이동 때 배지·목록을 최신으로 맞춘다(첫 마운트 제외). onNavigate가 있으면 그것만 부른다(알림 연결 소유자가 기준 목록을 한 번 읽고
+ * 다른 배지·목록만 다시 조회), 없으면 배지를 다시 조회한다.
+ */
 export const useRefreshOnNavigate = (locationKey: string, onNavigate?: () => void) => {
   const { user } = useAuthSession();
   const cache = useQueryClient();
@@ -238,7 +281,7 @@ export const useRefreshOnNavigate = (locationKey: string, onNavigate?: () => voi
       first.current = false;
       return;
     }
-    void cache.invalidateQueries({ queryKey: accountQueryKey(unreadCountQueryName, user?.id) });
-    onNavigateRef.current?.();
+    if (onNavigateRef.current) onNavigateRef.current();
+    else void cache.invalidateQueries({ queryKey: accountQueryKey(unreadCountQueryName, user?.id) });
   }, [cache, locationKey, user?.id]);
 };

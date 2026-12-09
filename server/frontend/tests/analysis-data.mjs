@@ -533,5 +533,55 @@ assert.throws(() => api.parseGraph({ ...graphBody, id: "other" }, uuid), /실행
 assert.throws(() => api.parseGraph({ ...graphBody, graph: { layer: "tree" } }, uuid), /실행 순서/);
 assert.throws(() => api.parseGraph({ ...graphBody, nodes: null }, uuid), /실행 순서/);
 
+// 새 판정 이벤트 → 목록 다시 조회 일정(가짜 시계): 한 번 오는 이벤트는 2초 뒤, 계속 오면 5초에 한 번 이하, 진행 중이면 겹치지 않음.
+{
+  const live = await import("../src/features/analysis/data/liveRefresh.ts");
+  let clock = 0, id = 0, busy = false;
+  const timers = new Map(), starts = [];
+  const refresh = live.createLiveRefresh({
+    run: () => starts.push(clock), busy: () => busy, now: () => clock,
+    setTimer: (call, delay) => { timers.set(++id, { call, due: clock + delay }); return id; },
+    clearTimer: (handle) => timers.delete(handle),
+  });
+  const advance = (ms) => {
+    const target = clock + ms;
+    for (;;) {
+      const next = [...timers].filter(([, t]) => t.due <= target).sort((a, b) => a[1].due - b[1].due)[0];
+      if (!next) break;
+      clock = next[1].due; timers.delete(next[0]); next[1].call();
+    }
+    clock = target;
+  };
+  // 한 번 오는 이벤트: 2초 뒤 한 번.
+  refresh.event(); advance(live.LIVE_REFRESH_MS - 1); assert.deepEqual(starts, []);
+  advance(1); assert.deepEqual(starts, [2000], "single event refreshes after 2s");
+  // 이벤트가 20초 동안 0.2초마다 계속: 시작 간격 5초 이상.
+  advance(10_000); starts.length = 0;
+  let lastEvent = 0;
+  for (let i = 0; i < 100; i++) { lastEvent = clock; refresh.event(); advance(200); }
+  advance(10_000);
+  assert.ok(starts.at(-1) > lastEvent, "a refresh always follows the last event (nothing is left out)");
+  assert.ok(starts.length >= 4 && starts.length <= 5, `continuous events refresh about every 5s (${starts.length})`);
+  for (let i = 1; i < starts.length; i++) assert.ok(starts[i] - starts[i - 1] >= live.LIVE_MIN_INTERVAL_MS, "at least 5s between refresh starts");
+  assert.equal(starts[0], 14_000, "the first refresh of a burst still comes 2s after its first event");
+  // 정한 때에 목록 조회가 진행 중: 새로 시작하지 않고 끝난 뒤 한 번.
+  advance(10_000); starts.length = 0;
+  busy = true; refresh.event(); advance(live.LIVE_REFRESH_MS + 3_000); assert.deepEqual(starts, [], "no new refresh while the list read is in progress");
+  busy = false; advance(live.LIVE_BUSY_RECHECK_MS); assert.equal(starts.length, 1, "one refresh after the read finishes");
+  // 시계가 뒤로 가도 예약은 5초를 넘지 않는다.
+  advance(10_000); starts.length = 0;
+  refresh.event(); advance(live.LIVE_REFRESH_MS); assert.equal(starts.length, 1);
+  clock -= 60_000;
+  refresh.event(); advance(live.LIVE_MIN_INTERVAL_MS); assert.equal(starts.length, 2, "a clock going back does not delay beyond 5s");
+  // 목록 조회가 끝나지 않으면 15초 기다린 뒤 그대로 다시 조회한다.
+  advance(10_000); starts.length = 0;
+  busy = true; refresh.event(); advance(live.LIVE_REFRESH_MS + live.LIVE_BUSY_MAX_WAIT_MS - live.LIVE_BUSY_RECHECK_MS);
+  assert.equal(starts.length, 0, "still waiting below the cap");
+  advance(live.LIVE_BUSY_RECHECK_MS); assert.equal(starts.length, 1, "a stuck read is replaced after 15s");
+  busy = false;
+  // 정지 뒤에는 예약도 새 이벤트도 없다.
+  refresh.event(); refresh.stop(); advance(10_000); assert.equal(starts.length, 1); assert.equal(timers.size, 0);
+}
+
 console.log("analysis data QA passed: URL/query mapping, response parsers, evidence v3 and v4 reader fallback, result labels, page window, timeline, "
   + "result/risk/workflow sidebar, workflow actions, flow parser and tree, graph parser, feedback parser, error titles");

@@ -28,6 +28,7 @@ import {
   type WorkflowState,
 } from "./analysisApi";
 import { readEvidence } from "./evidence";
+import { createLiveRefresh } from "./liveRefresh";
 
 export const listQueryName = "analysis-decisions";
 export const detailQueryName = "analysis-decision";
@@ -134,12 +135,13 @@ export const useMarkRead = (detail: DecisionDetail | undefined) => {
 
 export type LiveStatus = "idle" | "connecting" | "open" | "retrying";
 export const LIVE_RETRY_MS = DECISION_STREAM_RETRY_MS;
-/** 새 판정 이벤트가 몰려도 목록 재조회는 이 간격에 한 번(이벤트가 있을 때만, 주기 조회 아님). */
-export const LIVE_REFRESH_MS = 2_000;
+/** 새 판정 이벤트 뒤 목록 다시 조회: 한 번 오는 이벤트는 2초 뒤, 계속 오면 5초에 한 번 이하(이벤트가 있을 때만, 주기 조회 아님). */
+export { LIVE_MIN_INTERVAL_MS, LIVE_REFRESH_MS } from "./liveRefresh";
 
 /**
  * 새 판정 실시간 반영: 기존 SSE(/api/pipeline/events?include=interims)를 목록 응답의 `latestEventId` 다음부터 받는다(과거 이벤트 재생 없음).
  * 최종 판정·중간 판정 기록 이벤트가 오면 목록(건수 포함)과 최종 판정이 아닌 상세·판정 기록을 무효화해 다시 조회한다. 주기 조회 없음.
+ * 다시 조회는 이벤트를 묶어 한 번 오면 2초 뒤, 계속 오면 5초에 한 번 이하로 하고, 목록 조회가 진행 중이면 끝난 뒤에 한다(liveRefresh).
  * 끊기면 3초 뒤 같은 커서로 재연결, 세션이 바뀌면 중단한다.
  */
 export const useDecisionLiveUpdates = (cursor: string | null) => {
@@ -156,9 +158,7 @@ export const useDecisionLiveUpdates = (cursor: string | null) => {
     if (!userId || !ready) return;
     const token = getStoredToken();
     let stopped = false;
-    let refresh: ReturnType<typeof setTimeout> | undefined;
     const invalidate = () => {
-      refresh = undefined;
       if (stopped || token !== getStoredToken()) return;
       void cache.invalidateQueries({ queryKey: accountQueryKey(listQueryName, userId) });
       void cache.invalidateQueries({
@@ -171,6 +171,10 @@ export const useDecisionLiveUpdates = (cursor: string | null) => {
           (cache.getQueryData<DecisionDetail>(accountQueryKey(detailQueryName, userId, query.queryKey[2]))?.kind ?? "pending") !== "final",
       });
     };
+    const refresh = createLiveRefresh({
+      run: invalidate,
+      busy: () => cache.isFetching({ queryKey: accountQueryKey(listQueryName, userId) }) > 0,
+    });
     setStatus((current) => (current === "idle" ? "connecting" : current));
     // 알림 배지와 같은 연결을 나눠 쓴다(decision-stream-hub). 재연결(3초)·커서는 연결 쪽이 맡는다.
     const unsubscribe = subscribeDecisionStream({
@@ -178,7 +182,7 @@ export const useDecisionLiveUpdates = (cursor: string | null) => {
       onEvent: () => {
         if (token !== getStoredToken()) return;
         setReceived((count) => count + 1);
-        refresh ??= setTimeout(invalidate, LIVE_REFRESH_MS);
+        refresh.event();
       },
       onOpen: () => {
         setStatus("open");
@@ -192,7 +196,7 @@ export const useDecisionLiveUpdates = (cursor: string | null) => {
     return () => {
       stopped = true;
       unsubscribe();
-      if (refresh) clearTimeout(refresh);
+      refresh.stop();
       setStatus("idle");
     };
   }, [cache, ready, userId]);

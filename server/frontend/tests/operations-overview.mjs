@@ -589,6 +589,19 @@ bodies["/api/operations/overview"] = overviewBody;
   await act(async () => chart().props.onKeyDown({ key: "-", preventDefault() {} }));
   await wait(() => chart().props["data-view"] === "2-45" && !view.text().includes("판정 추이 미연결"), "a longer successful period clears the line and widens to 43 of 45 days");
   await act(async () => view.renderer.unmount());
+  // 2x1 판정 추이판(3일판): 3일을 따로 조회해 날짜별 막대 3개를 그린다.
+  serverLayouts["Bearer admin-token"] = { version: 3, items: [{ i: "trend", x: 0, y: 0, w: 2, h: 1 }] };
+  view = await renderAs("admin", "/operations");
+  {
+    const { Bars } = await import("../src/features/operations/components/OverviewVisuals.tsx");
+    await wait(() => view.renderer.root.findAllByType(Bars).length === 1, "2x1 trend bars");
+    const bars2 = view.renderer.root.findAllByType(Bars)[0];
+    assert.deepEqual(bars2.props.items.map((item) => item.key), ["2026-10-01", "2026-10-02", "2026-10-03"], "2x1 trend draws the 3-day read");
+    assert.deepEqual(seen.filter((url) => url.startsWith("/api/operations/decision-trend")), ["/api/operations/decision-trend?days=3"], "2x1 trend asks 3 days once");
+    assert.equal(bars2.props.label.split(", ").length, 3, "the screen-reader label lists the same 3 days");
+  }
+  await act(async () => view.renderer.unmount());
+  delete serverLayouts["Bearer admin-token"];
   bodies["/api/operations/decision-trend"] = trendBody;
 }
 

@@ -137,7 +137,7 @@
 ## 외부 자료(계획 4절, `external/`, 설정 `external_protocol.json`)
 
 - 설정은 protocol 해시 밖 별도 파일(`external_protocol.json`). 외부 결과의 실행 설정에는 자료별 해시가 들어감: 공통 부분(`version`·`training`·`thresholds`·`scoring`) + 그 자료의 `datasets.<자료>` 부분만(`common.external_sha`). 그래서 IoT-SFC 쪽 글자를 고쳐도 FlowBench 결과의 이어 하기는 막히지 않음. 설명용 표(`note`·`structureMap`·`typeMap`·`metricSubstitutes`)는 해시에 들어가지 않음. 본 평가 결과에는 영향 없음
-- **이번 평가에서는 FlowBench만 돌림. IoT-SFC는 돌리지 않음**(파일을 받지 못함, 실제 zip으로 확인하지 못함). 코드는 남겨 두었고 `--datasets iot_sfc`를 명시해야만 돎(`--bundle external`의 기본 대상은 FlowBench만)
+- **이번 평가에서는 FlowBench만 돌림. IoT-SFC는 돌리지 않음**(파일을 받지 못함, 실제 zip으로 확인하지 못함). 코드는 남겨 두었고 `--datasets iot_sfc`를 명시해야만 돎(`--bundle external`의 기본 대상은 FlowBench만). 두 번째 행 틀 외부 자료 RCAEval RE2(아래 절)도 `--datasets rcaeval_re2 --re2 <폴더>`를 줄 때만 돎
 - 같은 규칙: 등록된 모든 후보·기준선(+ trend-IF 모든 키 민감도)과 같은 설정·시드. 판정선은 튜닝 구간 점수로만, 평가 구간은 채점만
 - 학습 방식 두 가지(결과·보고의 `trainScope`): `normal_only`(주 값, 계획서 4절) = 학습 구간의 정상 라벨 단위로 학습하고 튜닝 구간 정상 단위의 1% 경보율로 판정선(본 평가가 정상 구간으로 학습하고 비주입 단위로 판정선을 잡는 것과 같은 조건), `unlabeled_all`(민감도) = 라벨을 쓰지 않고 모든 학습 단위로 학습하고 제외 아닌 모든 튜닝 단위의 1% 경보율로 판정선. 시간이 있으면 같은 방식의 하루 24건 묶음 예산도 함께 냄. 라벨은 정상 단위를 고르는 데만 쓰고 설정·모델 고르기에는 쓰지 않음
 - 행 가운데 맞춤 중앙값도 그 방식이 학습하는 행에서 냄. IoT-SFC 창의 키 기준값(중앙값·MAD·기대 유입)과 계열 크기 맞춤은 두 방식 모두 학습 날 모든 행에서 냄(서버는 라벨이 없으므로)
@@ -170,6 +170,21 @@
 - 실행: `run_eval --bundle external --flowbench <HF parquet 폴더> [--workflows ...] [--train-scopes normal_only unlabeled_all] [--models ...] [--seeds ...] --threads 2`. IoT-SFC는 `--datasets iot_sfc --iot-sfc <reduce 폴더> [--frames row window]`를 줄 때만(`--datasets`에 없는 자료의 폴더를 주면 종료 코드 2로 멈춤)
 - RQ3·RQ4: `run_eval --bundle rq34 --plan main --cache <cache 폴더> --process <PROCESS.csv> --splits <splits.json> --flowbench <HF parquet 폴더> [--burst <고객 몰림 표본 .npz>]`. `--process`·`--splits`는 RQ3 특징 불일치 합성 쪽의 정상 표본용: 사건이 놓인 키의 깨끗한 평가 행(본 평가와 같은 방식 `dataset.load` + 깨끗한 행 단위 — 주입·간접 영향·실제 실패 창 없음)을 그 키들만 읽어 처리시간 비율 숫자만 씀(주입 묶음 파일의 주입 안 된 행은 모두 제외로 표시돼 정상 표본이 될 수 없음). 둘이 없으면 그 유형은 "판단 못 함". 고객 몰림 표본은 따로: `python -m research.evaluation.model_selection.external.rq34 customer-burst --process <PROCESS.csv> --splits <splits.json> --plan main --day <날짜> --window <HH:MM-HH:MM> --out runs/burst/customer_burst.npz`(날짜·시각은 Git 밖 인자로만, 숫자만 저장). 몰림 배수 2배 이상인 키만 골랐으므로 늘 Spike처럼 보임 — 참고 출처로만 씀
 - RQ4 (행 틀, IoT-SFC)는 주 값에서 빼고 참고로만 실음(`rqRules.rq4.referenceOnly`): 행 틀은 건수만 바뀐 Spike를 구조상 못 보므로 그 칸(`sudden_spike_count`)을 빼고, flood 행은 연결시간이 짧아지는 쪽이라 방향도 반대. 외부 점수는 모든 모델이 가진 같은 (워크플로, 시드) 묶음으로만 평균(빠진 묶음은 `missingRuns`, 공통 묶음이 없으면 "판단 못 함"). 한쪽 점수가 모두 같아 ρ를 못 구하면 "판단 못 함"
+
+### RCAEval RE2 — Online Boutique(`external/rcaeval_re2.py`, 설정 `datasets.rcaeval_re2`)
+
+- 출처: Hugging Face `phamquiluan/RCAEval`(Zenodo `10.5281/zenodo.14590730`의 parquet 사본)의 RE2 묶음 중 Online Boutique 사례(`re2ob_*`, 90개)만. 라이선스: HF 카드·GitHub MIT(Copyright (c) 2024 Luan Pham), Zenodo CC BY 4.0. 재배포하지 않고 결과만 씀. 인용: Pham, Zhang, Ha, Salim, Zhang, "RCAEval: A Benchmark for Root Cause Analysis of Microservice Systems with Telemetry Data", WWW 2025 Companion, pp. 777–780
+- 내려받기: `python -m research.evaluation.model_selection.external.rcaeval_re2 fetch --out <폴더> [--list-only]` — 공개 파일 목록에서 `cases.parquet`·`README.md`와 사례별 `traces.parquet`·`inject_time.txt`만(182개, 약 879MB). 받기 전에 합계를 출력하고 1GB(`fetch.maxBytes`)를 넘으면 아무것도 쓰지 않고 멈춤. LFS 파일은 sha256, 작은 파일은 git blob id로 대조, 맞는 파일은 건너뜀, 실제로 읽은 커밋은 `_fetch_manifest.json`. 표준 라이브러리만, 로그인·토큰·추가 헤더 없음. 받은 파일은 자료로만 읽음(parquet 열, 정수 한 줄)
+- 분할 확인: `python -m research.evaluation.model_selection.external.rcaeval_re2 plan --folder <폴더>`
+- 틀·유형: **행 틀만**(사례가 약 24분이라 30분 창을 못 만듦), 주장 유형은 **특징 불일치 하나**. Train Ticket 묶음은 쓰지 않음(사례마다 키 구성이 다르고 부모를 못 찾는 단계가 많음)
+- 행 단위 = 단계(span) 1건. 키 = (`serviceName`, `operationName`), 어댑터 종류 = `serviceName`, 처리시간 = `duration`/1000(ms; `startTime`·`duration`은 마이크로초). 입력(`X`, 입력 B에 맞춤): 처리시간(서비스 중앙값 기준), 오류(`statusCode`가 0이 아니면 1, 빈 값 0, 서비스 중앙값 기준), 키 기준 처리시간, 앞 단계 간격(같은 거래·같은 부모 아래 시작 순 바로 앞 형제의 끝 → 이 단계 시작, ms), 앞 단계 없음(첫 자식·뿌리 = 1). 건수 열(total·success·error·retry)은 짝이 없어(단계 1건 = 호출 1건, 늘 1·1·0·0) 뺌. `data.predecessor_gap`은 쓰지 않음(한 거래에서 같은 키를 여러 번 불러 짝이 모호해짐). 중앙값은 학습 회차에서만(`normal_only` = 정상 행, `unlabeled_all` = 모든 행)
+- 라벨: 이상 = 주입 시각 이후 시작한 원인 서비스 단계 + 그 단계를 부른 바로 위(부모) 단계, 정상 = 주입 시각 전에 끝난 단계, 제외 = 주입 뒤 나머지 단계(간접 영향)와 주입 시각에 걸친 단계
+- 분할: 같은 (원인 서비스, 장애)의 반복 회차 1 = 학습, 2 = 튜닝, 3 = 평가(`cases.parquet`의 `repetition`). 회차가 정확히 1·2·3이 아닌 (서비스, 장애)는 통째로 빼고, 색인상 주입 뒤 10분(`minMinutesAfterInject`) 미만인 사례는 뺌(현재 색인: checkoutservice cpu_2·mem_2 두 사례, 둘 다 튜닝 회차) — 뺀 사례는 결과 `dataInfo.droppedCases`에. 평가 회차의 값은 학습·가운데 맞춤·판정선에 쓰지 않음
+- 묶음 = 장애 종류 6개(cpu·mem·disk·delay·loss·socket; 원인 서비스 5개를 합침). 시드 고정 표본(`sample`, 해시에 들어감): 학습 30만·튜닝 10만 행(`normal_only`는 정상 행 중에서, `unlabeled_all`은 라벨을 보지 않고 모든 행 중에서 — 튜닝 단위는 제외 없이 모두 판정선에 씀), 평가는 두 방식 같게 정상 10만 + 이상 최대 5만 행(제외 행은 넣지 않고 수만 셈). 뽑은 위치는 행 번호로 되돌림
+- 채점·지표: FlowBench와 같음(시간 묶음·사건 없음 → 정상 단위 경보 비율·단위 재현율·PR-AUC). 장애 종류별 값이 묶음별 결과. RQ4 주 값은 6종 전부의 평균, 조사에서 차이가 분명했던 4종(delay·socket·mem·loss)만의 값은 민감도(`rqRules.rq4.groupSensitivity` → `rq34.json`의 `rq4.sensitivityGroups`)
+- 실행: `run_eval --bundle external --datasets rcaeval_re2 --re2 <폴더> [--re2-faults delay ...] [--train-scopes ...] --threads 4`. `--datasets rcaeval_re2`에 폴더가 없거나, 폴더에 계획한 사례 파일이 없거나, 돌릴 묶음이 0개면 종료 코드 2로 멈춤
+- RQ3: `run_eval --bundle rq34 ... --re2 <폴더>`이면 특징 불일치의 **참고 출처**(주 출처는 FlowBench 그대로, 판정에 영향 없음): 평가 회차의 이상·정상 단계 처리시간 ÷ 같은 장애 종류 학습 회차 정상 단계의 키 중앙값
+- RQ4: (행 틀, rcaeval_re2) ↔ 합성 특징 불일치 칸(`rqRules.rq4.typeMatched`), 공통 (묶음, 시드)로만 평균하는 규칙 그대로
 - 본 평가와 다른 지표(`rq34.json`의 `metricNote`): FlowBench는 시간이 없어 하루 묶음 경보·사건 재현율 대신 정상 단위 경보 비율·단위(작업) 재현율. IoT-SFC 창 단위는 [t−W, t)에 공격 행이 있으면 대상이라 공격이 끝난 뒤 W분도 맞힌 것으로 셈 → 본 평가와는 사건 재현율로 견줌
 - 산출물은 Git 밖: 점수 `.npz`, IoT 줄인 자료 폴더(`iot_reduced/` 등, `reduce_manifest.json`), 고객 몰림 표본(`customer_burst*`, `burst*.json`)은 패키지 `.gitignore`에 들어 있음. 그래도 `runs/` 아래에 두는 것을 권함
 

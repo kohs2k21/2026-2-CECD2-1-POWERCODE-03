@@ -7,14 +7,17 @@ mean evaluation PR-AUC of the external runs over the (workflow, seed) runs every
 external runs trained on normal units (`normal_only`); next to it the label-blind runs (`unlabeled_all`) and the
 synthetic side over every claim cell. Pairs in `rqRules.rq4.referenceOnly` ((row, IoT-SFC)) are shown apart and never
 enter the main value. A pair without a mapping, with fewer than 3 shared points, without shared runs or with all-equal
-scores is 'cannot_judge'. IoT-SFC was not run in this evaluation (the file was not received).
+scores is 'cannot_judge'. IoT-SFC was not run in this evaluation (the file was not received). (row, RCAEval RE2) is a
+main pair like (row, FlowBench); `rqRules.rq4.groupSensitivity` repeats a pair over part of its groups (RE2: the four
+fault kinds with a clear shift) as a sensitivity only (`sensitivityGroups`).
 
 RQ3 (`rqRules.rq3`): per design type, Medium synthetic anomalies vs real anomalies, every value divided by its own key's
 (or workflow's) normal median before pooling -> `aggregate.rq3_compare`. Real sources: IoT-SFC flood / DoS intervals
 (count: arrivals_5; not run this time), FlowBench label 1 (delay: runtime), and the customer data's burst day (count,
 cause unconfirmed — `customer-burst` step, run separately because it reads the customer PROCESS file; its keys were
 chosen for a burst multiple >= 2, so it always looks like a spike: a reference source only). The answer of a type is its
-primary source's verdict (`rqRules.rq3.realSources`: spike = IoT-SFC, delay = FlowBench); reference sources are
+primary source's verdict (`rqRules.rq3.realSources`: spike = IoT-SFC, delay = FlowBench, RCAEval RE2 span elapsed a
+reference); reference sources are
 compared and shown but never decide; no primary source -> 'cannot_judge' with the reference values. The synthetic
 Feature Mismatch normal side = the clean row units of the event keys (needs the PROCESS and split files).
 
@@ -37,22 +40,25 @@ from . import common
 _paths.ensure()
 import trend_aggregation as ta  # noqa: E402
 
-PAIRS = (("row", "flowbench"), ("row", "iot_sfc"), ("window", "iot_sfc"), ("window", "flowbench"))
+PAIRS = (("row", "flowbench"), ("row", "iot_sfc"), ("window", "iot_sfc"), ("window", "flowbench"), ("row", "rcaeval_re2"))
 SPIKE_CELLS = ("sudden_spike_count", "sudden_spike_count_elapsed")
 RQ3_TYPES = ("sudden_spike_count", "feature_mismatch", "gradual_drift", "zero_drop")
 
 
 # ---------------------------------------------------------------- RQ4
 
-def external_points_info(root: Path, dataset: str, frame: str, train_scope: str = common.MAIN_SCOPE
-                         ) -> tuple[dict[str, float], dict]:
-    """(model__setting -> mean evaluation PR-AUC, info) of one training scope, candidates only. Every point is averaged
+def external_points_info(root: Path, dataset: str, frame: str, train_scope: str = common.MAIN_SCOPE,
+                         groups: Sequence[str] | None = None) -> tuple[dict[str, float], dict]:
+    """(model__setting -> mean evaluation PR-AUC, info) of one training scope, candidates only; `groups` keeps those
+    groups only (a sensitivity on part of the groups; None = every group). Every point is averaged
     over the SAME (group, seed) runs: when the points hold different runs (a run failed or is missing), only the runs
     every point has are averaged and the left-out runs are listed per point (`missingRuns`); when no run is shared the
     points are empty (`status` 'no_common_runs' -> RQ4 cannot judge)."""
     table = common.load_results(root, dataset, frame, train_scope)
     if len(table):
         table = table[~table["baseline"] & ~table["sensitivity"] & table["prAuc"].notna()]
+    if len(table) and groups is not None:
+        table = table[table["group"].astype(str).isin(set(groups))]
     if not len(table):
         return {}, {"status": "no_results", "runs": 0, "missingRuns": {}}
     table = table.assign(point=table["model"] + "__" + table["setting"],
@@ -136,7 +142,20 @@ def rq4_report(results: Mapping | None, root: Path, rules: Mapping) -> dict:
         entry["typeMatched"] = matched.get(entry["dataset"], {}).get(entry["frame"])
         entry["externalRuns"] = (runs.get(name) or {}).get("normal_only")
     reference["text"] = rule.get("referenceOnly", {}).get("text")
-    return {"main": main, "trainScopeMain": "normal_only", "sensitivityUnlabeledAll": unlabeled,
+    subsets = {}
+    for dataset, by_frame in rule.get("groupSensitivity", {}).items():  # e.g. RE2: the fault kinds with a clear shift
+        if not isinstance(by_frame, Mapping):
+            continue
+        for frame, wanted in by_frame.items():
+            if (frame, dataset) not in PAIRS or not matched.get(dataset, {}).get(frame):
+                continue
+            external, info = external_points_info(root, dataset, frame, "normal_only", groups=wanted)
+            synthetic_typed = aggregate.synthetic_rank_points(results, frame, kind[frame],
+                                                              design_types=matched[dataset][frame]) if results else {}
+            found = aggregate.rq4({(frame, dataset): (synthetic_typed, external)}, rules)
+            pair = found["pairs"][0] if found["pairs"] else {}
+            subsets[f"{frame}/{dataset}"] = {**pair, "groups": list(wanted), "externalRuns": info}
+    return {"main": main, "sensitivityGroups": subsets, "trainScopeMain": "normal_only", "sensitivityUnlabeledAll": unlabeled,
             "sensitivityAllClaimCells": sensitivity, "referenceOnly": reference, "notes": notes,
             "external": {f"{f}/{d}": external_summary(root, d, f) for f, d in PAIRS if matched.get(d, {}).get(f)}}
 

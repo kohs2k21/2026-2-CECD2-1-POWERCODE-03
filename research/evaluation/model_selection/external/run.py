@@ -19,14 +19,19 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from .. import _paths, aggregate, run_eval
-from . import common, flowbench, iot_sfc, rq34
+from . import common, flowbench, iot_sfc, rcaeval_re2, rq34
+
+RE2_NOTE = ("RCAEval RE2 (Online Boutique cases only): row frame, feature mismatch only, one span = one unit, split by "
+            "repetition (1 train / 2 tune / 3 eval), group = fault kind; the 24-minute cases give no window, events or "
+            "daily budget, so the same substitutes as FlowBench (normal-unit alert share, unit recall) are used")
 
 
 def _explicit_split(path: Path | None) -> dict | None:
     return json.loads(Path(path).read_text(encoding="utf-8")) if path else None
 
 
-DEFAULT_DATASETS = ("flowbench",)  # IoT-SFC only when asked for
+DEFAULT_DATASETS = ("flowbench",)  # IoT-SFC and RCAEval RE2 only when asked for
+KNOWN_DATASETS = ("flowbench", "iot_sfc", "rcaeval_re2")
 
 
 class ExternalArgumentError(ValueError):
@@ -43,10 +48,22 @@ METRIC_NOTE = ("the external runs use other metrics than the main evaluation: Fl
 
 def external_sets(*, flowbench_dir: Path | None, iot_dir: Path | None, iot_splits: Path | None, xp: Mapping,
                   workflows: Sequence[str] | None = None, frames: Sequence[str] = ("row", "window"),
-                  train_scopes: Sequence[str] = common.TRAIN_SCOPES):
-    """Yield the external unit sets one by one (per training scope: FlowBench workflows, then IoT-SFC frames). A
-    dataset runs when its folder is given (the caller drops folders of datasets that were not asked for)."""
+                  train_scopes: Sequence[str] = common.TRAIN_SCOPES, re2_dir: Path | None = None,
+                  re2_faults: Sequence[str] | None = None):
+    """Yield the external unit sets one by one (per training scope: FlowBench workflows, then IoT-SFC frames, then
+    RCAEval RE2 fault kinds). A dataset runs when its folder is given (the caller drops folders of datasets that were
+    not asked for). RE2 with no fault kind to run stops (ExternalArgumentError) instead of yielding nothing."""
     reduced = iot_sfc.load_reduced(iot_dir) if iot_dir is not None else None
+    re2 = None
+    if re2_dir is not None:
+        if "row" not in frames:
+            raise ExternalArgumentError("rcaeval_re2_row_frame_only: --frames must include row")
+        try:
+            re2 = rcaeval_re2.groups(re2_dir, xp, re2_faults)
+        except (FileNotFoundError, ValueError) as error:
+            raise ExternalArgumentError(str(error)) from error
+        if not re2[0]:
+            raise ExternalArgumentError("rcaeval_re2_no_groups: no fault kind has cases in train, tune and eval")
     for scope in train_scopes:
         if scope not in common.TRAIN_SCOPES:
             raise ExternalArgumentError(f"unknown_train_scope:{scope}")
@@ -57,6 +74,11 @@ def external_sets(*, flowbench_dir: Path | None, iot_dir: Path | None, iot_split
             for xs in iot_sfc.build_sets(reduced, xp, explicit_split=_explicit_split(iot_splits), frames=frames,
                                          train_scope=scope).values():
                 yield xs
+        if re2 is not None:
+            ready, plan, index = re2
+            for fault in ready:
+                yield rcaeval_re2.build_set(re2_dir, fault, xp, scope, cases=plan["assign"][fault], index=index,
+                                            plan_info={"dropped": plan["dropped"]})
 
 
 def status_name(**selection) -> str:
@@ -70,24 +92,36 @@ def run_external(*, runs: Path, flowbench_dir: Path | None = None, iot_dir: Path
                  iot_splits: Path | None = None, model_names: Sequence[str] | None = None,
                  seeds: Sequence[int] | None = None, threads: int = 2, workflows: Sequence[str] | None = None,
                  frames: Sequence[str] = ("row", "window"), train_scopes: Sequence[str] = common.TRAIN_SCOPES,
-                 datasets: Sequence[str] = DEFAULT_DATASETS, dry_run: bool = False, log=print) -> dict:
+                 datasets: Sequence[str] = DEFAULT_DATASETS, dry_run: bool = False, re2_dir: Path | None = None,
+                 re2_faults: Sequence[str] | None = None, log=print) -> dict:
     """`datasets` = what to run (default FlowBench only). A folder of a dataset that was not asked for stops the run
-    (ExternalArgumentError) instead of being skipped silently."""
-    unknown = sorted(set(datasets) - {"flowbench", "iot_sfc"})
+    (ExternalArgumentError) instead of being skipped silently; so does RCAEval RE2 asked for without its folder."""
+    unknown = sorted(set(datasets) - set(KNOWN_DATASETS))
     if unknown:
         raise ExternalArgumentError(f"unknown_external_dataset:{','.join(unknown)}")
     if iot_dir is not None and "iot_sfc" not in datasets:
         raise ExternalArgumentError("iot_sfc_not_selected: IoT-SFC runs only when asked for (--datasets iot_sfc)")
     if flowbench_dir is not None and "flowbench" not in datasets:
         raise ExternalArgumentError("flowbench_not_selected: --flowbench given without --datasets flowbench")
+    if re2_dir is not None and "rcaeval_re2" not in datasets:
+        raise ExternalArgumentError("rcaeval_re2_not_selected: --re2 given without --datasets rcaeval_re2")
+    if "rcaeval_re2" in datasets and re2_dir is None:
+        raise ExternalArgumentError("rcaeval_re2_folder_missing: --datasets rcaeval_re2 needs --re2 <folder>")
+    if re2_faults and re2_dir is None:
+        raise ExternalArgumentError("rcaeval_re2_faults_without_folder: --re2-faults needs --re2 <folder>")
     root = Path(runs) / "external"
     root.mkdir(parents=True, exist_ok=True)
-    name = status_name(flowbench=flowbench_dir, iot=iot_dir, workflows=workflows, frames=frames, scopes=train_scopes,
-                       models=model_names, seeds=seeds, datasets=datasets)
+    selection = dict(flowbench=flowbench_dir, iot=iot_dir, workflows=workflows, frames=frames, scopes=train_scopes,
+                     models=model_names, seeds=seeds, datasets=datasets)
+    if re2_dir is not None:  # added only when given: FlowBench-only invocations keep their status file name
+        selection.update(re2=re2_dir, re2Faults=re2_faults)
+    name = status_name(**selection)
     notes = {"datasets": list(datasets), "metrics": METRIC_NOTE}
     if "iot_sfc" not in datasets:
         notes["iotSfc"] = IOT_NOT_RUN
-    if flowbench_dir is None and iot_dir is None:
+    if "rcaeval_re2" in datasets:
+        notes["rcaevalRe2"] = RE2_NOTE
+    if flowbench_dir is None and iot_dir is None and re2_dir is None:
         status = {"bundle": "external", "status": "not_available", "notes": notes,
                   "reason": "no external data folder given (--flowbench <Hugging Face folder>; IoT-SFC: --datasets "
                             "iot_sfc --iot-sfc <reduced folder>)"}
@@ -101,7 +135,8 @@ def run_external(*, runs: Path, flowbench_dir: Path | None = None, iot_dir: Path
     prov = run_eval.provenance()
     summary = {"bundle": "external", "notes": notes, "trainScopes": list(train_scopes), "sets": []}
     for xs in external_sets(flowbench_dir=flowbench_dir, iot_dir=iot_dir, iot_splits=iot_splits, xp=xp,
-                            workflows=workflows, frames=frames, train_scopes=train_scopes):
+                            workflows=workflows, frames=frames, train_scopes=train_scopes, re2_dir=re2_dir,
+                            re2_faults=re2_faults):
         adapters = common.adapters_for(xs.frame, model_names)
         configs = sum(len(a.settings) for a in adapters) * len(seeds)
         entry = {"dataset": xs.dataset, "group": xs.group, "frame": xs.frame, "trainScope": xs.train_scope,
@@ -122,8 +157,9 @@ def run_external(*, runs: Path, flowbench_dir: Path | None = None, iot_dir: Path
 def rq34_report(*, runs: Path, plan: str, cache: Path | None, flowbench_dir: Path | None = None,
                 iot_dir: Path | None = None, iot_splits: Path | None = None, burst: Path | None = None,
                 seeds: Sequence[int] | None = None, process: Path | None = None, splits: Path | None = None,
-                clean_frame=None) -> dict:
-    """`process` + `splits` (the main evaluation's PROCESS file and split file, read the way `run_eval` reads them) give
+                clean_frame=None, re2_dir: Path | None = None) -> dict:
+    """`re2_dir` = RCAEval RE2 folder: a reference RQ3 Feature Mismatch source (never decides).
+    `process` + `splits` (the main evaluation's PROCESS file and split file, read the way `run_eval` reads them) give
     the clean normal rows of the RQ3 Feature Mismatch synthetic sample; without them that sample has no normal side
     (cannot judge). `clean_frame` = an already read PROCESS frame (tests)."""
     protocol = _paths.load_protocol()
@@ -141,6 +177,8 @@ def rq34_report(*, runs: Path, plan: str, cache: Path | None, flowbench_dir: Pat
     reals = {}
     if flowbench_dir is not None:
         reals["flowbench"] = flowbench.rq3_sample(flowbench_dir, flowbench.workflows(flowbench_dir, xp), xp)
+    if re2_dir is not None:
+        reals["rcaeval_re2"] = rcaeval_re2.rq3_sample(re2_dir, xp)
     if iot_dir is not None:
         reals["iot_sfc"] = iot_sfc.rq3_sample(iot_sfc.load_reduced(iot_dir), xp, explicit_split=_explicit_split(iot_splits))
     customer = rq34.load_burst(burst)

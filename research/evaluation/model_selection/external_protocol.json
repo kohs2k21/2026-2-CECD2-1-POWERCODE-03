@@ -48,7 +48,7 @@
   "typeMap": {
     "sudden_spike_count": {"flowbench": "no mapping", "iot_sfc": "flood / DDoS / DoS labels (labelClasses designType sudden_spike_count); RQ4: window frame only, the row frame cannot see a count-only spike", "rq3": "judged by IoT-SFC (not run this time: cannot judge); the customer burst day is a reference source only (cause unconfirmed; its keys were chosen for a burst multiple >= 2, so it always looks like a spike)"},
     "sudden_spike_count_elapsed": {"flowbench": "no mapping", "iot_sfc": "same rows as sudden_spike_count (the external data does not tell the count-only and count+elapsed variants apart); RQ4 (row, iot_sfc) uses this cell only and is a reference, not a main value (flood rows get shorter connections, the opposite direction)", "rq3": "pooled with sudden_spike_count"},
-    "feature_mismatch": {"flowbench": "label 1 = resource-limit injection (cpu / hdd limits slow some jobs)", "iot_sfc": "no mapping", "rq3": "judged (FlowBench runtime)"},
+    "feature_mismatch": {"flowbench": "label 1 = resource-limit injection (cpu / hdd limits slow some jobs)", "iot_sfc": "no mapping", "rcaeval_re2": "Online Boutique spans of the root-cause service and their callers after the injection (cpu, mem, disk, delay, loss, socket faults); main value over all six, delay / socket / mem / loss (clear shift in the probe) as a sensitivity", "rq3": "judged (FlowBench runtime); RCAEval RE2 span elapsed is a reference source"},
     "gradual_drift": {"flowbench": "no mapping (decided): label 1 shows only the state after a slowdown, not the gradual rise", "iot_sfc": "no mapping", "rq3": "cannot judge (no external counterpart)"},
     "zero_drop": {"flowbench": "no mapping", "iot_sfc": "no mapping", "rq3": "cannot judge (no external counterpart)"},
     "slowloris": {"iot_sfc": "in scope for detection (a DoS attack) but no design type: holds connections open; resembles connection exhaustion, not a spike - left out of RQ3"},
@@ -103,6 +103,46 @@
       "windowReference": "window: the server key reference (median / MAD / expected count) and the sequence scaling come from every training-day row in both scopes (the server has no labels)",
       "windowLabelCaution": "a window unit is in-scope while [t-W, t) holds an attack row, so unit recall also counts the W minutes after an attack ends; compare event recall with the main evaluation, not unit recall",
       "teamResult": "another team's experiment on this data is not directly comparable: it scored every attack (here flood / DoS only) with other inputs"
+    },
+    "rcaeval_re2": {
+      "source": "Hugging Face dataset phamquiluan/RCAEval (parquet copy of the Zenodo release 10.5281/zenodo.14590730), RE2 suite, Online Boutique cases (folders re2ob_*) only",
+      "license": "Hugging Face card and GitHub repository phamquiluan/RCAEval: MIT (Copyright (c) 2024 Luan Pham); Zenodo release: CC BY 4.0. Not redistributed here, results only",
+      "citation": "Pham, Zhang, Ha, Salim, Zhang, 'RCAEval: A Benchmark for Root Cause Analysis of Microservice Systems with Telemetry Data', WWW 2025 Companion, pp. 777-780",
+      "fetch": {"endpoint": "https://huggingface.co", "repo": "phamquiluan/RCAEval", "revision": "main",
+                "topFiles": ["cases.parquet", "README.md"], "maxBytes": 1000000000,
+                "note": "only the index, the card and per Online Boutique case traces.parquet + inject_time.txt (about 0.88 GB); the commit actually read is written to _fetch_manifest.json"},
+      "indexFile": "cases.parquet",
+      "indexDataset": "RE2-OB",
+      "casePrefix": "re2ob_",
+      "tracesFile": "traces.parquet",
+      "injectFile": "inject_time.txt",
+      "units": {"startTime": "unix microseconds (UTC)", "duration": "microseconds -> elapsed_ms = duration / 1000", "injectTime": "unix seconds"},
+      "faults": ["cpu", "mem", "disk", "delay", "loss", "socket"],
+      "split": {"train": 1, "tune": 2, "eval": 3},
+      "splitRule": "by repetition of the same (root-cause service, fault); a (service, fault) without exactly repetitions 1, 2, 3 is left out; a case with time_end - inject_time < minMinutesAfterInject minutes in the index is left out (expected: checkoutservice cpu_2 and mem_2); left-out cases are counted in every result",
+      "minMinutesAfterInject": 10,
+      "group": "fault kind (the five root-cause services of a fault pooled), like a FlowBench workflow",
+      "key": "(serviceName, operationName)",
+      "adapter": "serviceName",
+      "features": ["elapsed_ms", "error_ratio", "elapsed_key_centered", "predecessor_gap_ms", "no_predecessor"],
+      "featureRules": {
+        "elapsed_ms": "duration / 1000 minus the training median of its service",
+        "error_ratio": "1 when statusCode is set and not 0, else 0 (empty = 0), minus the training median of its service",
+        "elapsed_key_centered": "elapsed minus the training median of its key (unseen key -> service median)",
+        "predecessor_gap_ms": "previous sibling span (same trace, same parent, ordered by start then span id) end -> this span's start in ms; none -> 0",
+        "no_predecessor": "1 when there is no previous sibling (first child or root span), else 0"
+      },
+      "leftOutColumns": "row input A count columns (total, success, error, retry): no pair, one span = one call (always 1 / 1 / 0 / 0)",
+      "centering": "medians from the training repetition only: normal spans (normal_only) or every span (unlabeled_all)",
+      "labels": {
+        "inScope": "feature_mismatch: spans starting at or after the injection that belong to the root-cause service or are the direct parent (caller) of a root-cause span",
+        "normal": "spans ending at or before the injection",
+        "excluded": "every other span after the injection (indirect effects, neither normal nor anomaly) and spans crossing the injection time"
+      },
+      "sample": {"seed": 20261210, "trainRows": 300000, "tuneRows": 100000, "evalNormalRows": 100000, "evalAnomalyRows": 50000,
+                 "note": "seeded uniform samples per fault kind: normal_only train / tune among normal spans, unlabeled_all train / tune among every span (labels not read), eval = normal spans + in-scope spans (both scopes the same); sample positions are mapped back to row numbers"},
+      "frames": ["row"],
+      "limits": "row frame only (a case lasts about 24 minutes: no 30-minute window); feature mismatch only (no spike, zero drop or gradual drift counterpart: load is fixed, near-zero minutes are trace collection gaps); no time-based budget or events (24-minute cases); the Train Ticket cases are not used (key sets differ per case, many parents missing)"
     }
   }
 }

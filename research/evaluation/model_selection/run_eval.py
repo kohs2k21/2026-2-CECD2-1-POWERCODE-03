@@ -21,7 +21,7 @@ time, peak process memory (sampled), seeds, package versions, git commit and pro
 Bundles: `row` / `window` (model runs; `--inject-only` builds the batches and stops), `cross` and `rq2` (computed from
 saved results by `aggregate.py`, no model runs; the full report goes to `runs/report/<plan>/<bundle>.json`, the
 terminal gets a summary), `speed-row` / `speed-window` (decision speed measured again alone, `speed_only`), `external`
-(the same models on FlowBench / IoT-SFC, `external/run.py`; `--flowbench`, `--iot-sfc`) and `rq34` (RQ3 / RQ4 from saved
+(the same models on FlowBench / IoT-SFC / RCAEval RE2, `external/run.py`; `--flowbench`, `--iot-sfc`, `--re2`) and `rq34` (RQ3 / RQ4 from saved
 results, `runs/report/<plan>/rq34.json`).
 """
 from __future__ import annotations
@@ -687,7 +687,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--flowbench", type=Path, help="external: FlowBench Hugging Face parquet folder (<workflow>/<split>-*.parquet)")
     parser.add_argument("--iot-sfc", type=Path, help="external: folder written by `external.iot_sfc reduce` (needs --datasets iot_sfc)")
     parser.add_argument("--datasets", nargs="*", default=["flowbench"],
-                        help="external: datasets to run (default flowbench only; IoT-SFC only when asked: iot_sfc)")
+                        help="external: datasets to run (default flowbench only; IoT-SFC / RCAEval RE2 only when asked: "
+                             "iot_sfc, rcaeval_re2)")
+    parser.add_argument("--re2", type=Path, help="external / rq34: RCAEval RE2 folder written by `external.rcaeval_re2 "
+                                                 "fetch` (external needs --datasets rcaeval_re2)")
+    parser.add_argument("--re2-faults", nargs="*", help="external: RCAEval RE2 fault kinds to run (default: all six)")
     parser.add_argument("--iot-splits", type=Path, help="external: explicit IoT-SFC split file {train, tune, eval: [days]}")
     parser.add_argument("--workflows", nargs="*", help="external: FlowBench workflows to run (default: all configured)")
     parser.add_argument("--frames", nargs="*", default=["row", "window"], help="external: frames to run")
@@ -705,7 +709,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                                                 iot_splits=args.iot_splits, model_names=args.models, seeds=args.seeds,
                                                 threads=args.threads, workflows=args.workflows, frames=args.frames,
                                                 train_scopes=args.train_scopes, datasets=args.datasets,
-                                                dry_run=args.dry_run)
+                                                dry_run=args.dry_run, re2_dir=args.re2, re2_faults=args.re2_faults)
         except (SettingsMismatch, external_run.ExternalArgumentError) as error:  # own errors only; others keep the traceback
             parser.exit(2, f"{error}\n")
         print(json.dumps({k: summary.get(k) for k in ("status", "failed", "reason", "statusFile")} |
@@ -716,7 +720,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         report = external_run.rq34_report(runs=args.runs, plan=args.plan, cache=args.cache, flowbench_dir=args.flowbench,
                                           iot_dir=args.iot_sfc, iot_splits=args.iot_splits, burst=args.burst,
-                                          seeds=args.seeds, process=args.process, splits=args.splits)
+                                          seeds=args.seeds, process=args.process, splits=args.splits, re2_dir=args.re2)
         target = args.runs / "report" / args.plan / "rq34.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8")

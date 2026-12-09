@@ -435,7 +435,7 @@
       "realSources": {
         "text": "values are divided by their own key's (workflow's) normal median before pooling; each sample is capped at maxValuesPerSample values (seeded). The type's answer is the primary source's verdict; reference sources are compared and shown but never decide; without the primary source the answer is cannot_judge with the reference values. Customer burst keys: >= 1 arrival in the burst window and a median burst multiple >= customerBurstKeyMinMultiple x the key's normal median (cause unconfirmed); because only keys with a multiple >= 2 are kept it always looks like a spike: a reference source only",
         "sudden_spike_count": {"primary": "iot_sfc", "reference": ["customer_burst"], "statistic": "arrivals_5 (IoT-SFC flood / DDoS / DoS intervals; customer burst day)"},
-        "feature_mismatch": {"primary": "flowbench", "reference": [], "statistic": "label 1 runtime"},
+        "feature_mismatch": {"primary": "flowbench", "reference": ["rcaeval_re2"], "statistic": "label 1 runtime (FlowBench); span elapsed of the root-cause service and its callers after the injection (RCAEval RE2 Online Boutique, reference only)"},
         "gradual_drift": {"primary": null, "reference": []},
         "zero_drop": {"primary": null, "reference": []}
       }
@@ -446,12 +446,17 @@
       "rhoNo": 0.3,
       "typeMatched": {
         "flowbench": {"row": ["feature_mismatch"]},
+        "rcaeval_re2": {"row": ["feature_mismatch"]},
         "iot_sfc": {"row": ["sudden_spike_count_elapsed"],
                     "window": ["sudden_spike_count", "sudden_spike_count_elapsed"]}
       },
       "referenceOnly": {
         "pairs": [["row", "iot_sfc"]],
         "text": "(row, IoT-SFC) is a reference only, never a main value: the row frame cannot see a count-only spike (sudden_spike_count is left out of its cells), and flood rows get shorter connections, the opposite of the synthetic count+elapsed spike"
+      },
+      "groupSensitivity": {
+        "text": "the same pair computed again over part of the external groups only, shown as a sensitivity (never the main value, never in the median rho): RCAEval RE2 over the four fault kinds whose shift was clear in the probe; the main value keeps all six (chosen before any result)",
+        "rcaeval_re2": {"row": ["delay", "socket", "mem", "loss"]}
       }
     },
     "rq5": {

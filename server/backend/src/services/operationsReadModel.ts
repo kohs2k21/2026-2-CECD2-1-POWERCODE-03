@@ -381,13 +381,15 @@ export async function readStorage(db: Queryable) {
 
 /**
  * GET /api/operations/decision-trend: 전 원천의 일별 판정 수·이상 신호 비율·정상 여부 미확인 비율. 운영 구성과 무관하다.
- * 운영 리포트(operational-v1)의 구성 생략 경로와 같은 범위·최신 판정 규칙·건수 조건(DECISION_TREND_SQL)을 원천마다 실행해
- * live·replay 범위를 합산한다(원천 범위 미확인 관측 제외). 판정이 없는 날도 0건으로 돌려준다.
+ * 운영 리포트(operational-v1)의 구성 생략 경로와 같은 범위·최신 판정 규칙·건수 조건(DECISION_TREND_SQL)을 원천마다 한 번 실행한다
+ * (질의 안에서 live·replay 범위 합산, 원천 범위 미확인 관측 제외). 판정이 없는 날도 0건으로 돌려준다.
  */
 export async function readDecisionTrend(db: Pick<Pool, 'connect'>, days: number) {
   const client = await db.connect();
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    // 긴 기간(판정 수만 건 이상)의 실행별 순위 정렬·해시가 디스크로 넘치지 않게 이 트랜잭션만 work_mem을 올린다(method-status와 같은 방식).
+    await client.query(`SET LOCAL work_mem='64MB'`);
     const { rows: [period] } = await client.query(`WITH t AS (SELECT clock_timestamp() AS at_now,
         date_trunc('day',clock_timestamp() AT TIME ZONE $1) AS today)
       SELECT to_char(((today-make_interval(days=>$2::integer-1)) AT TIME ZONE $1) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "from",
@@ -398,15 +400,13 @@ export async function readDecisionTrend(db: Pick<Pool, 'connect'>, days: number)
     const byDay = new Map<string, { total: number; decidable: number; alarms: number }>(
       period.days.map((day: string) => [day, { total: 0, decidable: 0, alarms: 0 }]));
     for (const source of sources) {
-      for (const scope of ['live', 'replay']) {
-        const result = await client.query(DECISION_TREND_SQL, [source.id, null, period.from, period.until, TREND_TIMEZONE, scope]);
-        for (const item of result.rows) {
-          const day = byDay.get(item.day) ?? { total: 0, decidable: 0, alarms: 0 };
-          day.total += item.total;
-          day.decidable += item.decidable;
-          day.alarms += item.alarms;
-          byDay.set(item.day, day);
-        }
+      const result = await client.query(DECISION_TREND_SQL, [source.id, null, period.from, period.until, TREND_TIMEZONE]);
+      for (const item of result.rows) {
+        const day = byDay.get(item.day) ?? { total: 0, decidable: 0, alarms: 0 };
+        day.total += item.total;
+        day.decidable += item.decidable;
+        day.alarms += item.alarms;
+        byDay.set(item.day, day);
       }
     }
     await client.query('COMMIT');

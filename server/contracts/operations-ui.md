@@ -61,7 +61,7 @@ Status: current
 - `endToEnd`: `{window:'1h', samples, p50Ms, p95Ms, skewCount, reason}` — 이 원천 관측의 최근 1시간(`decided_at`) `latency_status='measured'` 판정 `source_latency_ms`(부호 있는 원값). 0 이상만 분위수·`samples`, 음수는 `skewCount`(0으로 자르지 않음). `reason`(분위수 null일 때만, 그 밖 null): 음수만 있음 `source_clock_skew` / 표본 없음 `source_time_unavailable`
   - Detector는 [detection-decision.md](detection-decision.md) 18절 조건(`assumed_tz` 포함)이면 판정 행을 `measured`로 저장한다. 화면은 `원천 발생 → 판정: <p50>`만(와이어프레임 문구), p95·`skewCount`·`reason`은 API만
   - 관측 저장 → 판정(DB 시계 내부 구간) 줄은 두지 않는다(사용자 결정 11/15)
-  - 비용: `decided_at` 인덱스가 없어 판정 표를 훑는다(method-status와 같은 한계, 인덱스는 DB 세션 결정)
+  - 비용: 기간 조건(`decided_at`)에 쓸 수 있는 색인은 038 `run_process_decisions_decided_idx`(decided_at, id)다. 038 전에는 판정 표를 훑었고(method-status와 같은 한계), 038 뒤 이 조회가 그 색인을 쓰는지는 확인하지 않음
 - `sourceToStored`: 원천 → 저장 지연, [collector-metrics.md](collector-metrics.md) 3.2 그대로 — `{window:'1h', samples, p50Ms, p95Ms, skewCount, excludedCounts:{unparsed, absent, legacyUnknown}, reason}`. 후보 = P·`revision_no=1`·최근 1시간 `persisted_at`·출처 `mode='api'`, 표본 = 후보 중 `ingest_phase='live'` ∧ `clock_status IN (offset, verified_tz, assumed_tz)`의 `persisted_at − source_log_occurred_at`. 0 이상만 분위수, 음수는 `skewCount`. `reason`: 표본 있음 null / 음수만 `source_clock_skew` / live 후보에 원천 시각 없음(`unparsed + absent > 0`) `source_time_unavailable` / 그 밖 `no_live_api_samples`. 화면(사용자 11/15, Q2 "API만"을 대체): 수집 탭 `단계별 지연` 표 끝 행 `원천 → 저장` — p50·p95(null이면 `측정 불가`), 대기·적체·최근 실패 칸 `—`. `samples`·`skewCount`·`excludedCounts`·`reason`은 API만. 키가 없는 응답(예전 API)도 `측정 불가`
 - `clockCheck`: 시간대 가정 확인용, [collector-metrics.md](collector-metrics.md) 3.4 — `{window:'1h', assumedTimezone:'Asia/Seoul', sourceClockBasisStatus, sampleCount, p50Ms, p95Ms, negativeRatio}`. 표본 = `sourceToStored` 후보 중 live ∧ `assumed_tz`의 부호 있는 ms(음수 포함 분위수). `sourceClockBasisStatus` = `ops_sources.clock_basis->>'status'`(없으면 null), `negativeRatio` = 음수/`sampleCount`, `sampleCount` 0이면 세 값 null. 지연 지표가 아니며 화면 자리가 없어 API만
 
@@ -83,9 +83,9 @@ Status: current
 ## GET /api/operations/decision-trend?days=1..90
 
 - 허용: user/admin. 기본 `days=3`, `days`는 1~90 정수(앞자리 0·소수·범위 밖 400 `invalid_days`, 12/01 상한 14 → 90 — 운영 현황 판정 추이 한 줄판 30일 기본·휠로 넓히기), 시간대 `Asia/Seoul` 판정일
-- 비용(12/01 확인): 조회는 기간과 상관없이 원천의 PROCESS 관측 전체(`persisted_at` < 지금, 색인 `data_observations_source_persisted_idx`)에서 실행별 최신 리비전을 고르고 관측마다 최신 판정 1건(`run_process_decisions_observation_latest_idx`)을 읽은 뒤 판정 시각으로 기간을 거른다 — 기간을 늘려도 읽는 행은 같고 결과 날짜 행만 늘어 90일 상한은 비용에 영향이 작다. migration 없음
+- 비용(12/09, 038): 기간 안 판정(`decided_at`)에서 출발한다 — 관측마다 기간 안 최신 판정 1건, 그 관측들의 실행만 리비전 순위를 매겨 최신 리비전인지 본다(범위·리비전·판정 규칙은 아래 집계 줄과 같음). 이상 신호·미확인 판정은 evidence를 풀지 않고 038 부분 색인 집합으로 센다. 읽는 행은 기간 안 판정 수에 비례한다(기간이 길수록 늘고, 원천 전체 이력과는 무관). 원천은 한 질의에서 live·replay를 함께 센다. 이 트랜잭션만 `work_mem` 64MB
 - 전 원천 합산, 운영 구성과 무관(구성 없는 v04 판정 포함). 운영 구성이 없어도 같은 형식. 응답 `timezone`, `from`, `until`, `items[]`
-- 집계: 운영 리포트 `operational-v1`(`/api/pipeline/reports/operational`)의 `configVersionId` 생략 경로와 같은 범위·최신 리비전·최신 판정 규칙과 건수 조건(`DECISION_TREND_SQL`, 판정 수·판정 가능·이상만 세고 evidence는 행마다 한 번만 읽음)을 원천마다 실행, live·replay 범위 합산(입력 범위 미확인 관측 제외)
+- 집계: 운영 리포트 `operational-v1`(`/api/pipeline/reports/operational`)의 `configVersionId` 생략 경로와 같은 범위·최신 리비전·최신 판정 규칙과 건수 조건(`DECISION_TREND_SQL`, 판정 수·판정 가능·이상만 세고 evidence는 풀지 않음 — 이상 신호·미확인은 038 부분 색인 집합)을 원천마다 한 번 실행(live·replay 범위를 한 질의에서 합산, 입력 범위 미확인 관측 제외)
 - `items[]`: 기간의 모든 날(판정 없는 날은 `decisionCount` 0·비율 null). `day` YYYY-MM-DD, `decisionCount`, `anomalySignalRatio` = 이상/판정 가능(분모 0이면 null), `unavailableRatio` = (판정 − 판정 가능)/판정(판정 0이면 null) — 화면 날짜/판정/이상 신호/정상 여부 미확인
 
 ## GET /api/operations/method-status?period=1h|24h
@@ -96,7 +96,7 @@ Status: current
 - `methods[]`: `methodId`, `category`, `modelVersionId`(모델만), `enabledSince`(규칙은 끊김 없이 켜져 있기 시작한 룰 세트 리비전 저장 시각 — 최근 1000개 리비전까지 거슬러 읽음, 모델은 `activatedAtRevision`의 변경 시각), `runs`, `succeeded`(판단하지 않음 `not_applicable` 포함), `notReady`, `failed`, `anomalous`(true), `timeouts`(`cause=timeout`), `causes[]`(미판정 `cause`별 건수, 많은 순), `lastRunAt`, `elapsedP95Ms`(`elapsedMs` p95 — 시도 기한 기준점부터, 순수 소요 시간 아님). 실행 0이면 수치 0·null
 - 전체: `decisionCount`(v4 판정 수), `legacyDecisionCount`(v1·v3 판정 — 방법별 결과가 없어 집계 밖), `failedWithoutDecision {count, byCode[{code,count}]}`(기간 안 끝난 detect 작업 중 판정 행 없이 failed, `error_code` 없으면 `job_failed`), `firstRunWaitMs`(3600000 — 첫 실행 대기 기준, 사용자 11/02 9.8 예시값), `from`·`until`·`period`
 - 시계열 모델(활성 집합 항목 `frame='trend'`, 11/30): PROCESS 판정 방법이 아니라 위 원천 대신 035 `run_trend_decisions`에서 센다(trend-decision.md 12.1) — `runs` = (대상 × 1분 tick) 판정 행, `succeeded`·`notReady`·`failed`·`anomalous` = 그 행의 상태·이상, `timeouts` 0, `causes[]` = 미판정 `cause`(실패는 `failure_code`), `lastRunAt` = 최근 `decided_at`, `elapsedP95Ms` = `decided_at − evidence.window.watermarkAt` p95(칸 확정 뒤 판정까지). 그 항목에만 `frame:"trend"`를 붙인다(행 항목·규칙 항목은 키 없음 — 기존 응답 그대로). 활성 시계열 버전이 있을 때만 판정 표를 한 번 더 읽는다(`decided_at` 기간 + `model_version_id`, 색인 없음 — 판정 표를 훑음, 행 수 = 대상 수 × 1,440/일)
-- 한계: `decided_at` 인덱스가 없어 기간 조건이 판정 표를 훑는다(표 크기에 비례, 인덱스는 DB 세션 결정 — 후보 `CREATE INDEX CONCURRENTLY run_process_decisions_decided_at_idx ON run_process_decisions(decided_at)`). 방법별 p95 정렬이 디스크로 넘치지 않게 이 트랜잭션만 `work_mem` 64MB. 마이그레이션·스키마 변경 없음
+- 한계: 기간 조건(`decided_at`)에 쓸 수 있는 색인은 038 `run_process_decisions_decided_idx`(decided_at, id)다. 038 전에는 판정 표를 훑었고(표 크기에 비례), 038 뒤 이 조회가 그 색인을 쓰는지는 확인하지 않음. 방법별 p95 정렬이 디스크로 넘치지 않게 이 트랜잭션만 `work_mem` 64MB. 마이그레이션·스키마 변경 없음
 
 ## 운영 설정·모델 교체 화면 — 탐지 설정 하위 7
 

@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import { buildInstanceGraph, GRAPH_ABSENT_SQL, GRAPH_RETRY_LIMIT, graphValueAbsent, pickTransactionRow, type GraphTransactionRow } from './processGraph.js';
 import { mlMethod, modelLabel, softRuleField, type ModelLabel } from '../ruleset/methodCatalog.js';
 import { buildEvidenceSummary, evidenceSummaryNeeds, type EvidenceSummary, type EvidenceSummaryInput, type ObservedFields } from './evidenceSummary.js';
+import { decisionSignalUnknownSql, decisionSignalYesSql } from './decisionSignal.js';
 import { POLISH_OUTPUT_SCHEMA_VERSION, POLISH_PROMPT_VERSION, polishEvidenceHash, polishInputFor, polishRequestableOf, polishStateOf, readPolished, type PolishItem, type PolishState, type Polished } from './evidencePolish.js';
 
 /**
@@ -141,6 +142,84 @@ const ITEMS_CTE = `replaced AS (
     coalesce(w.to_state,'detected') AS workflow_state,w.created_at AS workflow_changed_at,fb.outcome AS feedback_outcome,
     CASE WHEN b.item_signal='yes' AND b.is_v4 AND jsonb_typeof(b.ev_basis)='array' THEN b.ev_basis END AS basis_methods
   FROM v4 b LEFT JOIN data_processes p ON p.observation_id=b.process_observation_id
+  LEFT JOIN workflow w ON w.target=coalesce(b.job_id,b.decision_id)
+  LEFT JOIN feedback fb ON fb.target=coalesce(b.job_id,b.decision_id)
+)`;
+
+/** evidence 최상위 키 3개(객체가 아니면 빈 객체, ITEMS_CTE fields와 같은 식) → 별칭 e. */
+const EVIDENCE_RECORD = (evidence: string) => `jsonb_to_record(coalesce(
+    jsonb_path_query_first(${evidence},'strict $ ? (@.type() == "object")','{}',true),'{}')) AS e(anomalous jsonb,"schemaVersion" jsonb,composite jsonb)`;
+/** EVIDENCE_RECORD에서 꺼내는 등급·위험도·근거 열(ITEMS_CTE fields와 같은 식). */
+const EVIDENCE_COLUMNS = `coalesce(e."schemaVersion"='4'::jsonb AND jsonb_typeof(e.composite)='object',false) AS is_v4,
+    e.composite->>'grade' AS ev_grade,e.composite->'risk'->>'status' AS ev_risk_status,e.composite->'risk'->>'level' AS ev_risk_level,
+    e.composite->'basisMethods' AS ev_basis`;
+
+/**
+ * 목록 건수·조건·정렬용 좁은 항목 CTE(evidence 없음). ITEMS_CTE와 같은 항목·같은 열 값이되 다음만 다르다.
+ * - 최종 판정 signal은 evidence를 풀지 않고 038 부분 색인 집합(decisionSignal.ts)으로 정한다: 이상 신호 집합 → yes, 미확인 집합 → unknown, 그 밖 no.
+ * - 등급·위험도·근거(grade·risk_*·basis_methods)는 이상 신호 최종 판정과 작업 항목만 evidence에서 꺼낸다. 이상 신호가 아닌 최종 판정의 grade는 null이다
+ *   (ITEMS_CTE는 값이 있을 수 있음) — grade를 쓰는 분류·필터(anomaly·anomaly_sign)는 모두 signal='yes'와 함께 쓰고, risk_*·basis_methods는
+ *   ITEMS_CTE에서도 이상 신호가 아니면 not_applicable·null이라 조건 결과는 같다. 화면에 보내는 페이지 행은 ITEMS_CTE로 다시 읽는다.
+ * - data_observations 조인(원천 id)·data_processes 조인(거래·프로세스 id)은 검색어가 있을 때만 한다. 최종 판정의 관측 행은 002 FK로 늘 있다.
+ */
+const LIST_ITEMS_CTE = (search: boolean) => `replaced AS (
+  SELECT DISTINCT job_id FROM run_decision_interims WHERE kind='superseded'
+), yes_fields AS (
+  SELECT y.id,${EVIDENCE_COLUMNS}
+  FROM run_process_decisions y CROSS JOIN LATERAL ${EVIDENCE_RECORD('y.evidence')}
+  WHERE ${decisionSignalYesSql('y')}
+), unknown_ids AS (
+  SELECT u.id FROM run_process_decisions u WHERE ${decisionSignalUnknownSql('u')}
+), final_items AS (
+  SELECT 'final'::text AS kind,d.id,d.id AS decision_id,d.job_id,${search ? 'o.source_id,' : ''}d.process_observation_id,d.status::text AS status,
+    d.decided_at AS occurred_at,d.decided_at,
+    CASE WHEN y.id IS NOT NULL THEN 'yes' WHEN u.id IS NOT NULL THEN 'unknown' ELSE 'no' END AS signal,
+    CASE WHEN r.job_id IS NULL THEN 'final' ELSE 'replaced' END AS stage,
+    coalesce(y.is_v4,false) AS is_v4,y.ev_grade,y.ev_risk_status,y.ev_risk_level,y.ev_basis
+  FROM run_process_decisions d${search ? ' JOIN data_observations o ON o.id=d.process_observation_id' : ''}
+  LEFT JOIN yes_fields y ON y.id=d.id LEFT JOIN unknown_ids u ON u.id=d.id LEFT JOIN replaced r ON r.job_id=d.job_id
+), open_jobs AS (
+  SELECT j.id,j.status::text AS status,j.created_at,j.finished_at,j.input_config_version_id,m.source_id,m.process_observation_id
+  FROM run_jobs j JOIN run_input_manifests m ON m.id=j.input_manifest_id
+  WHERE j.kind='detect' AND j.contract_version IN ('v03','v04') AND j.status<>'succeeded'
+    AND NOT EXISTS (SELECT 1 FROM run_process_decisions x WHERE x.job_id=j.id)
+), job_items AS (
+  SELECT CASE WHEN j.status='failed' THEN 'failed' WHEN li.id IS NOT NULL THEN 'interim' ELSE 'pending' END AS kind,
+    j.id, NULL::uuid AS decision_id, j.id AS job_id,${search ? ' j.source_id,' : ''} j.process_observation_id, NULL::text AS status,
+    CASE WHEN j.status='failed' THEN coalesce(j.finished_at,j.created_at) ELSE coalesce(li.created_at,j.created_at) END AS occurred_at,
+    NULL::timestamptz AS decided_at,
+    CASE WHEN j.status='failed' THEN 'failed' WHEN li.id IS NOT NULL THEN 'yes' ELSE 'pending' END AS signal,
+    CASE WHEN j.status='failed' THEN 'failed' WHEN li.kind='evidence_added' THEN 'updated' WHEN li.id IS NOT NULL THEN 'provisional'
+         ELSE 'pending' END AS stage,
+    ${EVIDENCE_COLUMNS}
+  FROM open_jobs j LEFT JOIN LATERAL (
+    SELECT i.id,i.kind,i.payload,i.created_at FROM run_decision_interims i JOIN run_job_attempts a ON a.id=i.attempt_id
+     WHERE i.job_id=j.id AND i.kind IN ('first_anomaly','evidence_added')
+       AND NOT EXISTS (SELECT 1 FROM run_decision_interims c WHERE c.attempt_id=i.attempt_id AND c.kind IN ('superseded','no_final'))
+     ORDER BY a.attempt_no DESC,i.seq DESC LIMIT 1) li ON true
+  CROSS JOIN LATERAL ${EVIDENCE_RECORD("CASE WHEN j.status='failed' THEN NULL ELSE li.payload END")}
+), base AS (
+  SELECT * FROM final_items UNION ALL SELECT * FROM job_items
+), workflow AS (
+  SELECT DISTINCT ON (coalesce(job_id,decision_id)) coalesce(job_id,decision_id) AS target,to_state,created_at
+  FROM run_decision_workflow_events ORDER BY coalesce(job_id,decision_id),seq DESC
+), feedback AS (
+  SELECT DISTINCT ON (coalesce(f.job_id,f.decision_id)) coalesce(f.job_id,f.decision_id) AS target,f.outcome
+  FROM run_decision_feedback f LEFT JOIN run_decision_feedback o ON o.id=f.origin_id
+  WHERE f.outcome IS NOT NULL AND NOT EXISTS (SELECT 1 FROM run_decision_feedback n WHERE n.supersedes_id=f.id)
+  ORDER BY coalesce(f.job_id,f.decision_id),coalesce(o.created_at,f.created_at) DESC,coalesce(f.origin_id,f.id) DESC
+), items AS (
+  SELECT b.kind,b.id,b.decision_id,b.job_id,${search ? 'b.source_id,p.transaction_id,p.process_id,p.transaction_observation_id,' : ''}
+    b.status,b.occurred_at,b.decided_at,b.signal,b.stage,
+    CASE WHEN b.is_v4 AND b.ev_grade IN ('anomaly','anomaly_sign','normal','undetermined') THEN b.ev_grade END AS grade,
+    CASE WHEN b.signal<>'yes' THEN 'not_applicable'
+         WHEN b.is_v4 AND b.ev_risk_status='rated' AND b.ev_risk_level IN ('critical','warning','info') THEN 'rated'
+         ELSE 'unrated' END AS risk_status,
+    CASE WHEN b.signal='yes' AND b.is_v4 AND b.ev_risk_status='rated' AND b.ev_risk_level IN ('critical','warning','info')
+         THEN b.ev_risk_level END AS risk_level,
+    coalesce(w.to_state,'detected') AS workflow_state,fb.outcome AS feedback_outcome,
+    CASE WHEN b.signal='yes' AND b.is_v4 AND jsonb_typeof(b.ev_basis)='array' THEN b.ev_basis END AS basis_methods
+  FROM base b${search ? ' LEFT JOIN data_processes p ON p.observation_id=b.process_observation_id' : ''}
   LEFT JOIN workflow w ON w.target=coalesce(b.job_id,b.decision_id)
   LEFT JOIN feedback fb ON fb.target=coalesce(b.job_id,b.decision_id)
 )`;
@@ -287,6 +366,12 @@ const UNREAD_SQL = (actor: string) => `CASE WHEN f.job_id IS NOT NULL
     ELSE NOT EXISTS (SELECT 1 FROM run_decision_reads r WHERE r.decision_id=f.decision_id AND r.actor_id=${actor} AND r.read_at>=f.occurred_at) END`;
 
 /**
+ * 목록 기준 질의 조각(evidence를 판정마다 푸는 ITEMS_CTE 한 질의). 운영 코드는 목록에서 이 조합을 쓰지 않고, read-model-parity 통합 시험이
+ * 좁은 항목 경로(LIST_ITEMS_CTE)와 결과를 행 단위로 대조하는 기준으로만 쓴다. ITEMS_CTE(목록 상세·페이지 값)가 바뀌면 LIST_ITEMS_CTE도 같은 규칙으로 맞춰야 하고, 그 시험이 어긋남을 잡는다.
+ */
+export const ANALYSIS_LIST_REFERENCE_PARTS = { ITEMS_CTE, CATEGORY_SQL, SIGNAL_SQL, BASIS_SQL, SEARCH_INTERFACE_CTE, SEARCH_INTERFACE_SQL, ITEM_JSON, UNREAD_SQL };
+
+/**
  * 목록 행 이상 원인 요약(사용자 11/13 "F여서 오류가 떴다"): 이상 신호(signal=yes) 항목의 저장 evidence에서 이상(anomalous=true)인 방법만 그대로 옮긴다.
  * 판정을 다시 계산하지 않고, 표시 이름은 방법 카탈로그(method-catalog.json)의 소프트룰 필드·ML 방법 이름만 붙인다(문구는 화면이 만든다).
  * - v4(schemaVersion 4 + methodResults[]): 순서 = 종합 근거(composite.basisMethods) 먼저, 나머지는 저장 순서
@@ -374,6 +459,8 @@ export function decisionModelLabels(evidence: unknown): ModelLabel[] {
 /**
  * GET /api/analysis/decisions: 분류별 건수(전체 기준) + 조건에 맞는 한 페이지.
  * admin=false면 확인 결과별 완료 분류 건수는 null이고 그 분류 요청은 거절한다(라우터가 먼저 403으로 막는다).
+ * 질의 2개(한 스냅샷): ① 좁은 항목(LIST_ITEMS_CTE, evidence 없음)으로 건수·조건 건수·최근 판정 시각·이벤트 커서·페이지 항목 키(정렬 순)
+ * ② 그 페이지 항목만 ITEMS_CTE로 읽어 화면 값(evidence 포함)을 만든다. 판정마다 evidence를 푸는 일은 이상 신호 판정·작업 항목·페이지 행에만 한다.
  */
 export async function readDecisionList(db: Pick<Pool, 'connect'>, filter: AnalysisListFilter, actorId: string, admin = false) {
   if (!admin && isAdminCategory(filter.category)) throw new Error('admin_required');
@@ -391,36 +478,42 @@ export async function readDecisionList(db: Pick<Pool, 'connect'>, filter: Analys
   if (filter.signal) conditions.push(SIGNAL_SQL[filter.signal]);
   if (filter.completeness) { values.push(filter.completeness); conditions.push(`status=$${values.length}`); }
   if (filter.basis) conditions.push(BASIS_SQL(filter.basis));
-  values.push(actorId);
-  const actor = `$${values.length}`;
   values.push(filter.pageSize, (filter.page - 1) * filter.pageSize);
   const direction = filter.sort === 'oldest' ? 'ASC' : 'DESC';
+  // 분류 건수: 분류 조건이 쓰는 열만으로 먼저 묶은 뒤(묶음은 수십 개) 묶음 수를 더한다 — 행마다 분류 17개를 따지지 않는다. 결과는 count(*) FILTER와 같다.
   const counts = ANALYSIS_CATEGORIES.filter((key) => admin || !isAdminCategory(key))
-    .map((key) => `'${key}',count(*) FILTER (WHERE ${CATEGORY_SQL[key]})::integer`).join(',');
+    .map((key) => `'${key}',coalesce(sum(n) FILTER (WHERE ${CATEGORY_SQL[key]}),0)::integer`).join(',');
   const client = await db.connect();
   try {
-    // 건수·페이지·SSE 커서를 한 스냅샷에서 읽는다(건수와 목록이 서로 다른 시점이 되지 않게).
+    // 건수·페이지·SSE 커서를 한 스냅샷에서 읽는다(건수와 목록이 서로 다른 시점이 되지 않게). 질의 ①·②도 같은 스냅샷이다.
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     // JIT 끔(이 트랜잭션만): 검색어 조건의 행별 하위 조회 때문에 예상 비용이 jit_inline/optimize 기준(기본 500000)을 크게 넘어
     // 실행보다 JIT 컴파일(식 수백 개 인라인·최적화)이 수 초 더 걸린다. 결과는 같고 계획 선택에도 영향이 없다.
     await client.query('SET LOCAL jit = off');
-    const { rows: [row] } = await client.query(`WITH ${ITEMS_CTE}${searchCte}, filtered AS (SELECT * FROM items i WHERE ${conditions.join(' AND ')})
-      SELECT (SELECT jsonb_build_object(${counts}) FROM items) AS counts,
+    const { rows: [row] } = await client.query(`WITH ${LIST_ITEMS_CTE(Boolean(filter.q))}${searchCte},
+      filtered AS (SELECT * FROM items i WHERE ${conditions.join(' AND ')})
+      , grouped AS (SELECT kind,signal,stage,grade,risk_status,risk_level,workflow_state,feedback_outcome,count(*) AS n,max(decided_at) AS latest
+        FROM items GROUP BY kind,signal,stage,grade,risk_status,risk_level,workflow_state,feedback_outcome)
+      SELECT (SELECT jsonb_build_object(${counts}) FROM grouped) AS counts,
         (SELECT count(*)::integer FROM filtered) AS total,
-        (SELECT to_char(max(decided_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM items) AS "latestDecidedAt",
+        (SELECT to_char(max(latest) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM grouped) AS "latestDecidedAt",
         (SELECT coalesce(max(id),0)::text FROM run_decision_events) AS "latestEventId",
-        (SELECT coalesce(jsonb_agg(item ORDER BY n),'[]'::jsonb) FROM (
-           SELECT ${ITEM_JSON('f')} || jsonb_build_object('unread',${UNREAD_SQL(actor)}) AS item,
-                  row_number() OVER (ORDER BY occurred_at ${direction},id ${direction}) AS n
-             FROM (SELECT * FROM filtered ORDER BY occurred_at ${direction},id ${direction}
-                   LIMIT $${values.length - 1} OFFSET $${values.length}) f) page) AS items`, values);
+        (SELECT coalesce(jsonb_agg(jsonb_build_array(f.kind,f.id) ORDER BY f.occurred_at ${direction},f.id ${direction}),'[]'::jsonb)
+           FROM (SELECT kind,id,occurred_at FROM filtered ORDER BY occurred_at ${direction},id ${direction}
+                 LIMIT $${values.length - 1} OFFSET $${values.length}) f) AS page`, values);
+    const page = row.page as [string, string][];
+    // 페이지 행: ITEMS_CTE(목록 상세와 같은 값)를 페이지 id로만 거른다(조건이 UNION 양쪽 판정·작업 PK 조회로 내려간다). 순서는 ①의 순서.
+    const items = page.length === 0 ? [] : (await client.query(`WITH ${ITEMS_CTE}
+      SELECT coalesce(jsonb_agg(${ITEM_JSON('f')} || jsonb_build_object('unread',${UNREAD_SQL('$3')}) ORDER BY p.page_n),'[]'::jsonb) AS items
+      FROM items f JOIN unnest($1::text[],$2::uuid[]) WITH ORDINALITY AS p(page_kind,page_id,page_n) ON p.page_kind=f.kind AND p.page_id=f.id
+      WHERE f.id=ANY($2::uuid[])`, [page.map(([kind]) => kind), page.map(([, id]) => id), actorId])).rows[0].items;
     await client.query('COMMIT');
     return {
       observedAt: new Date().toISOString(),
       // jsonb는 키 순서를 보존하지 않으므로 분류 순서(사이드바 순서)대로 다시 담는다.
       counts: Object.fromEntries(ANALYSIS_CATEGORIES.map((key) => [key, row.counts[key] ?? null])), total: row.total, page: filter.page, pageSize: filter.pageSize,
       latestDecidedAt: row.latestDecidedAt ?? null, latestEventId: row.latestEventId,
-      items: row.items.map((item: { signal: string; evidence: unknown; anomalyScore: unknown }) => ({ ...item, causes: decisionCauses(item), mlModels: decisionModelLabels(item.evidence) })),
+      items: items.map((item: { signal: string; evidence: unknown; anomalyScore: unknown }) => ({ ...item, causes: decisionCauses(item), mlModels: decisionModelLabels(item.evidence) })),
     };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);

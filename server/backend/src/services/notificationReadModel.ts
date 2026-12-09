@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { decisionProtocolReviewSql, decisionSignalUnknownSql, decisionSignalYesSql } from './decisionSignal.js';
 import { parseGroupKey } from './incidentReadModel.js';
 import { NOTIFICATION_WINDOW_DAYS, RISK_RANK, type NotificationSettings } from './userSettings.js';
 
@@ -77,7 +78,7 @@ const protocolCte = (included: boolean) => `pev AS (
   SELECT e.id AS seq,e.created_at,d.id AS decision_id,d.evidence->'protocolReview' AS review
   FROM top JOIN run_decision_events e ON e.id>top.lo AND e.event_kind='final'
   JOIN run_process_decisions d ON d.id=e.decision_id
-  WHERE ${included ? 'true' : 'false'} AND ${protocolReviewListedSql(`d.evidence->'protocolReview'`)}
+  WHERE ${included ? 'true' : 'false'} AND ${decisionProtocolReviewSql('d')} AND ${protocolReviewListedSql(`d.evidence->'protocolReview'`)}
 ), proute AS (
   SELECT pev.seq,pev.created_at,pev.decision_id,pev.review->>'kind' AS pkind,pev.review->>'interfaceId' AS interface_id,
     coalesce(rt->>'pathKey','') AS path_key,rt->'channels' AS channels,
@@ -108,33 +109,44 @@ const windowCte = `top AS (
  * protocol = 프로토콜 항목 포함(관리자만, 서버 값이라 SQL 문자열에 넣음).
  * 결과 CTE `state`: kind, item_key, notify_seq, notified_at, reason, unread + 화면 값 열(+ 프로토콜 항목 extra).
  */
-const stateCte = (protocol: boolean, jobs = false, trend = false) => `WITH RECURSIVE ${windowCte}, ${protocolCte(protocol)}, ${jobCte(jobs)}, ${trendCte(trend)}, ev AS (
+/**
+ * 범위 안 이벤트 → 항목 판단 재료 CTE(ev·x·r, top 다음). 결과 CTE `r`: seq, kind, created_at, decision_id, job_id, status, item_key,
+ * anomaly, final_signal, grade, risk_level, has_unrated.
+ * - 최종 판정의 이상 여부·이상 신호는 evidence를 풀지 않고 038 부분 색인 집합(decisionSignal.ts, (decided_at, id) 등호로 찾음)으로 정한다:
+ *   이상 = 이상 신호 집합(status<>unavailable ∧ evidence.anomalous=true), final_signal = yes / 미확인 집합이면 unknown / 그 밖 no.
+ * - evidence·payload(등급·위험도·단계 없는 근거)는 이상인 행(이상 신호 최종 판정, 중간 기록)만 푼다. 이상이 아닌 행의 그 값은 null·참이지만
+ *   쓰는 곳(통과 판단·위험도 상승·항목 등급·위험도)이 모두 이상인 행으로 거르므로 결과는 같다.
+ */
+export const NOTIFICATION_EVENTS_CTE = `ev AS (
   SELECT e.id AS seq,e.event_kind AS kind,e.created_at,d.id AS decision_id,coalesce(d.job_id,i.job_id) AS job_id,d.status::text AS status,
-    CASE WHEN e.event_kind='final' THEN d.evidence WHEN e.event_kind IN ('first_anomaly','evidence_added') THEN i.payload END AS snap
+    y.id IS NOT NULL AS final_yes,u.id IS NOT NULL AS final_unknown,
+    CASE WHEN e.event_kind='final' THEN y.evidence WHEN e.event_kind IN ('first_anomaly','evidence_added') THEN i.payload END AS snap
   FROM top JOIN run_decision_events e ON e.id>top.lo
   LEFT JOIN run_process_decisions d ON e.event_kind='final' AND d.id=e.decision_id
+  LEFT JOIN run_process_decisions y ON y.decided_at=d.decided_at AND y.id=d.id AND ${decisionSignalYesSql('y')}
+  LEFT JOIN run_process_decisions u ON u.decided_at=d.decided_at AND u.id=d.id AND ${decisionSignalUnknownSql('u')}
   LEFT JOIN run_decision_interims i ON e.event_kind<>'final' AND i.id=e.interim_id
   WHERE (e.event_kind='final' AND d.id IS NOT NULL) OR (e.event_kind<>'final' AND i.id IS NOT NULL)
 ), x AS (
   -- evidence·payload는 행마다 한 번만 풀어 최상위 키 3개만 꺼낸다(analysisReadModel fields와 같은 방식).
-  SELECT ev.seq,ev.kind,ev.created_at,ev.decision_id,ev.job_id,ev.status,f.anomalous,
+  SELECT ev.seq,ev.kind,ev.created_at,ev.decision_id,ev.job_id,ev.status,ev.final_yes,ev.final_unknown,
     CASE WHEN f."schemaVersion"='4'::jsonb AND jsonb_typeof(f.composite)='object' THEN f.composite END AS composite
   FROM ev CROSS JOIN LATERAL jsonb_to_record(coalesce(
     jsonb_path_query_first(ev.snap,'strict $ ? (@.type() == "object")','{}',true),'{}')) AS f(anomalous jsonb,"schemaVersion" jsonb,composite jsonb)
 ), r AS (
   SELECT x.seq,x.kind,x.created_at,x.decision_id,x.job_id,x.status,
     coalesce('job:'||x.job_id::text,'decision:'||x.decision_id::text) AS item_key,
-    CASE WHEN x.kind='final' THEN coalesce(x.status<>'unavailable' AND x.anomalous='true'::jsonb,false)
-      ELSE x.kind IN ('first_anomaly','evidence_added') END AS anomaly,
+    CASE WHEN x.kind='final' THEN x.final_yes ELSE x.kind IN ('first_anomaly','evidence_added') END AS anomaly,
     -- 최종 판정의 이상 신호(analysis-ui signal): yes 이상 / no 이상 신호 없음(complete ∧ anomalous=false) / unknown 정상 여부 미확인.
-    CASE WHEN x.kind<>'final' THEN NULL WHEN x.status<>'unavailable' AND x.anomalous='true'::jsonb THEN 'yes'
-      WHEN x.status='complete' AND x.anomalous='false'::jsonb THEN 'no' ELSE 'unknown' END AS final_signal,
+    CASE WHEN x.kind<>'final' THEN NULL WHEN x.final_yes THEN 'yes' WHEN x.final_unknown THEN 'unknown' ELSE 'no' END AS final_signal,
     CASE WHEN x.composite->>'grade' IN ('anomaly','anomaly_sign','normal','undetermined') THEN x.composite->>'grade' END AS grade,
     CASE WHEN ${RATED("x.composite->'risk'")} THEN x.composite->'risk'->>'level' END AS risk_level,
     (NOT ${RATED("x.composite->'risk'")} OR CASE WHEN jsonb_typeof(x.composite->'risk'->'unratedMethods')='array'
       THEN jsonb_array_length(x.composite->'risk'->'unratedMethods')>0 ELSE false END) AS has_unrated
   FROM x
-), q AS (
+)`;
+
+const stateCte = (protocol: boolean, jobs = false, trend = false) => `WITH RECURSIVE ${windowCte}, ${protocolCte(protocol)}, ${jobCte(jobs)}, ${trendCte(trend)}, ${NOTIFICATION_EVENTS_CTE}, q AS (
   SELECT r.*,CASE r.risk_level WHEN 'critical' THEN 3 WHEN 'warning' THEN 2 WHEN 'info' THEN 1 ELSE 0 END AS rank FROM r
 ), ok AS (
   SELECT q.*,(q.anomaly AND CASE $2::text WHEN 'interim' THEN true WHEN 'final_any' THEN q.kind='final' ELSE q.kind='final' AND q.status='complete' END

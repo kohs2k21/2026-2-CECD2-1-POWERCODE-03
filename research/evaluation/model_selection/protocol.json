@@ -1,0 +1,289 @@
+{
+  "version": "model-selection-protocol-v3",
+  "note": "No customer values here. Data paths and split dates are passed on the command line (--process, --transaction, --splits).",
+  "splitsFileExample": {
+    "note": "Fictitious dates; the real file lives outside Git and is passed with --splits",
+    "plans": {
+      "plan1": {
+        "role": "main",
+        "train": [
+          "2000-01-01",
+          "2000-01-02",
+          "2000-01-03"
+        ],
+        "tune": [
+          "2000-01-04"
+        ],
+        "eval": [
+          "2000-01-05",
+          "2000-01-06"
+        ],
+        "excluded": [
+          "2000-01-07"
+        ]
+      },
+      "plan2": {
+        "role": "sensitivity",
+        "train": [
+          "2000-01-01",
+          "2000-01-02"
+        ],
+        "tune": [
+          "2000-01-03"
+        ],
+        "eval": [
+          "2000-01-04",
+          "2000-01-05",
+          "2000-01-06"
+        ],
+        "excluded": []
+      }
+    }
+  },
+  "seeds": [
+    11,
+    23,
+    37,
+    41,
+    53
+  ],
+  "rowFrame": {
+    "inputSets": {
+      "A": {
+        "features": [
+          "total_count",
+          "success_count",
+          "error_count",
+          "retry_count",
+          "elapsed_ms",
+          "error_ratio"
+        ],
+        "centered": [
+          "total_count",
+          "success_count",
+          "error_count",
+          "retry_count",
+          "elapsed_ms",
+          "error_ratio"
+        ],
+        "centeredBy": "adapter_type",
+        "scaler": "RobustScaler"
+      },
+      "B": {
+        "base": "A",
+        "add": [
+          "elapsed_key_centered",
+          "predecessor_gap_ms",
+          "no_predecessor"
+        ],
+        "definitions": {
+          "elapsed_key_centered": "elapsed_ms - train median of (adapter_type, process_id); unseen key -> adapter median",
+          "predecessor_gap_ms": "START - END of the unique predecessor row (same transaction/hub/retry, process_id == depend_process_id); negative kept; 0 when no predecessor",
+          "no_predecessor": "1 when there is no depend id or no unique predecessor row, else 0"
+        },
+        "recomputeAfterInjection": true,
+        "excluded": {
+          "transaction_share": "whole-transaction END is after the row END almost always: not known at decision time"
+        },
+        "scaler": "RobustScaler"
+      }
+    },
+    "ruleQuantile": 0.99
+  },
+  "windowFrame": {
+    "lookbackMinutes": 30,
+    "sequenceChannels": [
+      "arrivals",
+      "completions",
+      "fail_rate",
+      "elapsed_p95"
+    ],
+    "minReferenceActiveBins": 60,
+    "minEvaluableKeys": 20,
+    "injectedWindowLabel": "tick t is an injected window when its window [t-W, t) overlaps the event interval [start_bin, end_bin] by at least one minute",
+    "coverage": "computed on the data BEFORE injection and reused unchanged after injection"
+  },
+  "injection": {
+    "ratioOfScorableKeyMinutes": 0.01,
+    "guardMinutes": 40,
+    "balance": "cell",
+    "balanceNote": "'cell' = same requested count per (type, level) cell = max(minEventsPerCell, ratio-based count / cells); cells that cannot be filled with the evaluable keys report the filled count",
+    "levels": [
+      "hard",
+      "medium",
+      "easy"
+    ],
+    "windowTypes": [
+      "sudden_spike_count",
+      "sudden_spike_count_elapsed",
+      "zero_drop",
+      "gradual_drift"
+    ],
+    "rowTypes": {
+      "feature_mismatch_row_elapsed": {
+        "sigma": {
+          "hard": 2.0,
+          "medium": 3.0,
+          "easy": 5.0
+        }
+      },
+      "feature_mismatch_row_count_loss": {
+        "loss": {
+          "hard": 0.05,
+          "medium": 0.2,
+          "easy": 0.5
+        }
+      }
+    },
+    "adbench": {
+      "modes": [
+        "local",
+        "global",
+        "cluster",
+        "dependency"
+      ],
+      "alpha": 5,
+      "percentage": 0.1,
+      "fitRows": 2000,
+      "claimModes": [
+        "dependency"
+      ],
+      "robustnessOnlyModes": [
+        "local",
+        "global",
+        "cluster"
+      ]
+    },
+    "crossGenerators": {
+      "window": [
+        "numalogic",
+        "local_benchmark"
+      ],
+      "row": [
+        "adbench",
+        "server_profile_p02_p04"
+      ]
+    },
+    "delayMinMultipleForClaims": 2.0,
+    "minEventsPerCell": 30,
+    "referenceCells": [
+      {
+        "type": "partial_drop",
+        "level": "half",
+        "note": "arrivals to half of the active training median"
+      },
+      {
+        "type": "feature_mismatch_window",
+        "level": "medium",
+        "variant": "fixed_value",
+        "note": "fail-rate step is a fixed size (sigma floor); events adding 0 failures after rounding are skipped and counted"
+      }
+    ],
+    "numalogicMagnitude": {
+      "default": "rescaled",
+      "options": [
+        "rescaled",
+        "native"
+      ]
+    },
+    "serverP02Variant": {
+      "default": "relaxed_parent",
+      "options": [
+        "relaxed_parent",
+        "server"
+      ]
+    }
+  },
+  "difficulty": {
+    "madScale": 1.4826,
+    "sigmaFloorLog": 0.05,
+    "sigmaFloorRatio": 0.01,
+    "sigmaSteps": {
+      "hard": 2.0,
+      "medium": 3.0,
+      "easy": 5.0
+    },
+    "zeroDropMinutes": {
+      "hard": 3,
+      "medium": 10,
+      "easy": 30
+    },
+    "countLoss": {
+      "hard": 0.05,
+      "medium": 0.2,
+      "easy": 0.5
+    },
+    "countMultiples": {
+      "hard": 1.5,
+      "medium": 2.0,
+      "easy": 5.0
+    },
+    "countMultipleBase": "median arrivals over active training minutes (arrivals >= 1) of the key; adapter_type when the key has < 30 active training minutes",
+    "partialDropMultiple": 0.5,
+    "sigmaReference": "training segment of the key (adapter_type fallback); elapsed and fail rate use sigma steps, count spikes use countMultiples"
+  },
+  "scoring": {
+    "units": [
+      "row",
+      "window",
+      "event"
+    ],
+    "alertRate": 0.01,
+    "budgetsPerDay": [
+      24,
+      48
+    ],
+    "groupingGapMinutes": 10,
+    "eventWindow": "[start, end + W]",
+    "parallelSplits": [
+      [
+        25,
+        75
+      ],
+      [
+        50,
+        50
+      ],
+      [
+        75,
+        25
+      ]
+    ],
+    "rq1MinDifference": 0.2,
+    "rq4RhoYes": 0.6,
+    "rq4RhoNo": 0.3,
+    "rq5Ratio": 0.8,
+    "budgetRule": {
+      "episodesPerDay": 24,
+      "maxAlertShare": 0.01,
+      "rule": "lower the threshold over distinct non-injected scores from strict to loose; stop just before episodes/day exceed the budget or the non-injected (key, minute) alert share exceeds maxAlertShare, whichever comes first; report stoppedBy",
+      "appliesTo": [
+        "models",
+        "rules",
+        "random baseline"
+      ],
+      "sensitivityEpisodesPerDay": [
+        48
+      ]
+    },
+    "thresholdSegment": "tune (evaluate.fit_thresholds); evaluation scores are only scored with fixed thresholds (evaluate.score_eval)",
+    "exclusion": {
+      "realFailureWindows": "(key, tick) whose window [t-W, t) touches >= 1 non-S row (N/F/P/Z/H); a row spans START minute..END minute (START only when END is missing); all rows before injection are used, previous day included",
+      "outOfScopeLabels": "external-data labels outside the target (e.g. pure security attacks) use the same mask",
+      "excludedFrom": [
+        "threshold search",
+        "non-injected alert count",
+        "PR-AUC",
+        "alert rates"
+      ],
+      "reported": [
+        "excludedUnits",
+        "excludedAlerts"
+      ]
+    }
+  },
+  "environments": {
+    "main": "worktree .venv (Python 3.11, pandas 3, numpy 2, scikit-learn 1.9.1, torch CPU, pyod)",
+    "generation": "separate venv (Python 3.11, pandas 2.2, numpy 1.26, scikit-learn 1.5, copulas, numalogic 0.13.2 --no-deps); files in/out only"
+  }
+}

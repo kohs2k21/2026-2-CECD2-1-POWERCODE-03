@@ -1,0 +1,7 @@
+runs/
+cache/
+*.parquet
+*.joblib
+*.npy
+splits*.json
+!protocol.json

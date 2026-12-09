@@ -1,0 +1,377 @@
+"""Window-series anomalies with Numalogic `AnomalyGenerator` (run in the generation-only environment, pandas 2).
+
+Source: numalogic 0.13.2 (numaproj/numalogic), `numalogic/synthetic/anomalies.py`, Apache License 2.0
+(http://www.apache.org/licenses/LICENSE-2.0). The library is called unchanged; nothing is copied from it.
+Its in-place block updates (`outlier_block += ...` on a pandas view) inject nothing under pandas 3 copy-on-write,
+so this script must run with pandas 2.x (checked at start).
+
+Command line (files only, so the main environment never imports numalogic):
+
+    python -m research.evaluation.model_selection.generators.numalogic_gen \
+        --bins <segment_bins.parquet> --reference-bins <train_bins.parquet> --plan <plan.parquet>         --out-target <target.parquet> --out-events <events.parquet>
+
+- bins: adapter, process, bin (UTC epoch minute), arrivals, completions, fail_rate, elapsed_p95 (normal series of the
+  segment the events are for; also the Numalogic scaler input)
+- reference-bins: same columns for the TRAINING segment; sigma and the active-minute median arrivals (count multiples)
+  come from here (key, else adapter_type; `scale_basis` records which; without it the segment itself is used)
+- size: count spikes = x1.5 / x2 / x5 of the median arrivals of active training minutes, partial drop = half of it,
+  elapsed / fail rate = +2 / 3 / 5 sigma
+- plan: event_id, adapter, process, start_bin, type, level, seed  (from `events.plan_events`)
+- target: event_id, bin, arrivals, completions, fail_rate, elapsed_p95 (NaN = channel not targeted)
+- events: event_id, adapter, process, start_bin, end_bin, type, level, generator, variant, kind, columns, sign,
+  magnitude, target_multiple, realized_multiple (block sum after / before, count types), count_median, scale_basis, native_sigma, target_sigma, scaled, direction_forced, seed, note
+- `--magnitude rescaled` (default): the Numalogic deviation keeps its shape and is rescaled to the planned sigma
+  distance of the level; `native`: Numalogic's own size is kept (`native_sigma` records it either way)
+- direction: when Numalogic moved a channel against the type's direction (e.g. completions up for a backlog) the sign is
+  flipped and `direction_forced` is set
+- events whose fail-rate target adds no failure once rounded to whole rows (or whose fail rate Numalogic left
+  unchanged) are not generated (counted as skipped, by reason)
+
+Variants: `original` = the Numalogic kind decides block position/shape. `fixed_value` = same, but the fail-rate step is
+a fixed size per level (sigma floor). `custom` = not in Numalogic (full stop, linear ramp).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .. import difficulty
+
+CHANNELS = ("arrivals", "completions", "fail_rate", "elapsed_p95")
+LOG_CHANNELS = frozenset({"arrivals", "completions", "elapsed_p95"})
+COUNT_CHANNELS = frozenset({"arrivals", "completions"})
+FLOOR = {"arrivals": difficulty.SIGMA_FLOOR, "completions": difficulty.SIGMA_FLOOR,
+         "elapsed_p95": difficulty.SIGMA_FLOOR, "fail_rate": difficulty.RATIO_FLOOR}
+# user type -> generator recipe (design table 3.2)
+TYPES = {
+    "sudden_spike_count": {"variant": "original", "kind": "global", "columns": ["arrivals"], "sign": "positive",
+                           "length": 10, "direction": {"arrivals": 1}},
+    "sudden_spike_count_elapsed": {"variant": "original", "kind": "collective", "columns": ["arrivals", "elapsed_p95"],
+                                   "sign": "positive", "length": 10, "direction": {"arrivals": 1, "elapsed_p95": 1}},
+    # fail-rate part: the fail-rate sigma sits on its floor for almost every key, so k x sigma is a fixed rate step per
+    # level ("fixed_value" variant, a reference cell, not a main result cell)
+    "feature_mismatch_window": {"variant": "fixed_value", "kind": "causal", "columns": ["completions", "fail_rate"],
+                                "sign": "positive", "length": 10, "direction": {"completions": -1, "fail_rate": 1}},
+    "partial_drop": {"variant": "original", "kind": "global", "columns": ["arrivals"], "sign": "negative", "length": 10,
+                     "direction": {"arrivals": -1}, "countMultiple": difficulty.PARTIAL_DROP_MULTIPLE},
+    "zero_drop": {"variant": "custom", "kind": "full_stop", "columns": ["arrivals"]},
+    "gradual_drift": {"variant": "custom", "kind": "linear_ramp", "columns": ["elapsed_p95"], "length": 60},
+}
+
+
+def _transform(channel: str, values: np.ndarray) -> np.ndarray:
+    return np.log1p(np.clip(values, 0, None)) if channel in LOG_CHANNELS else values
+
+
+def _inverse(channel: str, values: np.ndarray) -> np.ndarray:
+    out = np.expm1(values) if channel in LOG_CHANNELS else values
+    out = np.clip(out, 0, None)
+    if channel == "fail_rate":
+        out = np.clip(out, 0, 1)
+    if channel in COUNT_CHANNELS:
+        out = np.round(out)
+    return out
+
+
+def dense_series(bins: pd.DataFrame, adapter: str, process: str) -> pd.DataFrame:
+    """Per-minute series of one key over its first..last bin (missing minutes = 0 counts, NaN rate/elapsed)."""
+    group = bins[(bins["adapter"] == adapter) & (bins["process"] == process)].set_index("bin").sort_index()
+    span = range(int(group.index.min()), int(group.index.max()) + 1)
+    frame = group.reindex(span)[list(CHANNELS)]
+    frame[["arrivals", "completions"]] = frame[["arrivals", "completions"]].fillna(0)
+    frame.index = pd.date_range(pd.Timestamp(span[0] * 60, unit="s"), periods=len(span), freq="min")
+    frame.attrs["first_bin"] = span[0]
+    return frame
+
+
+def channel_scale(series: pd.DataFrame, channel: str) -> difficulty.Scale | None:
+    active = series[(series["arrivals"] > 0) | (series["completions"] > 0)]
+    values = active[channel].to_numpy(dtype="float64")
+    return difficulty.robust_scale(values, log=channel in LOG_CHANNELS, floor=FLOOR[channel])
+
+
+def reference_basis(reference_bins: pd.DataFrame | None, adapter: str, process: str) -> dict:
+    """Scales from the TRAINING bins: per channel robust scale and the median arrivals of active minutes, from the key
+    when it has >= MIN_VALUES_FOR_KEY active training minutes, else from its adapter_type pooled. `basis` records which."""
+    out = {"scales": {}, "countMedian": None, "basis": "none"}
+    if reference_bins is None or not len(reference_bins):
+        return out
+    active = reference_bins[(reference_bins["arrivals"] > 0) | (reference_bins["completions"] > 0)]
+    key = active[(active["adapter"] == adapter) & (active["process"] == process)]
+    if len(key) >= difficulty.MIN_VALUES_FOR_KEY:
+        source, out["basis"] = key, "key"
+    else:
+        source = active[active["adapter"] == adapter]
+        out["basis"] = "adapter" if len(source) else "none"
+    if not len(source):
+        return out
+    for channel in CHANNELS:
+        out["scales"][channel] = difficulty.robust_scale(source[channel].to_numpy(dtype="float64"),
+                                                         log=channel in LOG_CHANNELS, floor=FLOOR[channel])
+    out["countMedian"] = difficulty.active_count_median(source["arrivals"].to_numpy(dtype="float64"))
+    return out
+
+
+def _segment_basis(series: pd.DataFrame) -> dict:
+    """Fallback when no training bins are given (tests, quick checks): scales of the series itself."""
+    return {"scales": {channel: channel_scale(series, channel) for channel in CHANNELS},
+            "countMedian": difficulty.active_count_median(series["arrivals"].to_numpy(dtype="float64")), "basis": "segment"}
+
+
+def _filled(series: pd.DataFrame) -> pd.DataFrame:
+    """Inputs for the scaler: rate/elapsed gaps filled (fail_rate 0, elapsed carried forward/back)."""
+    out = series.copy()
+    out["fail_rate"] = out["fail_rate"].fillna(0.0)
+    out["elapsed_p95"] = out["elapsed_p95"].ffill().bfill().fillna(0.0)
+    return out
+
+
+def run_numalogic(reference: pd.DataFrame, target: pd.DataFrame, kind: str, columns: list[str], sign: str, start: int,
+                  length: int, seed: int) -> tuple[pd.DataFrame, np.ndarray]:
+    """Call AnomalyGenerator unchanged. Returns (output values, labelled mask). Block length is set through
+    anomaly_ratio; position via anomaly_start_idx (global/collective), a sliced target (contextual) or the seeded
+    global numpy RNG that DataFrame.sample uses (causal: start falls within the first gap range after `start`)."""
+    from numalogic.synthetic import AnomalyGenerator
+
+    if kind in ("global", "collective"):
+        part = target
+        offset = 0
+        ratio = (length - 0.5) / len(part)
+        kwargs = {"anomaly_start_idx": int(start)}
+    elif kind == "contextual":
+        offset = int(start)
+        part = target.iloc[offset:offset + length + 1]
+        ratio = (length - 0.5) / len(part)
+        kwargs = {}
+    elif kind == "causal":
+        offset = int(start)
+        span = len(columns) * length + 20 * (len(columns) - 1) + 21
+        part = target.iloc[offset:offset + span]
+        ratio = (length - 0.5) / len(part)
+        kwargs = {}
+    else:
+        raise ValueError(f"unsupported_kind:{kind}")
+    np.random.seed(seed)
+    generator = AnomalyGenerator(reference, anomaly_type=kind, anomaly_ratio=ratio, anomaly_sign=sign, random_seed=seed)
+    output = generator.inject_anomalies(part.copy(), cols=columns, **kwargs)
+    mask = np.zeros(len(target), dtype=bool)
+    mask[offset:offset + len(part)] = output["is_anomaly"].to_numpy() != 0
+    values = target.copy()
+    values.iloc[offset:offset + len(part)] = output[list(target.columns)].to_numpy()
+    return values, mask
+
+
+MAGNITUDES = ("rescaled", "native")
+
+
+def added_failures(series: pd.DataFrame, target: pd.DataFrame, mask: np.ndarray) -> int:
+    """Failures the fail-rate target adds over the block, in whole rows (completions after the event's own change)."""
+    if target["fail_rate"].iloc[np.flatnonzero(mask)].isna().all():
+        return -1
+    rows = np.flatnonzero(mask)
+    completions = target["completions"].to_numpy()[rows]
+    completions = np.where(np.isnan(completions), series["completions"].to_numpy()[rows], completions)
+    wanted = target["fail_rate"].to_numpy()[rows]
+    before = np.nan_to_num(series["fail_rate"].to_numpy()[rows])
+    has = ~np.isnan(wanted)
+    added = np.round(wanted[has] * completions[has]) - np.round(before[has] * completions[has])
+    return int(np.clip(added, 0, None).sum())
+
+
+def _count_factor(before: np.ndarray, step: np.ndarray, direction: int, target_mean: float) -> float:
+    """f >= 0 with mean(expm1(before + direction x step x f)) = target_mean (log1p space, clipped at 0), by bisection."""
+    def mean_at(f):
+        return float(np.mean(np.expm1(np.clip(before + direction * step * f, 0, None))))
+    low, high = 0.0, 1.0
+    for _ in range(60):  # grow until the target is bracketed (or the value stops moving, e.g. floor at 0)
+        if (mean_at(high) - target_mean) * direction >= 0:
+            break
+        low, high = high, high * 2
+    for _ in range(80):
+        middle = (low + high) / 2
+        if (mean_at(middle) - target_mean) * direction >= 0:
+            high = middle
+        else:
+            low = middle
+    return high
+
+
+COUNT_SPIKE_TYPES = frozenset({"sudden_spike_count", "sudden_spike_count_elapsed"})
+
+
+def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", basis: dict | None = None) -> tuple[dict, pd.DataFrame]:
+    """basis: `reference_basis` of the key (training values); None -> the series' own values (marked 'segment')."""
+    if magnitude not in MAGNITUDES:
+        raise ValueError("invalid_magnitude")
+    basis = basis if basis is not None else _segment_basis(series)
+    recipe = TYPES[plan["type"]]
+    first_bin = series.attrs["first_bin"]
+    start = int(plan["start_bin"]) - first_bin
+    level = plan["level"]
+    target_sigma = difficulty.SIGMA_STEPS.get(level)
+    multiple = recipe.get("countMultiple", difficulty.COUNT_MULTIPLES.get(level) if plan["type"] in COUNT_SPIKE_TYPES else None)
+    base = _filled(series)
+    event = {"event_id": plan["event_id"], "adapter": plan["adapter"], "process": plan["process"], "type": plan["type"],
+             "level": level, "generator": "numalogic" if recipe["variant"] == "original" else "custom",
+             "variant": recipe["variant"], "kind": recipe["kind"], "columns": ",".join(recipe["columns"]),
+             "sign": recipe.get("sign"), "magnitude": magnitude, "seed": int(plan["seed"]),
+             "target_multiple": multiple, "count_median": basis["countMedian"], "scale_basis": basis["basis"], "native_sigma": np.nan, "target_sigma": target_sigma,
+             "scaled": False, "direction_forced": False, "note": ""}
+    target = pd.DataFrame(np.nan, index=series.index, columns=list(CHANNELS))
+    if recipe["kind"] == "full_stop":
+        length = difficulty.ZERO_DROP_MINUTES[level]
+        mask = np.zeros(len(series), dtype=bool)
+        mask[start:start + length] = True
+        target.loc[mask, "arrivals"] = 0.0
+        event["target_sigma"] = np.nan
+        event["magnitude"] = "custom"
+    elif recipe["kind"] == "linear_ramp":
+        length = recipe["length"]
+        scale = basis["scales"].get("elapsed_p95")
+        mask = np.zeros(len(series), dtype=bool)
+        mask[start:start + length] = True
+        sigma = scale.sigma if scale is not None else 0.0
+        if scale is None:
+            event["note"] += "elapsed_p95:no_reference_scale;"
+        ramp = target_sigma * sigma * (np.arange(1, mask.sum() + 1) / length)
+        current = _transform("elapsed_p95", base["elapsed_p95"].to_numpy()[mask])
+        target.loc[mask, "elapsed_p95"] = _inverse("elapsed_p95", current + ramp)
+        event["scaled"] = True
+        event["magnitude"] = "custom"
+    else:
+        output, mask = run_numalogic(base, base, recipe["kind"], recipe["columns"], recipe["sign"], start,
+                                     recipe["length"], int(plan["seed"]))
+        if not mask.any():
+            event["note"] = "numalogic_injected_nothing"
+        natives = []
+        for channel in recipe["columns"]:
+            scale = basis["scales"].get(channel)
+            before = _transform(channel, base[channel].to_numpy()[mask])
+            after = _transform(channel, output[channel].to_numpy(dtype="float64")[mask])
+            delta = after - before
+            # causal labels several column blocks; each channel moves in its own block. Scaler round trips leave float
+            # noise on unmoved points, so "moved" needs a real step (1e-6 in log1p space is far below one count)
+            moved = np.abs(delta) > 1e-6
+            size = float(np.mean(np.abs(delta[moved]))) if moved.any() else 0.0
+            natives.append(size / scale.sigma if scale else np.nan)
+            if size == 0 or scale is None:
+                event["note"] += f"{channel}:no_deviation;"
+                continue
+            direction = recipe["direction"][channel]
+            if np.any(np.sign(delta[moved]) != direction):
+                event["direction_forced"] = True
+            if magnitude != "rescaled":
+                factor = 1.0
+            elif channel == "arrivals" and multiple is not None:
+                if not basis["countMedian"]:
+                    event["note"] += "arrivals:no_count_median;"
+                    continue
+                # counts: the moved minutes' MEAN reaches multiple x the active training median (arithmetic, so a
+                # Numalogic shape that moves some minutes far more than others does not overshoot the multiple)
+                factor = _count_factor(before[moved], np.abs(delta[moved]), direction, multiple * basis["countMedian"])
+            else:
+                factor = target_sigma * scale.sigma / size
+            shifted = before + direction * np.abs(delta) * factor
+            column = np.full(mask.sum(), np.nan)
+            column[moved] = _inverse(channel, shifted[moved])
+            target.loc[mask, channel] = column
+        event["native_sigma"] = float(np.nanmean(natives)) if natives else np.nan
+        event["scaled"] = magnitude == "rescaled"
+        if "fail_rate" in recipe["columns"]:
+            event["added_failures"] = added_failures(series, target, mask)
+    if "arrivals" in recipe["columns"] and mask.any():
+        planned = target["arrivals"].to_numpy()[mask]
+        before_counts = series["arrivals"].to_numpy(dtype="float64")[mask]
+        after_counts = np.where(np.isnan(planned), before_counts, planned)
+        event["realized_multiple"] = float(after_counts.sum() / before_counts.sum()) if before_counts.sum() else np.nan
+    changed = False
+    for channel in CHANNELS:
+        planned = target[channel].to_numpy()[mask]
+        current = base[channel].to_numpy(dtype="float64")[mask]
+        has = ~np.isnan(planned)
+        changed |= bool(has.any() and not np.allclose(planned[has], current[has]))
+    event["changed"] = changed
+    labelled = np.flatnonzero(mask)
+    event["start_bin"] = int(first_bin + labelled[0]) if len(labelled) else int(plan["start_bin"])
+    event["end_bin"] = int(first_bin + labelled[-1]) if len(labelled) else int(plan["start_bin"])
+    rows = target[mask].copy()
+    rows.insert(0, "bin", first_bin + np.flatnonzero(mask))
+    rows.insert(0, "event_id", plan["event_id"])
+    return event, rows.reset_index(drop=True)
+
+
+def generate(bins: pd.DataFrame, plan: pd.DataFrame, magnitude: str = "rescaled",
+             reference_bins: pd.DataFrame | None = None, *, allow_segment_reference: bool = False
+             ) -> tuple[pd.DataFrame, pd.DataFrame, list[dict]]:
+    """bins: segment the events go into; reference_bins: TRAINING bins for sigma and count medians (required; the
+    segment itself is accepted only with allow_segment_reference=True, for wiring checks and tests).
+    Returns (events, targets, skipped). Skipped (not generated): no training reference for the key or its adapter,
+    nothing changed, fail rate not moved or rounding to 0 failures."""
+    if reference_bins is None and not allow_segment_reference:
+        raise ValueError("reference_bins_required")
+    events, targets, skipped, cache, bases = [], [], [], {}, {}
+    for item in plan.to_dict("records"):
+        key = (item["adapter"], item["process"])
+        if key not in cache:
+            cache[key] = dense_series(bins, *key)
+            bases[key] = reference_basis(reference_bins, *key) if reference_bins is not None else None
+        if bases[key] is not None and bases[key]["basis"] == "none":
+            skipped.append({"event_id": item["event_id"], "type": item["type"], "level": item["level"],
+                            "reason": "no_training_reference"})
+            continue
+        event, rows = make_event(cache[key], item, magnitude, bases[key])
+        if not event["changed"]:
+            skipped.append({"event_id": event["event_id"], "type": event["type"], "level": event["level"],
+                            "reason": "no_change"})
+            continue
+        added = event.get("added_failures")
+        if added is not None and added <= 0:  # -1: Numalogic left the fail rate unchanged; 0: rounds to no failure
+            skipped.append({"event_id": event["event_id"], "type": event["type"], "level": event["level"],
+                            "reason": "fail_rate_not_moved" if added < 0 else "fail_rate_rounds_to_zero_failures"})
+            continue
+        events.append(event)
+        targets.append(rows)
+    empty = pd.DataFrame(columns=["event_id", "bin", *CHANNELS])
+    return pd.DataFrame(events), pd.concat(targets, ignore_index=True) if targets else empty, skipped
+
+
+def check_environment() -> dict:
+    major = int(pd.__version__.split(".")[0])
+    if major >= 3:
+        raise RuntimeError("numalogic injection needs pandas 2.x (copy-on-write in pandas 3 drops the in-place update)")
+    return {"pandas": pd.__version__, "numpy": np.__version__}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Numalogic window anomalies")
+    parser.add_argument("--bins", type=Path, required=True)
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--out-target", type=Path, required=True)
+    parser.add_argument("--out-events", type=Path, required=True)
+    parser.add_argument("--magnitude", choices=MAGNITUDES, default="rescaled")
+    parser.add_argument("--reference-bins", type=Path, help="training bins (sigma and count medians come from here)")
+    parser.add_argument("--allow-segment-reference", action="store_true",
+                        help="wiring checks only: without --reference-bins use the segment itself as the reference")
+    args = parser.parse_args()
+    environment = check_environment()
+    reference = pd.read_parquet(args.reference_bins) if args.reference_bins else None
+    if reference is None and not args.allow_segment_reference:
+        parser.error("--reference-bins is required (the evaluation segment must not be the reference)")
+    events, targets, skipped = generate(pd.read_parquet(args.bins), pd.read_parquet(args.plan), args.magnitude, reference,
+                                        allow_segment_reference=args.allow_segment_reference)
+    args.out_target.parent.mkdir(parents=True, exist_ok=True)
+    targets.to_parquet(args.out_target, index=False)
+    events.to_parquet(args.out_events, index=False)
+    print(json.dumps({"environment": environment, "magnitude": args.magnitude, "events": len(events),
+                      "targetRows": len(targets), "skipped": len(skipped),
+                      "skippedByCell": pd.DataFrame(skipped).groupby(["type", "level", "reason"]).size().rename("n").reset_index()
+                      .to_dict("records") if skipped else [],
+                      "nothingInjected": int((events["note"].str.contains("injected_nothing")).sum()) if len(events) else 0}))
+
+
+if __name__ == "__main__":
+    main()

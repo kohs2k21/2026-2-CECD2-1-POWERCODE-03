@@ -621,9 +621,9 @@ def test_rq5_can_answer_yes_on_not_claimed_robustness_cells():
     types = ("adbench_local", "adbench_global", "adbench_cluster", "adbench_dependency")  # generator types
     settings = [models.setting_id(s) for s in models.IF_SETTINGS[:2]]
     for model, setting_list in (("iforest", settings), ("row_rule", ["default"])):
-        for setting in setting_list:
-            cid = f"{model}-{setting}"
-            configs.append({"id": cid, "frame": "row", "input": "B", "model": model, "setting": setting, "seed": 11,
+        for setting, seed in ((s, seed) for s in setting_list for seed in (11, 23, 37)):
+            cid = f"{model}-{setting}-{seed}"
+            configs.append({"id": cid, "frame": "row", "input": "B", "model": model, "setting": setting, "seed": seed,
                             "baseline": model == "row_rule"})
             for t in types:
                 hit = model == "iforest" and setting == settings[1]
@@ -972,6 +972,7 @@ def test_recommend_margin_live_seed_mean_and_alert_cap():
     out = aggregate.recommend(loud, rules, "row")
     candidate = next(c for c in out["candidates"] if c["model"] == "iforest")
     assert out["recommended"] is None and candidate["excludedBecause"] == ["eval_alerts_over_cap"]
+    assert out["status"] == "none_over_alert_budget"
 
 
 def test_easy_cells_flag_cells_the_rule_already_catches():
@@ -1039,10 +1040,11 @@ def _small_protocol(per_cell=5):
     return protocol
 
 
-@pytest.mark.skipif(not GEN_PYTHON.exists(), reason="generation env not set up")
 def test_rq5_window_leaves_out_reference_cells_of_a_real_injection(tmp_path):
     """Real injection (fixture data + generation env): the partial-drop reference cell keeps variant 'reference' and
     claim = false in the event table, so RQ5's window types never contain it."""
+    if not GEN_PYTHON.exists():  # shown with -rs: the real-injection check did NOT run
+        pytest.skip(f"generation env python missing ({GEN_PYTHON}): real-injection RQ5 check not run")
     base = _fixture_base(days=3)
     cells = [injection.Cell("numalogic", "partial_drop", "half", variant="reference"),
              injection.Cell("numalogic", "gradual_drift", "medium"),
@@ -1057,11 +1059,14 @@ def test_rq5_window_leaves_out_reference_cells_of_a_real_injection(tmp_path):
     settings = [models.setting_id(s) for s in models.IF_SETTINGS[:2]]
     configs = [{"id": f"t-{s}", "frame": "window", "input": "W", "model": "trend_iforest", "setting": s, "seed": 11,
                 "baseline": False} for s in settings]
+    # the reference events are MISSED, every other event caught: a held-out recall of 1.0 shows they were left out
     records = [{**row, "segment": segment, "config": c["id"],
-                **{f"detected_{p}{b}": True for p in ("budget", "evalBudget") for b in (6, 12, 18, 24, 36, 48)}}
+                **{f"detected_{p}{b}": row["type"] != "partial_drop" for p in ("budget", "evalBudget")
+                   for b in (6, 12, 18, 24, 36, 48)}}
                for c in configs for segment in ("tune", "eval") for row in run_eval.event_table(events).to_dict("records")]
     window = pd.DataFrame(aggregate.rq5_tables(_results(records, configs), _paths.load_protocol()["rqRules"])["window"])
-    assert "partial_drop" not in set(window["heldOut"]) and {"gradual_drift", "feature_mismatch"} <= set(window["heldOut"])
+    assert set(window["heldOut"]) == {"gradual_drift", "feature_mismatch"}
+    assert (window["recallLeaveOut"] == 1.0).all() and (window["recallAllTypes"] == 1.0).all()
 
 
 def test_cell_states_by_hand():
@@ -1136,9 +1141,12 @@ def test_scores_are_float32_values():
 def test_combine_answers():
     assert aggregate.combine_answers("yes", "yes") == "yes"
     assert aggregate.combine_answers("no", "no") == "no"
-    assert aggregate.combine_answers("yes", "no") == "partial"
-    assert aggregate.combine_answers("no", "partial") == "partial"
+    assert aggregate.combine_answers("yes", "no") == "partial_budget_disagreement"
+    assert aggregate.combine_answers("no", "partial") == "partial_budget_disagreement"
+    assert aggregate.combine_answers("partial", "partial") == "partial"  # an RQ's own partial stays as it is
     assert aggregate.combine_answers("cannot_judge", "yes") == "cannot_judge"
+    assert aggregate.combine_answers("yes", "cannot_judge") == "yes"  # no reference answer: the main answer stands
+    assert aggregate.combine_answers("no", None) == "no"
 
 
 def test_rq1_and_rq2_turn_partial_when_the_evaluation_budget_disagrees(tmp_path):
@@ -1152,11 +1160,15 @@ def test_rq1_and_rq2_turn_partial_when_the_evaluation_budget_disagrees(tmp_path)
     for b in (6, 12, 18, 24, 36, 48):
         results["configs"].loc[rows, f"threshold_evalBudget{b}"] = 2.0
     one = aggregate.rq1(results, rules)
-    assert one["answerTuneThreshold"] == "yes" and one["evalBudget"]["answer"] == "partial" and one["answer"] == "partial"
+    assert one["answerTuneThreshold"] == "yes" and one["evalBudget"]["answer"] == "partial"
+    assert one["answer"] == "partial_budget_disagreement"
     assert one["evalAlertsPerDay"]["row"] == 20.0
     two = aggregate.rq2(results, rules)
     assert two["main"]["answerTuneThreshold"] == "yes" and two["main"]["evalBudget"]["answer"] == "no"
-    assert two["answer"] == "partial"
+    assert two["answer"] == "partial_budget_disagreement"
+    summary = aggregate.report_summary({"rq1": one, "rq2": two})
+    assert summary["rq1"] == {"answer": "partial_budget_disagreement", "tuneThreshold": "yes", "evalBudget": "partial"}
+    assert summary["rq2"] == {"answer": "partial_budget_disagreement", "tuneThreshold": "yes", "evalBudget": "no"}
 
 
 def test_rq2_all_cells_uses_the_same_cells_for_both_frames(tmp_path):
@@ -1187,3 +1199,95 @@ def test_report_bundle_is_saved_whole(tmp_path, capsys):
     run_eval.main(["--bundle", "rq2", "--plan", "fx", "--runs", str(tmp_path)])
     saved = json.loads((tmp_path / "report" / "fx" / "rq2.json").read_text(encoding="utf-8"))
     assert saved == {"status": "no_results"} and "rq2.json" in capsys.readouterr().out
+    # with results: one row and one window configuration on fixture data
+    base = _fixture_base(days=3)
+    source, protocol = run_eval.UnitSource(base), _paths.load_protocol()
+    for frame, kind, name in (("row", "B", "row_rule"), ("window", "W", "robust_z")):
+        adapter = models.REGISTRY[name]
+        config = run_eval.Config(frame, "fx", frame, kind, name, models.setting_id(adapter.settings[0]), 11)
+        run_eval.run_config(config, adapter, adapter.settings[0], source, {}, protocol, tmp_path / frame / "fx",
+                            threads=1, prov={})
+    run_eval.main(["--bundle", "rq2", "--plan", "fx", "--runs", str(tmp_path)])
+    saved = json.loads((tmp_path / "report" / "fx" / "rq2.json").read_text(encoding="utf-8"))
+    assert {"rq1", "rq2", "rq5", "recommendation", "cost"} <= set(saved)
+    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert printed["report"].endswith("rq2.json") and set(printed["rq1"]) == {"answer", "tuneThreshold", "evalBudget"}
+
+
+# ---------------------------------------------------------------- 4th review
+
+
+def test_no_usable_threshold_means_no_alert_on_evaluation_days(tmp_path, monkeypatch):
+    """A tie at the top (every unit the same float32 score): the 'nothing alerts' threshold is the next float64 above
+    it. Counting evaluation alerts and detecting events must both find nothing."""
+    scores = np.full(500, 0.7, dtype=np.float32)
+    units = pd.DataFrame({"adapter": "a", "process": "p", "tick": np.arange(500), "score": scores, "injected": False,
+                          "excluded": False})
+    found = metrics.thresholds_for_budgets(units, [24], 1.0, max_alert_share=0.01)[24]
+    assert found["threshold"] > float(np.float32(0.7)) and np.float32(found["threshold"]) == np.float32(0.7)
+    assert metrics.count_non_injected_episodes(units, found["threshold"]) == 0 and not len(metrics.alerts_at(units, found["threshold"]))
+    ticks = pd.DataFrame({"event_id": "e", "tick": [3, 4], "score": np.float32(0.7), "excluded": False})
+    events = pd.DataFrame({"event_id": ["e"], "start_bin": [2]})
+    assert not run_eval.detect(events, ticks, found["threshold"])["detected"].any()
+    # the whole configuration: constant scores -> no usable threshold -> 0 evaluation alerts at every budget
+    base = _fixture_base(days=3)
+    monkeypatch.setattr(run_eval, "score_units", lambda adapter, model, units, chunk=0: np.full(len(units.X), 0.7, np.float32))
+    adapter = models.REGISTRY["robust_z"]
+    config = run_eval.Config("window", "fx", "window", "W", "robust_z", models.setting_id(adapter.settings[0]), 11)
+    result = run_eval.run_config(config, adapter, adapter.settings[0], run_eval.UnitSource(base), {},
+                                 _paths.load_protocol(), tmp_path, threads=1, prov={})
+    assert result["thresholds"]["budgets"]["budget24"]["noUsableThreshold"]
+    for name, observed in result["evalClean"]["observed"].items():
+        if name.startswith("budget"):
+            assert observed["episodesPerDay"] == 0 and observed["alertShareNonInjected"] == 0
+
+
+def test_speed_measured_alone_replaces_only_its_configurations(tmp_path):
+    configs = pd.DataFrame([{"id": "a", "frame": "row", "input": "B", "model": "iforest", "setting": "s", "p50Ms": 1.0,
+                             "p95Ms": 2.0, "p95UsPerUnit": 2.0},
+                            {"id": "b", "frame": "row", "input": "B", "model": "ecod", "setting": "default", "p50Ms": 3.0,
+                             "p95Ms": 4.0, "p95UsPerUnit": 4.0}])
+    (tmp_path / "x.json").write_text(json.dumps({"config": {"frame": "row", "input": "B", "model": "iforest", "setting": "s"},
+                                                 "perBatch1000": {"p50Ms": 0.5, "p95Ms": 0.9, "p95UsPerUnit": 0.9}}),
+                                     encoding="utf-8")
+    out = aggregate.apply_speed({"configs": configs}, tmp_path)["configs"].set_index("id")
+    assert out.loc["a", "p95UsPerUnit"] == 0.9 and out.loc["a", "speedSource"] == "measured_alone"
+    assert out.loc["b", "p95UsPerUnit"] == 4.0 and out.loc["b", "speedSource"] == "main_run"
+    table = aggregate.speed_table({"configs": out.reset_index()}).set_index("model")
+    assert table.loc["ecod", "p95UsPerUnit"] == 4.0 and table.loc["ecod", "speedSource"] == "main_run"
+
+
+def _rq5_rule_results(rule_hit, dead_rule_seeds=(), rule_seeds=(11, 23, 37)):
+    """Row RQ5 on ADBench types: iforest's second setting catches everything; the rule catches `rule_hit(i)`."""
+    types = ("adbench_local", "adbench_global", "adbench_cluster", "adbench_dependency")
+    settings = [models.setting_id(s) for s in models.IF_SETTINGS[:2]]
+    configs, records = [], []
+    for model, setting_list, seeds in (("iforest", settings, (11, 23, 37)), ("row_rule", ["default"], rule_seeds)):
+        for setting, seed in ((s, seed) for s in setting_list for seed in seeds):
+            cid = f"{model}-{setting}-{seed}"
+            configs.append({"id": cid, "frame": "row", "input": "B", "model": model, "setting": setting, "seed": seed,
+                            "baseline": model == "row_rule",
+                            "noUsable_budget24": model == "row_rule" and seed in dead_rule_seeds,
+                            "noUsable_evalBudget24": model == "row_rule" and seed in dead_rule_seeds})
+            for t in types:
+                for seg in ("tune", "eval"):
+                    hit = (lambda i: setting == settings[1]) if model == "iforest" else rule_hit
+                    records += [_event(seg, cid, f"adbench/{t}/single/B/moving_only", "adbench",
+                                       injection.DESIGN_TYPES.get(t, t), "single", hit(i), i,
+                                       claim=t == "adbench_dependency", cell_input="B") for i in range(5)]
+    results = _results(records, configs)
+    for column in ("noUsable_budget24", "noUsable_evalBudget24"):
+        results["configs"][column] = [c[column] for c in configs]
+    out = pd.DataFrame(aggregate.rq5_tables(results, _paths.load_protocol()["rqRules"])["row"])
+    return out[out["model"] == "iforest"]
+
+
+def test_rq5_rule_must_be_a_live_comparison():
+    # rule recall 0 with live thresholds: compared as it is -> yes
+    assert (_rq5_rule_results(lambda i: False)["verdict"] == "yes").all()
+    # the rule's threshold is dead on 1 of 3 seeds: fewer than 3 live seeds -> nothing to beat
+    dead = _rq5_rule_results(lambda i: False, dead_rule_seeds=(11,))
+    assert (dead["verdict"] == "cannot_judge").all() and (dead["ratioOnly"] == "yes").all()
+    # no rule result at all -> nothing to beat
+    missing = _rq5_rule_results(lambda i: False, rule_seeds=())
+    assert (missing["verdict"] == "cannot_judge").all()

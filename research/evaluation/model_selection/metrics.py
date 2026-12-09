@@ -89,9 +89,15 @@ def f1_at_threshold(labels: Sequence[int], scores: Sequence[float], threshold: f
 
 # ---------- grouped alerts and budgets ----------
 
+def at_or_above(scores, threshold: float) -> np.ndarray:
+    """score >= threshold compared in float64. Scores are float32 values, but the "nothing alerts" threshold is the next
+    float64 above the top score (not a float32 value): a float32 comparison would round it down onto the top score."""
+    return np.asarray(scores, dtype="float64") >= float(threshold)
+
+
 def alerts_at(units: pd.DataFrame, threshold: float) -> pd.DataFrame:
-    """units: columns adapter, process, tick, score[, injected]. Rows with score >= threshold."""
-    return units[units["score"].to_numpy() >= threshold]
+    """units: columns adapter, process, tick, score[, injected]. Rows with score >= threshold (float64 comparison)."""
+    return units[at_or_above(units["score"].to_numpy(), threshold)]
 
 
 def count_non_injected_episodes(units: pd.DataFrame, threshold: float, exclude: Sequence[bool] | None = None) -> int:

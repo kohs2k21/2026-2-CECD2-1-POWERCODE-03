@@ -17,7 +17,7 @@ from typing import Callable, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from . import _paths, models
+from . import _paths, metrics, models
 
 MAIN = "budget24"
 SENSITIVITY = "budget48"
@@ -28,12 +28,18 @@ CELL_COLUMNS = ["generator", "design_type", "level", "cell_input", "variant"]
 REFERENCE = "evalBudget24"  # rqRules.evalBudget: thresholds re-fitted on evaluation clean units (reference value only)
 
 
+BUDGET_DISAGREEMENT = "partial_budget_disagreement"
+
+
 def combine_answers(main: str | None, reference: str | None) -> str | None:
-    """rqRules.evalBudget: an RQ answer is 'yes' / 'no' only when the tuning-threshold answer and the evaluation-budget
-    reference agree; when they differ it is 'partial'. No main answer -> the main answer as it is (no data)."""
-    if main in (None, "cannot_judge") or reference in (None, "cannot_judge"):
-        return main if main is not None else "cannot_judge"
-    return main if main == reference else "partial"
+    """rqRules.evalBudget: an RQ answer stands only when the tuning-threshold answer and the evaluation-budget reference
+    agree; when they differ it is `partial_budget_disagreement` (kept apart from an RQ's own 'partial'). No main answer
+    -> cannot_judge; no reference answer -> the main answer as it is."""
+    if main in (None, "cannot_judge"):
+        return "cannot_judge"
+    if reference in (None, "cannot_judge"):
+        return main
+    return main if main == reference else BUDGET_DISAGREEMENT
 
 
 # ---------------------------------------------------------------- loading
@@ -347,7 +353,7 @@ def parallel_detection(events: pd.DataFrame, row_ticks: pd.DataFrame, window_tic
                        row_threshold: float, window_threshold: float) -> pd.DataFrame:
     """Per event: detected by either frame (row alert OR window alert inside [start + 1, end + W]); delay = earliest."""
     def first(ticks, threshold):
-        hit = ticks[ticks["score"] >= threshold]
+        hit = ticks[metrics.at_or_above(ticks["score"].to_numpy(), threshold)]
         return hit.groupby("event_id")["tick"].min()
 
     row_first, window_first = first(row_ticks, row_threshold), first(window_ticks, window_threshold)
@@ -520,19 +526,36 @@ def rq5(results: dict, rules: Mapping, *, frame: str, kind: str, groups: Mapping
                 return "n/a"
             if loo is None or full is None:
                 return "no_data"
-            return "yes" if loo >= ratio * full and loo > (rule if rule is not None else -1.0) else "no"
+            if rule is None:  # no rule result or the rule's threshold is dead: nothing to beat (as in recommend)
+                return "cannot_judge"
+            return "yes" if loo >= ratio * full and loo > rule else "no"
 
+        # the one-line rule counts only over its seeds with a usable threshold, and only with >= minLiveSeeds of them
+        rule_recall = {}
+        for threshold in (MAIN, REFERENCE):
+            rule_chosen = chosen_all[(chosen_all["frame"] == frame) & (chosen_all["input"] == kind)
+                                     & (chosen_all["model"] == rule_model)]
+            live = live_baselines(results, rule_chosen, frame, kind, rules["recommendation"]["minLiveSeeds"], threshold)
+            if rule_model not in live:
+                rule_recall[threshold] = None
+                continue
+            subset = {**results, "configs": results["configs"][results["configs"]["id"].isin(live[rule_model])]}
+            rule_recall[threshold] = recall(cell_table(subset, rule_chosen, threshold=threshold, pairs=held_pairs,
+                                                       **selection), rule_model)
         own = tables[("out", MAIN)]
         for model in own[(own["frame"] == frame) & (own["input"] == kind)]["model"].unique():
             adapter = models.REGISTRY.get(model)
             values = {threshold: (recall(tables[("out", threshold)], model), recall(tables[("all", threshold)], model),
-                                  recall(tables[("all", threshold)], rule_model)) for threshold in (MAIN, REFERENCE)}
+                                  rule_recall[threshold]) for threshold in (MAIN, REFERENCE)}
             main, reference = verdict_of(adapter, *values[MAIN]), verdict_of(adapter, *values[REFERENCE])
-            verdict = main if main in ("n/a", "no_data") or reference in ("n/a", "no_data") else combine_answers(main, reference)
+            verdict = (main if main in ("n/a", "no_data", "cannot_judge") or reference in ("n/a", "no_data")
+                       else combine_answers(main, reference))
             records.append({"frame": frame, "input": kind, "heldOut": held_out,
                             "generators": ",".join(sorted({g for g, _ in held_pairs})), "model": model,
                             "recallLeaveOut": values[MAIN][0], "recallAllTypes": values[MAIN][1], "ruleRecall": values[MAIN][2],
                             "verdictTuneThreshold": main,
+                            "ratioOnly": ("yes" if values[MAIN][0] >= ratio * values[MAIN][1] else "no")
+                            if main == "cannot_judge" else None,
                             "evalBudget": {"recallLeaveOut": values[REFERENCE][0], "recallAllTypes": values[REFERENCE][1],
                                            "ruleRecall": values[REFERENCE][2], "verdict": reference},
                             "verdict": verdict})
@@ -688,7 +711,11 @@ def speed_table(results: dict) -> pd.DataFrame:
     per unit, peak memory."""
     configs = results["configs"]
     columns = [c for c in ("fitSec", "p50Ms", "p95Ms", "p95UsPerUnit", "peakMiB") if c in configs]
-    return configs.groupby(["frame", "input", "model", "setting"])[columns].mean().reset_index()
+    table = configs.groupby(["frame", "input", "model", "setting"])[columns].mean().reset_index()
+    if "speedSource" in configs:
+        table = table.join(configs.groupby(["frame", "input", "model", "setting"])["speedSource"].first(),
+                           on=["frame", "input", "model", "setting"])
+    return table
 
 
 def discarded_vectors(cache: Path | None) -> pd.DataFrame:
@@ -820,8 +847,13 @@ def recommend(results: dict, rules: Mapping, frame: str) -> dict:
     eligible = [c for c in candidates if not c["excludedBecause"] and c["beatsBaseline"] is True]
     eligible.sort(key=lambda c: (-c["lowestTypeRecall"], -(c["prAuc"] if c["prAuc"] is not None else -1),
                                  c["evalAlertsPerDay"] if c["evalAlertsPerDay"] is not None else np.inf, c["order"]))
-    return {**out, "recommended": eligible[0]["model"] if eligible else None,
-            "status": "ok" if eligible else "none_baseline_is_not_beaten"}
+    if eligible:
+        status = "ok"
+    elif any(c["beatsBaseline"] is True and c["excludedBecause"] == ["eval_alerts_over_cap"] for c in candidates):
+        status = "none_over_alert_budget"  # a candidate beat the baselines but alerts too much on evaluation days
+    else:
+        status = "none_baseline_is_not_beaten"
+    return {**out, "recommended": eligible[0]["model"] if eligible else None, "status": status}
 
 
 def apply_speed(results: dict, speed_dir: Path | None) -> dict:
@@ -836,18 +868,29 @@ def apply_speed(results: dict, speed_dir: Path | None) -> dict:
         config, timing = item["config"], item["perBatch1000"]
         records.append({k: config[k] for k in ("frame", "input", "model", "setting")} |
                        {k: timing.get(k) for k in ("p50Ms", "p95Ms", "p95UsPerUnit")})
-    speeds = pd.DataFrame(records).groupby(["frame", "input", "model", "setting"]).mean().reset_index()
-    configs = results["configs"].drop(columns=["p50Ms", "p95Ms", "p95UsPerUnit"], errors="ignore").merge(
-        speeds, on=["frame", "input", "model", "setting"], how="left")
-    return {**results, "configs": configs, "speedSource": "measured alone"}
+    keys = ["frame", "input", "model", "setting"]
+    columns = ["p50Ms", "p95Ms", "p95UsPerUnit"]
+    speeds = pd.DataFrame(records).groupby(keys)[columns].mean().reset_index()
+    configs = results["configs"].merge(speeds.rename(columns={c: f"{c}_alone" for c in columns}), on=keys, how="left")
+    alone = configs["p95UsPerUnit_alone"].notna()
+    for column in columns:  # only configurations measured alone change; the others keep the main-run values
+        if column not in configs:
+            configs[column] = np.nan
+        configs[column] = configs[column].where(~alone, configs[f"{column}_alone"])
+    configs["speedSource"] = np.where(alone, "measured_alone", "main_run")
+    return {**results, "configs": configs.drop(columns=[f"{c}_alone" for c in columns])}
 
 
 def report_summary(report: Mapping) -> dict:
     """Short terminal summary of a bundle report (answers only)."""
     out = {}
     for key in ("rq1", "rq2", "rq1InputA"):
-        if isinstance(report.get(key), Mapping):
-            out[key] = report[key].get("answer")
+        item = report.get(key)
+        if isinstance(item, Mapping):
+            main = item.get("answerTuneThreshold", item.get("main", {}).get("answerTuneThreshold")
+                            if isinstance(item.get("main"), Mapping) else None)
+            reference = (item.get("evalBudget") or (item.get("main") or {}).get("evalBudget") or {}).get("answer")
+            out[key] = {"answer": item.get("answer"), "tuneThreshold": main, "evalBudget": reference}
     if isinstance(report.get("recommendation"), Mapping):
         out["recommended"] = {f: r.get("recommended") for f, r in report["recommendation"].items()}
     for key in ("window", "row"):

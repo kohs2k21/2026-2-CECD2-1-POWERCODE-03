@@ -63,7 +63,7 @@ def score_eval(eval_units: pd.DataFrame, thresholds: Mapping, events: pd.DataFra
            "eventsTouchingExcluded": int(touching.sum()) if touching is not None else None}
     for name in ("budget", "rate"):
         threshold = float(thresholds[name])
-        alerting = scores >= threshold
+        alerting = metrics.at_or_above(scores, threshold)
         result = {"threshold": threshold,
                   "recall": metrics.recall_at_threshold(labels.astype(int), scores, threshold),
                   "alertShareNonInjected": float(alerting[~labels].mean()) if (~labels).any() else None,

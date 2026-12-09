@@ -349,7 +349,7 @@ def event_ticks(events: pd.DataFrame, units: pd.DataFrame, lookback: int) -> pd.
 
 def detect(events: pd.DataFrame, ticks: pd.DataFrame, threshold: float) -> pd.DataFrame:
     """detected / delay per event at a threshold, from `event_ticks`. Delay = first alerting tick - start."""
-    alerting = ticks[ticks["score"].to_numpy(dtype="float64") >= threshold]
+    alerting = ticks[metrics.at_or_above(ticks["score"].to_numpy(), threshold)]
     first = alerting.groupby("event_id")["tick"].min()
     touching = ticks.groupby("event_id")["excluded"].max() if len(ticks) else pd.Series(dtype=bool)
     out = events[["event_id", "start_bin"]].copy()
@@ -369,7 +369,7 @@ def _cell_metrics(events: pd.DataFrame, ticks: pd.DataFrame, positives: np.ndarr
     for name, threshold in thresholds.items():
         found = detect(events, ticks, threshold)
         clean = found[~found["touching_excluded"]]
-        out[name] = {"unitRecall": float((positives >= threshold).mean()) if len(positives) else None,
+        out[name] = {"unitRecall": float(metrics.at_or_above(positives, threshold).mean()) if len(positives) else None,
                      "eventRecall": float(found["detected"].mean()) if len(found) else None,
                      "eventRecallWithoutTouching": float(clean["detected"].mean()) if len(clean) else None,
                      "eventsTouchingExcluded": int(found["touching_excluded"].sum()),
@@ -534,7 +534,7 @@ def run_config(config: Config, adapter: models.ModelAdapter, setting: Mapping, s
         excluded = eval_units["excluded"].to_numpy(dtype=bool)
         observed = {}
         for name, threshold in thresholds.items():
-            alerting = eval_units["score"].to_numpy() >= threshold
+            alerting = metrics.at_or_above(eval_units["score"].to_numpy(), threshold)
             observed[name] = {"threshold": threshold,
                               "episodesPerDay": metrics.count_non_injected_episodes(eval_units, threshold) / base.days("eval"),
                               "alertShareNonInjected": float(alerting[~excluded].mean()) if (~excluded).any() else None,

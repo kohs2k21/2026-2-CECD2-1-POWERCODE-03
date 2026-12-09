@@ -168,7 +168,7 @@ def part_baselines(base: dataset.Base, protocol: dict) -> dict:
                                 for b, v in found.items()}
             alerts = {}
             for b, threshold in thresholds.items():
-                hit = table[table["score"] >= threshold]
+                hit = table[metrics.at_or_above(table["score"].to_numpy(), threshold)]
                 alerts[str(b)] = {"alertTicks": int(len(hit)),
                                   "alertKeys": int(hit[["adapter", "process"]].drop_duplicates().shape[0])}
             item[segment + "Alerts"] = alerts
@@ -211,10 +211,10 @@ def _budget_check(tune: pd.DataFrame, evaluation: pd.DataFrame, days: dict, scor
     threshold = found["threshold"]
     tune_normal = tune[~tune["excluded"].to_numpy(dtype=bool)]
     eval_normal = evaluation[~evaluation["excluded"].to_numpy(dtype=bool)]
-    hit = eval_normal[eval_normal["score"].to_numpy() >= threshold]
+    hit = eval_normal[metrics.at_or_above(eval_normal["score"].to_numpy(), threshold)]
     return {"tune": {"units": int(len(tune_normal)), "stoppedBy": found["stoppedBy"], "episodes": int(found["episodes"]),
                      "episodesPerDay": round(found["episodes"] / days["tune"], 2),
-                     "alertShare": round(float((tune_normal["score"].to_numpy() >= threshold).mean()), 5) if len(tune_normal) else None,
+                     "alertShare": round(float(metrics.at_or_above(tune_normal["score"].to_numpy(), threshold).mean()), 5) if len(tune_normal) else None,
                      "topScoreShare": round(float((tune_normal["score"].to_numpy() >= tune_normal["score"].max()).mean()), 4)
                      if len(tune_normal) else None},
             "eval": {"units": int(len(eval_normal)),

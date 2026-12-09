@@ -310,25 +310,28 @@ def part_survival(base: dataset.Base, protocol: dict, threads: int, out_path: Pa
     return out
 
 
+MEASURE_INPUTS = ("A", "B", "Bx")  # v9: Bx for the Feature Mismatch main cell
+
+
 def _size(path: Path) -> int:
     return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
 
 
 def part_inject(base: dataset.Base, protocol: dict, gen_python: Path | None, work: Path, per_cell: int) -> dict:
     """A few batches per generator on the evaluation segment (seed 11). Numalogic runs one generation-env call."""
-    chosen = [injection.Cell("numalogic", "gradual_drift", "medium"),
+    chosen = [injection.Cell("numalogic", "gradual_drift", "medium", variant="structure_change"),
               injection.Cell("numalogic", "sudden_spike_count", "medium"),
               injection.Cell("custom", "feature_mismatch_elapsed", "medium", variant="custom"),
               injection.Cell("local_benchmark", "time_burst", "medium", variant="custom"),
               injection.Cell("local_benchmark", "gradual_degradation", "medium", variant="custom"),
               injection.Cell("server_p02", "p02_delay", "medium", variant="relaxed_parent"),
               injection.Cell("row_effect", "count_loss", "medium", variant="fixed_value"),
-              injection.Cell("adbench", "adbench_global", "single", "B", "moving_only"),
-              injection.Cell("adbench", "adbench_dependency", "single", "B", "moving_only")]
+              injection.Cell("adbench", "adbench_global_elapsed", "single", "B", "log_space"),
+              injection.Cell("adbench", "adbench_dependency", "single", "Bx", "log_space")]  # protocol v9 cells
     if gen_python is None:
         chosen = [c for c in chosen if c.generator != "numalogic" and c.type != "adbench_dependency"]
     shutil.rmtree(work, ignore_errors=True)
-    context = injection.BuildContext(base, protocol, work, gen_python, 11, "eval")
+    context = injection.BuildContext(base, protocol, work, gen_python, 11, "eval", inputs=MEASURE_INPUTS)
     original = injection.plan_batches
 
     def limited(*args, **kwargs):  # time only the first batches of each cell
@@ -377,7 +380,8 @@ def main() -> None:
     report = {"plan": args.plan, "parts": args.parts}
     started = time.perf_counter()
     with run_eval.PeakMemory() as memory:
-        base = dataset.load(args.process, split, args.plan, lookback=protocol["windowFrame"]["lookbackMinutes"])
+        base = dataset.load(args.process, split, args.plan, lookback=protocol["windowFrame"]["lookbackMinutes"],
+                            inputs=MEASURE_INPUTS)
     report["load"] = {"sec": round(time.perf_counter() - started, 1), "timing": base.timing, "memory": memory.report(),
                       "info": base.info}
     for part in args.parts:

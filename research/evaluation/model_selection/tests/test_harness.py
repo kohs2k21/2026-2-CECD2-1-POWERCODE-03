@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from research.evaluation.model_selection import _paths, aggregate, dataset, difficulty, evaluate, injection, metrics, models, realize, run_eval, windows
+from research.evaluation.model_selection import _paths, aggregate, data, dataset, difficulty, evaluate, injection, metrics, models, realize, run_eval, windows
 from research.evaluation.model_selection.generators import adbench, numalogic_gen
 from research.evaluation.model_selection.tests.fixtures import process_frame
 
@@ -469,48 +469,103 @@ def _check_row_vectors_possible(base, table):
     assert (rows.loc[lone, "predecessor_gap_ms"] == 0).all()
 
 
-def test_place_adbench_turns_vectors_into_possible_rows():
-    """Hand-made vectors: a negative elapsed is discarded, a gap for a row without a predecessor is ignored, and the
-    row inputs recomputed from the re-timed rows match the vectors that were used."""
-    base = _fixture_base()
+def _place_hand_made(base, space="log_elapsed_gap"):
+    """Hand-made vectors on the eval segment of the fixture: P_B rows have a predecessor (P_A), P_A rows do not."""
     rows = base.segment_rows("eval")
     matrix, _ = base.row_units[("eval", "B")]
     first = int(rows["start_bin"].min()) + 200
     plan = pd.DataFrame([{"event_id": "a1", "adapter": "DB.WRITER", "process": "P_B", "start_bin": first},
                          {"event_id": "a2", "adapter": "DB.READER", "process": "P_A", "start_bin": first + 100}])
-    columns = list(matrix.columns)
-    moving = [columns.index(c) for c in ("elapsed_ms", "elapsed_key_centered", "predecessor_gap_ms")]
-    vectors = np.zeros((60, len(columns)))
-    vectors[:, columns.index("elapsed_ms")] = 5000.0
-    vectors[0, columns.index("elapsed_ms")] = -1e6  # impossible: discarded
-    vectors[:, columns.index("elapsed_key_centered")] = -123.0  # ignored: recomputed from the elapsed
-    vectors[:, columns.index("predecessor_gap_ms")] = 700.0
-    vectors[1, columns.index("predecessor_gap_ms")] = -50.0  # negative gap for a row with a predecessor: discarded
-    realized = injection.place_adbench(rows, plan, matrix, vectors, moving, base.row_state)
-    assert realized.log["negativeElapsedDiscarded"] == 1 and realized.log["negativeGapDiscarded"] == 1
-    assert realized.log["gapIgnoredNoPredecessor"] == 10  # P_A rows have no predecessor
+    reference = base.row_reference("eval")
+    low, high = reference["key"][("DB.WRITER", "P_B")]["gapRange"]
+    vectors = np.zeros((60, 2))
+    vectors[:, 1] = (low + high) / 2  # inside the key's observed gap range
+    vectors[0, 0] = -50.0  # exp(-50) x median: below 1 ms -> discarded
+    vectors[1, 1] = high + 10_000.0  # gap outside the key's observed range -> discarded (P_B row has a predecessor)
+    realized = injection.place_adbench(rows, plan, matrix, vectors, space, reference, base.time_values("eval"))
+    return realized, rows, (low + high) / 2
+
+
+def test_place_adbench_turns_vectors_into_possible_rows():
+    """Hand-made vectors: a vector below 1 ms or with a gap outside the key's observed range is discarded (counted by
+    reason), a gap for a row without a predecessor is ignored, the elapsed is the key median (log space, v = 0) and
+    the predecessor gap of a re-timed P_B row is the vector's gap."""
+    base = _fixture_base()
+    realized, rows, gap = _place_hand_made(base)
+    log = realized.log
+    assert log["elapsed_below_1ms"] == 1 and log["gap_outside_range"] == 1 and log["vectorsDiscarded"] == 2
+    assert log["gapIgnoredNoPredecessor"] == 10  # P_A rows have no predecessor
+    assert log["discardShare"] == pytest.approx(2 / 22)
     assert set(realized.events["rows"]) == {10} and not realized.events["rows_capped"].any()
     changed = realized.rows[realized.rows["event_id"].notna()]
-    rebuilt, _ = dataset.build_row_units(changed.assign(injected=True), base.row_state, "B")
-    np.testing.assert_allclose(rebuilt["elapsed_ms"], 5000.0, atol=1)  # adapter-centred, as the vector said
+    medians = {k: v["median"] for k, v in base.row_reference("eval")["key"].items()}
+    expected = np.array([round(np.exp(np.log(max(medians[(a, p)], 1.0)))) for a, p in zip(changed["adapter"], changed["process"])])
+    np.testing.assert_allclose(changed["elapsed_ms"].to_numpy(dtype="float64"), expected, atol=1)
+    assert (changed["elapsed_ms"] >= injection.MIN_ELAPSED_MS).all()
     lone = changed["process"] == "P_A"
     assert (changed.loc[lone, "startTime"].to_numpy() == rows.set_index("uid").loc[changed.loc[lone, "uid"], "startTime"].to_numpy()).all()
+    after = realized.rows.copy()
+    times = data.row_time_values(after)
+    moved = (after["process"] == "P_B").to_numpy() & after["event_id"].notna().to_numpy()
+    np.testing.assert_allclose(times.loc[moved, "gap"].to_numpy(dtype="float64"), round(gap), atol=1)
+
+
+def test_place_adbench_offset_space_moves_only_the_elapsed():
+    """FM main cell (offset space): only the elapsed of the Dependency vector is written; every injected row is a later
+    row of a multi-row transaction and keeps its START (so its offset and predecessor gap), whatever offset was drawn."""
+    base = _fixture_base()
+    rows = base.segment_rows("eval")
+    times = base.time_values("eval")
+    matrix, _ = base.row_units[("eval", "B")]
+    first = int(rows["start_bin"].min()) + 300
+    plan = pd.DataFrame([{"event_id": "o1", "adapter": "DB.WRITER", "process": "P_B", "start_bin": first}])
+    reference = injection.space_reference(base, "eval", "log_elapsed_offset")
+    entry = reference["key"][("DB.WRITER", "P_B")]
+    vectors = np.column_stack([np.full(40, 1.0), np.full(40, -1e6)])  # e x the key median; an impossible offset, unused
+    realized = injection.place_adbench(rows, plan, matrix, vectors, "log_elapsed_offset", reference, times)
+    changed = realized.rows[realized.rows["event_id"].notna()]
+    clean = rows.set_index("uid").loc[changed["uid"]]
+    assert len(changed) and realized.log["vectorsDiscarded"] == 0 and realized.log["rowsStartMoved"] == 0
+    assert (changed["startTime"].to_numpy() == clean["startTime"].to_numpy()).all()
+    elapsed = (changed["endTime"] - changed["startTime"]).dt.total_seconds().to_numpy() * 1000
+    np.testing.assert_allclose(elapsed, round(np.exp(1.0 + entry["logMedian"])), atol=1)
+    assert injection.offset_eligible(clean.reset_index(drop=True).set_index(changed.index),
+                                     times.set_axis(rows["uid"].to_numpy(), axis=0).loc[changed["uid"]]
+                                     .set_axis(changed.index, axis=0)).all()
+    assert realized.log["columnsKept"] == ["tx_offset"] and "offset_outside_range" not in injection.DISCARD_REASONS
+    # the space's key reference is the injected row set: no first row (offset 0) in the offset median or range
+    assert entry["offsetRange"][0] > 0 and entry["offsetMedian"] > 0
+    assert base.row_reference("eval")["key"][("DB.WRITER", "P_B")] == entry  # P_B rows are all later rows here
+    fit = injection.adbench_space(base, "eval", "log_elapsed_offset")
+    assert set(rows.set_index("uid").loc[fit.index, "process"]) == {"P_B"}
+    # the earliest row of a transaction (offset 0 by definition) is never an offset-space row: an event on a key whose
+    # rows are all first rows places nothing and is dropped with its reason (G3 counts it)
+    head = plan.assign(adapter="DB.READER", process="P_A")
+    vectors = np.column_stack([np.full(40, 0.5), np.full(40, 1e6)])
+    realized = injection.place_adbench(rows, head, matrix, vectors, "log_elapsed_offset", reference,
+                                       base.time_values("eval"))
+    assert realized.log["rowsRetimed"] == 0 and realized.log["droppedEvents"] == {"o1": "no_row_in_interval"}
+    times = base.time_values("eval")
+    eligible = injection.offset_eligible(rows, times)
+    assert not eligible[(rows["process"] == "P_A").to_numpy()].any() and eligible[(rows["process"] == "P_B").to_numpy()].all()
 
 
 def test_adbench_b_cell_rows_are_possible_and_match_a_full_recompute(tmp_path):
     base = _fixture_base()
     context = injection.BuildContext(base, _paths.load_protocol(), tmp_path, None, 11, "eval", inputs=("B",))
-    cell = injection.Cell("adbench", "adbench_global", "single", "B", "moving_only")
+    cell = injection.Cell("adbench", "adbench_local", "single", "B", "log_space")
     plan = injection.plan_batches(base.ready_ticks("eval"), cell, seed=11, ratio=0.01, per_cell=30, guard=40)[0]
     rows = base.segment_rows("eval")
     realized = injection._realize(context, cell, plan, rows, None, None, tmp_path / "w")
-    assert set(realized.log["timeColumns"]) == {"elapsed_ms", "elapsed_key_centered", "predecessor_gap_ms"}
-    assert not realized.log["valueColumns"]
+    assert realized.log["spaceColumns"] == ["log_elapsed", "gap"] and realized.log["adbench"]["equivalence"] == "unverified"
     realized.events = injection._event_frame(cell, 0, realized.events)
-    assert {"rows", "rows_in_interval", "rows_capped", "max_rows_per_event"} <= set(realized.events.columns)
+    assert {"rows", "rows_in_interval", "rows_capped", "max_rows_per_event", "role", "user_type", "modification",
+            "cause_card"} <= set(realized.events.columns)
+    assert set(realized.events["role"]) == {"aux"} and set(realized.events["design_type"]) == {"feature_mismatch"}
     patch = injection._patch(context, realized)
     assert set(patch.rows) == {"B"}
     _check_row_vectors_possible(base, patch.rows["B"])
+    assert (patch.rows["B"].loc[patch.rows["B"]["injected"], "elapsed_raw"] >= injection.MIN_ELAPSED_MS).all()
     _assert_patch_matches_full_recompute(base, realized, patch, "eval")
 
 
@@ -630,7 +685,9 @@ def test_rq5_can_answer_yes_on_not_claimed_robustness_cells():
             for t in types:
                 hit = model == "iforest" and setting == settings[1]
                 for seg in ("tune", "eval"):
-                    design = injection.DESIGN_TYPES.get(t, t)  # the real design_type: dependency -> feature_mismatch
+                    # protocol rqRules.rq5.rowTypes still names the v8 generator types (aggregation is not part of the
+                    # v9 generator change): their design types as v8 wrote them
+                    design = "feature_mismatch" if t == "adbench_dependency" else t
                     records += [_event(seg, cid, f"adbench/{t}/single/B/moving_only", "adbench", design, "single",
                                        hit or (model == "row_rule" and i == 0), i, claim=t == "adbench_dependency",
                                        cell_input="B") for i in range(5)]
@@ -752,7 +809,7 @@ def test_adbench_draws_more_vectors_when_most_are_impossible_rows(tmp_path, monk
     """When most vectors give a negative elapsed the cell draws a larger pool instead of failing the batch."""
     base = _fixture_base()
     context = injection.BuildContext(base, _paths.load_protocol(), tmp_path, None, 11, "eval", inputs=("B",))
-    cell = injection.Cell("adbench", "adbench_global", "single", "B", "moving_only")
+    cell = injection.Cell("adbench", "adbench_global_elapsed", "single", "B", "log_space")
     plan = injection.plan_batches(base.ready_ticks("eval"), cell, seed=11, ratio=0.01, per_cell=30, guard=40)[0]
     original = injection.adbench_anomalies
     calls = []
@@ -761,15 +818,15 @@ def test_adbench_draws_more_vectors_when_most_are_impossible_rows(tmp_path, monk
         out = original(context, matrix, count, mode, seed, columns, work)
         calls.append(count)
         anomalies = out["anomalies"].copy()
-        position = list(base.row_units[("eval", "B")][0].columns).index("elapsed_ms")
-        keep = max(1, count // 10)  # 1 in 10 vectors is a possible row
-        anomalies[keep:, position] = -1e12
+        impossible = np.arange(len(anomalies)) % 10 != 0  # 1 in 10 vectors is a possible row
+        anomalies[impossible, 0] = -1e3  # log elapsed far below the key median: below 1 ms, not a possible row
         return {**out, "anomalies": anomalies}
 
     monkeypatch.setattr(injection, "adbench_anomalies", mostly_impossible)
     realized = injection._realize(context, cell, plan, base.segment_rows("eval"), None, None, tmp_path / "w")
     assert realized.log["vectorDraws"] in injection.ADBENCH_RETRY_FACTORS and len(calls) >= 2
-    assert realized.log["negativeElapsedDiscarded"] > 0 and realized.log["rowsRetimed"] > 0
+    assert realized.log["elapsed_below_1ms"] > 0 and realized.log["rowsRetimed"] > 0
+    assert realized.log["vectorsConsumedAllDraws"] > realized.log["vectorsUsed"]  # the failed draw is counted too
 
 
 # ---------------------------------------------------------------- 2nd review: target keys, settings, recommend, ...
@@ -891,7 +948,7 @@ def test_a_configuration_with_a_failed_cell_is_incomplete(tmp_path):
 def test_adbench_batch_reads_the_same_vectors_after_a_resume(tmp_path):
     base = _fixture_base()
     protocol = _paths.load_protocol()
-    cell = injection.Cell("adbench", "adbench_global", "single", "B", "moving_only")
+    cell = injection.Cell("adbench", "adbench_global_elapsed", "single", "B", "log_space")
     first = injection.BuildContext(base, protocol, tmp_path / "a", None, 11, "eval", inputs=("B",))
     manifest = injection.build(first, [cell], log=lambda *a: None)
     ids = sorted(b for b, e in manifest["batches"].items() if e["status"] == "ok")
@@ -1004,21 +1061,9 @@ def test_synthetic_rank_points_use_candidates_and_claim_cells_only():
 def test_discarded_vector_share_per_adbench_cell(tmp_path):
     folder = tmp_path / "s11" / "eval"
     folder.mkdir(parents=True)
-    # a real place_adbench log: 20 rows placed, vectors 0 and 1 discarded (negative elapsed, negative gap)
+    # a real place_adbench log: 20 rows placed, vectors 0 and 1 discarded (below 1 ms, gap outside the key range)
     base = _fixture_base()
-    rows = base.segment_rows("eval")
-    matrix, _ = base.row_units[("eval", "B")]
-    first = int(rows["start_bin"].min()) + 200
-    plan = pd.DataFrame([{"event_id": "a1", "adapter": "DB.WRITER", "process": "P_B", "start_bin": first},
-                         {"event_id": "a2", "adapter": "DB.READER", "process": "P_A", "start_bin": first + 100}])
-    columns = list(matrix.columns)
-    moving = [columns.index(c) for c in ("elapsed_ms", "elapsed_key_centered", "predecessor_gap_ms")]
-    vectors = np.zeros((60, len(columns)))
-    vectors[:, columns.index("elapsed_ms")] = 5000.0
-    vectors[:, columns.index("predecessor_gap_ms")] = 700.0
-    vectors[0, columns.index("elapsed_ms")] = -1e6
-    vectors[1, columns.index("predecessor_gap_ms")] = -50.0
-    log = injection.place_adbench(rows, plan, matrix, vectors, moving, base.row_state).log
+    log = _place_hand_made(base)[0].log
     placed, discarded = log["rowsPlaced"], 2
     assert log["vectorsDiscarded"] == discarded and placed == 20
     batches = {"b0": {"cell": "adbench/x", "status": "ok", "log": log},
@@ -1055,7 +1100,8 @@ def _small_protocol(per_cell=5):
 
 def test_rq5_window_leaves_out_reference_cells_of_a_real_injection(tmp_path):
     """Real injection (fixture data + generation env): the partial-drop reference cell keeps variant 'reference' and
-    claim = false in the event table, so RQ5's window types never contain it."""
+    claim = false in the event table, so RQ5's window types never contain it. Since v9 the custom elapsed shift is a
+    cross-check cell (claim false) too, so the window Feature Mismatch group of rqRules.rq5 has no claimed event left."""
     if not GEN_PYTHON.exists():  # shown with -rs: the real-injection check did NOT run
         pytest.skip(f"generation env python missing ({GEN_PYTHON}): real-injection RQ5 check not run")
     base = _fixture_base(days=3)
@@ -1078,7 +1124,9 @@ def test_rq5_window_leaves_out_reference_cells_of_a_real_injection(tmp_path):
                    for b in (6, 12, 18, 24, 36, 48)}}
                for c in configs for segment in ("tune", "eval") for row in run_eval.event_table(events).to_dict("records")]
     window = pd.DataFrame(aggregate.rq5_tables(_results(records, configs), _paths.load_protocol()["rqRules"])["window"])
-    assert set(window["heldOut"]) == {"gradual_drift", "feature_mismatch"}
+    custom = events[events["generator"] == "custom"]
+    assert len(custom) and not custom["claim"].any() and set(custom["claim_reason"]) == {"cross_check_custom"}
+    assert set(window["heldOut"]) == {"gradual_drift"}
     assert (window["recallLeaveOut"] == 1.0).all() and (window["recallAllTypes"] == 1.0).all()
 
 

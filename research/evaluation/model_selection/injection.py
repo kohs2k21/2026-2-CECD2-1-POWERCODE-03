@@ -10,7 +10,12 @@ injected data.
 - Window labels: tick t is injected when its window [t-W, t) overlaps the event interval (protocol); a tick whose
   window changed but that is not labelled is `excluded` (touched). Row labels: rows the injection changed or cloned;
   rows changed only through their predecessor (input B) are `excluded` (indirect)
-- Event positions are drawn from the segment's ready ticks before any model runs
+- Event positions are drawn from the segment's ready ticks before any model runs, never in the first
+  `midnightGuardMinutes` after midnight
+- The cells are the protocol catalog (`injection.cells`): generator, type, user type, role (main / aux / fallback /
+  cross / reference), strength points, modification degree and cause card per cell
+- A batch also keeps what the validity check reads: the changed rows (`changed_rows.parquet`, `removed_uids.npy`) and,
+  for window cells, the realized vs target per-minute values of the event intervals (`event_bins.parquet`)
 """
 from __future__ import annotations
 
@@ -33,14 +38,20 @@ _paths.ensure()
 import trend_aggregation as ta  # noqa: E402
 
 LEVELS = ("hard", "medium", "easy")
-WINDOW_TYPES = ("sudden_spike_count", "sudden_spike_count_elapsed", "zero_drop", "gradual_drift")
+WINDOW_TYPES = ("sudden_spike_count", "sudden_spike_count_elapsed", "zero_drop_global", "zero_drop", "gradual_drift")
 DELAY_TYPES = frozenset({"sudden_spike_count_elapsed", "gradual_drift", "feature_mismatch_elapsed", "p02_delay",
                          "gradual_degradation"})
-STRUCTURAL_TYPES = frozenset({"zero_drop", "sudden_spike_count", "input_stop", "time_burst"})  # row frame sees nothing
+STRUCTURAL_TYPES = frozenset({"zero_drop", "zero_drop_global", "sudden_spike_count", "input_stop", "time_burst"})  # row frame sees nothing
 LOCAL_SCENARIOS = {"time_burst": "sudden_spike_count", "input_stop": "zero_drop", "gradual_degradation": "gradual_drift"}
 # generator-specific type -> the design type it stands for (cross-generator comparisons, RQ tables)
 DESIGN_TYPES = {**LOCAL_SCENARIOS, "feature_mismatch_elapsed": "feature_mismatch", "p02_delay": "feature_mismatch",
-                "adbench_dependency": "feature_mismatch"}
+                "adbench_dependency": "feature_mismatch", "adbench_local": "feature_mismatch",
+                "adbench_global_elapsed": "sudden_spike_count_elapsed",
+                "adbench_local_elapsed": "sudden_spike_count_elapsed", "adbench_cluster_elapsed": "gradual_drift",
+                "zero_drop_global": "zero_drop"}
+ROLES = ("main", "aux", "fallback", "cross", "reference")  # protocol injection.roles
+CONCLUSION_ROLES = frozenset({"main", "aux"})
+MODIFICATIONS = ("original", "parameters_only", "structure_change", "custom")  # protocol injection.modificationLevels
 FEATURE_MISMATCH_LENGTH = 10
 DELAY_MIN_MULTIPLE_FOR_CLAIMS = 2.0  # protocol injection.delayMinMultipleForClaims (D11; a test checks they agree)
 MAX_BATCH_ATTEMPTS = 3  # protocol injection.maxBatchAttempts: a batch failing this many runs makes its cell a final gap
@@ -71,51 +82,88 @@ class Cell:
         return events.event_length(self.type, self.level)
 
 
-def default_cells(protocol: Mapping, *, inputs: Sequence[str] = ("A", "B"), include: Sequence[str] | None = None) -> list[Cell]:
-    """Every cell of the design. `include` = generator names to keep (None = all)."""
-    cells = [Cell("numalogic", t, level) for t in WINDOW_TYPES for level in LEVELS]
-    cells += [Cell("numalogic", "partial_drop", "half", variant="reference"),
-              Cell("numalogic", "feature_mismatch_window", "medium", variant="fixed_value"),
-              # plan 3.6: Numalogic's own size kept ("public generator as is"), one reference cell, not a claim cell
-              Cell("numalogic", "sudden_spike_count_elapsed", "medium", variant="native")]
-    cells += [Cell("custom", "feature_mismatch_elapsed", level, variant="custom") for level in LEVELS]
-    cells += [Cell("local_benchmark", s, level, variant="custom") for s in LOCAL_SCENARIOS for level in LEVELS]
-    cells += [Cell("server_p02", "p02_delay", level, variant="relaxed_parent") for level in LEVELS]
-    cells += [Cell("row_effect", "count_loss", "medium", variant="fixed_value")]
-    for mode in protocol["injection"]["adbench"]["modes"]:
-        for kind in inputs:
-            if not (mode == "dependency" and kind == "A"):  # input A: fewer than two moving columns (measured)
-                cells.append(Cell("adbench", f"adbench_{mode}", "single", kind, "moving_only"))
-            if kind == "A" and not (mode == "dependency"):  # see SKIPPED_CELLS
-                cells.append(Cell("adbench", f"adbench_{mode}", "single", kind, "fixed_value"))
+_PROTOCOL: dict = {}
+
+
+def _default_protocol() -> Mapping:
+    if "protocol" not in _PROTOCOL:
+        _PROTOCOL["protocol"] = _paths.load_protocol()
+    return _PROTOCOL["protocol"]
+
+
+def catalog(protocol: Mapping | None = None) -> list[dict]:
+    """The cell catalog (protocol injection.cells)."""
+    return list((protocol or _default_protocol())["injection"]["cells"])
+
+
+def cell_entry(cell: Cell, protocol: Mapping | None = None) -> dict | None:
+    """Catalog entry of a cell: same generator, type and input, the cell's variant first; a cell built with another
+    variant label matches the type's only non-native entry. None = not in the catalog."""
+    entries = [e for e in catalog(protocol) if e["generator"] == cell.generator and e["type"] == cell.type
+               and (e.get("input") or None) == (cell.input or None)]
+    exact = [e for e in entries if e["variant"] == cell.variant]
+    if exact:
+        return exact[0]
+    if cell.variant == "native":
+        return None
+    rest = [e for e in entries if e["variant"] != "native"]
+    return rest[0] if len(rest) == 1 else None
+
+
+def default_cells(protocol: Mapping, *, inputs: Sequence[str] = ("A", "B", "Bx"), include: Sequence[str] | None = None,
+                  roles: Sequence[str] | None = None) -> list[Cell]:
+    """Every catalog cell x strength point. `inputs`: row inputs built in the run (an ADBench cell needs its own);
+    `include`: generator names to keep; `roles`: roles to keep (None = all)."""
+    cells = []
+    for entry in catalog(protocol):
+        if roles is not None and entry["role"] not in set(roles):
+            continue
+        if entry.get("input") and entry["input"] not in set(inputs):
+            continue
+        cells += [Cell(entry["generator"], entry["type"], level, entry.get("input"), entry["variant"])
+                  for level in entry["points"]]
     if include is not None:
         cells = [c for c in cells if c.generator in set(include)]
     return cells
 
 
-def skipped_cells(inputs: Sequence[str] = ("A", "B")) -> dict[str, str]:
-    """Design cells that are not built, with the reason (recorded in the run settings, never retried)."""
-    out = {}
-    if "A" in inputs:
-        out[Cell("adbench", "adbench_dependency", "single", "A", "fixed_value").id] = (
-            "copula fit refuses the constant columns of input A (every column is injected in fixed_value); "
-            "a not-claimed reference cell")
-    return out
+def skipped_cells(inputs: Sequence[str] = ("A", "B", "Bx"), protocol: Mapping | None = None) -> dict[str, str]:
+    """Design cells that are not built, with the reason (protocol injection.adbench.skippedCells; none in v9)."""
+    return dict((protocol or _default_protocol())["injection"]["adbench"].get("skippedCells", {}))
 
 
-def claim_flags(cell: Cell, x_median: float | None) -> tuple[bool, str]:
-    """(usable for performance claims and RQ judgments, reason). Structural cells stay claimable here — RQ1/RQ2 drop
-    them in `aggregate` (they are still valid inside one frame, e.g. RQ5 window)."""
-    if cell.variant in ("fixed_value", "reference") or cell.type in ("partial_drop", "count_loss"):
-        return False, "fixed_value_or_reference"
-    if cell.variant == "native":
-        return False, "public_generator_native"
-    if cell.generator == "adbench" and cell.type != "adbench_dependency":
-        return False, "robustness_only"
+def claim_flags(cell: Cell, x_median: float | None, entry: Mapping | None = None) -> tuple[bool, str]:
+    """(may enter conclusions, reason) from the cell's catalog role and strength point. Conclusions use only the claimed
+    cells whose validity status passed (validity.py). Structural cells stay claimable here — RQ1/RQ2 drop them in
+    `aggregate` (they are still valid inside one frame)."""
+    entry = entry if entry is not None else cell_entry(cell)
+    if entry is None:
+        return False, "not_in_catalog"
+    role = entry["role"]
+    if role == "reference":
+        return False, "public_generator_native" if cell.variant == "native" else "fixed_value_or_reference"
+    if role == "cross":
+        return False, "cross_check_custom"
+    if role == "fallback":
+        return False, "fallback_custom_pending"
+    if difficulty.is_reference_point(cell.level, cell.type):
+        return False, "strength_reference_point"
     if cell.type in DELAY_TYPES and (x_median is None or not math.isfinite(x_median)
                                      or x_median < DELAY_MIN_MULTIPLE_FOR_CLAIMS):
         return False, "d11_below_2x"
     return True, ""
+
+
+def size_reference(protocol: Mapping) -> str:
+    """Segment the size of an event is computed against (protocol difficulty.sizeReference.mode)."""
+    return protocol.get("difficulty", {}).get("sizeReference", {}).get("mode", "placing_segment")
+
+
+def size_scales(base: dataset.Base, segment: str, protocol: Mapping) -> tuple[dict, dict]:
+    """(scales the size uses, scales it is also recorded against) for row elapsed."""
+    if size_reference(protocol) == "training":
+        return base.elapsed_scales, base.segment_scales(segment)
+    return base.segment_scales(segment), base.elapsed_scales
 
 
 def placeable_ticks(base: dataset.Base, segment: str) -> pd.DataFrame:
@@ -133,13 +181,15 @@ def _seed(*parts: Any) -> int:
     return int.from_bytes(hashlib.sha256("|".join(map(str, parts)).encode()).digest()[:4], "big")
 
 
-def plan_batches(ready: pd.DataFrame, cell: Cell, *, seed: int, ratio: float, per_cell: int, guard: int) -> list[pd.DataFrame]:
+def plan_batches(ready: pd.DataFrame, cell: Cell, *, seed: int, ratio: float, per_cell: int, guard: int,
+                 midnight_guard: int = 0) -> list[pd.DataFrame]:
     """Event plans of one cell: per batch at most ratio x scorable units / event length events, enough batches for
     `per_cell` events in total (spread evenly over the batches)."""
     cap = batch_cap(ready, cell, ratio)
     count = max(1, math.ceil(per_cell / cap))
     each = math.ceil(per_cell / count)
-    return [plan_one(ready, cell, seed=seed, batch=batch, count=each, cap=cap, guard=guard) for batch in range(count)]
+    return [plan_one(ready, cell, seed=seed, batch=batch, count=each, cap=cap, guard=guard, midnight_guard=midnight_guard)
+            for batch in range(count)]
 
 
 def batch_cap(ready: pd.DataFrame, cell: Cell, ratio: float) -> int:
@@ -147,9 +197,11 @@ def batch_cap(ready: pd.DataFrame, cell: Cell, ratio: float) -> int:
     return max(1, int(round(ratio * scorable / cell.length)))
 
 
-def plan_one(ready: pd.DataFrame, cell: Cell, *, seed: int, batch: int, count: int, cap: int, guard: int) -> pd.DataFrame:
+def plan_one(ready: pd.DataFrame, cell: Cell, *, seed: int, batch: int, count: int, cap: int, guard: int,
+             midnight_guard: int = 0) -> pd.DataFrame:
     plan = events.plan_events(ready, [(cell.type, cell.level)], ratio=0.0, seed=_seed(seed, cell.id, batch), guard=guard,
-                              min_per_cell=min(count, cap))
+                              min_per_cell=min(count, cap), midnight_guard=midnight_guard,
+                              lengths={(cell.type, cell.level): cell.length})
     plan["event_id"] = [f"{e}-{_seed(cell.id, batch) % 10_000:04d}" for e in plan["event_id"]]
     plan["magnitude"] = "native" if cell.variant == "native" else "rescaled"
     plan.attrs.update(batch=batch, cap=cap, requested=min(count, cap))
@@ -181,6 +233,7 @@ class Realization:
     removed: pd.DataFrame
     overrides: dict[str, pd.DataFrame] = field(default_factory=dict)  # input -> uid-indexed feature values (adbench)
     log: dict = field(default_factory=dict)
+    bins: pd.DataFrame | None = None  # window cells: realized vs target per minute of each event interval
 
 
 def _changed(entry: Mapping) -> bool:
@@ -194,22 +247,70 @@ def realize_window_targets(rows: pd.DataFrame, event_table: pd.DataFrame, target
     gap = realize.realized_gap(done.rows, event_table, targets) if len(event_table) else pd.DataFrame()
     log = {"realize": done.log, "unrealizedEvents": sorted(set(event_table["event_id"]) - changed),
            "gap": gap.to_dict("records") if len(gap) else []}
-    return Realization(event_table[event_table["event_id"].isin(changed)].reset_index(drop=True), done.rows, done.removed,
-                       log=log)
+    kept = event_table[event_table["event_id"].isin(changed)].reset_index(drop=True)
+    return Realization(kept, done.rows, done.removed, log=log, bins=event_bins(done.rows, kept, targets, clean=subset))
+
+
+EVENT_BIN_CHANNELS = ("arrivals", "completions", "fail_rate", "elapsed_p95")
+
+
+def event_bins(frame: pd.DataFrame, event_table: pd.DataFrame, targets: pd.DataFrame,
+               clean: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Per event and minute of its interval [start_bin, end_bin]: realized values (server aggregation of the realized
+    rows of the key; a minute without rows has 0 counts), the generator's target (`target_<channel>`, NaN = channel
+    not targeted) and `arrivals_before` (the same minute before the injection, from `clean`; NaN without it)."""
+    columns = ["event_id", "bin", *EVENT_BIN_CHANNELS, *(f"target_{c}" for c in EVENT_BIN_CHANNELS), "arrivals_before"]
+    if not len(event_table) or not len(frame):
+        return pd.DataFrame(columns=columns)
+    keys = set(zip(event_table["adapter"], event_table["process"]))
+    subset = frame[np.fromiter(((a, p) in keys for a, p in zip(frame["adapter"], frame["process"])), bool, len(frame))]
+    source = subset if "adapterType" in subset else _as_source(subset)
+    table = windows.bin_table(windows.aggregate_fast(source)).set_index(["adapter", "process", "bin"])
+    before = None
+    if clean is not None and len(clean):
+        part = clean[np.fromiter(((a, p) in keys for a, p in zip(clean["adapter"], clean["process"])), bool, len(clean))]
+        part = part if "adapterType" in part else _as_source(part)
+        before = windows.bin_table(windows.aggregate_fast(part)).set_index(["adapter", "process", "bin"])["arrivals"] \
+            if len(part) else None
+    planned = targets.set_index(["event_id", "bin"]) if len(targets) else None
+    parts = []
+    for event in event_table.itertuples(index=False):
+        minutes = np.arange(int(event.start_bin), int(event.end_bin) + 1, dtype=np.int64)
+        index = pd.MultiIndex.from_arrays([[event.adapter] * len(minutes), [event.process] * len(minutes), minutes])
+        got = table.reindex(index)
+        part = pd.DataFrame({"event_id": event.event_id, "bin": minutes})
+        for channel in EVENT_BIN_CHANNELS:
+            values = got[channel].to_numpy(dtype="float64")
+            part[channel] = np.nan_to_num(values, nan=0.0) if channel in ("arrivals", "completions") else values
+            wanted = np.full(len(minutes), np.nan)
+            if planned is not None and channel in planned:
+                want_index = pd.MultiIndex.from_arrays([[event.event_id] * len(minutes), minutes])
+                wanted = planned[channel].reindex(want_index).to_numpy(dtype="float64")
+            part[f"target_{channel}"] = wanted
+        part["arrivals_before"] = (np.nan_to_num(before.reindex(index).to_numpy(dtype="float64"), nan=0.0)
+                                   if before is not None else np.nan)
+        parts.append(part)
+    return pd.concat(parts, ignore_index=True)[columns]
 
 
 def realize_feature_mismatch(rows: pd.DataFrame, plan: pd.DataFrame, scales: Mapping, level: str,
-                             elapsed_mode: str = "sigma") -> Realization:
+                             elapsed_mode: str = "sigma", record_scales: Mapping | None = None) -> Realization:
     records = []
     for item in plan.itertuples(index=False):
         scale = dataset.scale_for(scales, item.adapter, item.process)
         if scale is None:
             continue
         steps = difficulty.elapsed_steps(scale, level, elapsed_mode)
+        if not math.isfinite(steps):
+            continue
+        other = dataset.scale_for(record_scales, item.adapter, item.process) if record_scales else None
+        median = float(np.expm1(other.center)) if other is not None else 0.0
         records.append({"event_id": item.event_id, "adapter": item.adapter, "process": item.process,
                         "start_bin": int(item.start_bin), "end_bin": int(item.start_bin) + FEATURE_MISMATCH_LENGTH - 1,
                         "log_shift": steps * scale.sigma, "x_median": difficulty.multiple_of_median(scale, steps),
-                        "scale_basis": scale.basis, "target_sigma": steps})
+                        "x_median_train": float(np.expm1(scale.center + steps * scale.sigma) / median) if median > 0 else np.nan,
+                        "scale_basis": scale.basis, "target_sigma": steps,
+                        "strength_rule": difficulty.strength_rule(level, "elapsed", elapsed_mode)})
     table = pd.DataFrame(records)
     if not len(table):
         return Realization(table, rows.iloc[0:0], rows.iloc[0:0])
@@ -257,18 +358,115 @@ def realize_p02(rows: pd.DataFrame, plan: pd.DataFrame, fit: Mapping, level: str
 ADBENCH_MAX_ROWS_PER_EVENT = 20
 ADBENCH_VECTOR_MARGIN = 3  # vectors drawn per needed row: vectors that cannot be a real row are discarded (counted)
 ADBENCH_RETRY_FACTORS = (8, 20, 50)  # larger draws when more were discarded (up to 50 vectors per row, then the batch fails)
-TIME_COLUMNS = ("elapsed_ms", "elapsed_key_centered", "predecessor_gap_ms", "no_predecessor")
+TIME_COLUMNS = ("elapsed_ms", "elapsed_key_centered", "predecessor_gap_ms", "no_predecessor",
+                "tx_start_offset_ms", "pred_elapsed_ratio")
+# protocol injection.adbench.spaces: the columns ADBench fits and draws, each turned back into row times
+ADBENCH_SPACES = {"log_elapsed": ("log_elapsed",), "elapsed_ratio": ("elapsed_ratio",),
+                  "log_elapsed_gap": ("log_elapsed", "gap"), "log_elapsed_offset": ("log_elapsed", "tx_offset")}
+MIN_ELAPSED_MS = 1  # protocol injection.zeroElapsedRows: no 0 ms row is ever built
+DISCARD_REASONS = ("elapsed_not_finite", "elapsed_below_1ms", "gap_outside_range")
+# spaces whose rows must be a later row of a transaction of >= 2 rows (the offset is 0 by definition for the first row):
+# the fit rows, the key reference and the injected rows are all that row set
+OFFSET_SPACES = frozenset({"log_elapsed_offset"})
+FM_SPACE = "log_elapsed_offset"  # the Feature Mismatch main cell (adbench_dependency, input Bx)
+# space columns that are fitted and drawn but never written back to the row (the row keeps its own value): the offset
+# of the Feature Mismatch main cell — only the elapsed of the Dependency vector is placed, START stays (decided rule)
+KEPT_COLUMNS = frozenset({"tx_offset"})
+
+
+class NotEnoughVectors(ValueError):
+    """Every vector of a draw was used before each row found a possible one; carries the draw's counts."""
+
+    def __init__(self, counts: Mapping, consumed: int):
+        super().__init__("not_enough_anomalies")
+        self.counts, self.consumed = dict(counts), int(consumed)
+
+
+class BatchFailed(RuntimeError):
+    """A batch that could not be built; `log` keeps what it consumed (ADBench discards count toward G2)."""
+
+    def __init__(self, message: str, log: Mapping):
+        super().__init__(message)
+        self.log = dict(log)
+
+
+def offset_eligible(rows: pd.DataFrame, times: pd.DataFrame) -> np.ndarray:
+    """Rows of a transaction of >= 2 rows that are not its earliest row (offset > 0): the rows the Feature Mismatch
+    main cell (offset space) injects into. `times` = `Base.time_values` aligned with `rows`."""
+    part = times.loc[rows.index]
+    return ((part["tx_rows"].fillna(1).to_numpy() >= 2)
+            & (part["tx_offset"].fillna(0).to_numpy(dtype="float64") > 0))
+
+
+def space_reference(base: dataset.Base, segment: str, space: str | None) -> dict:
+    """Key reference of a space: offset spaces use only their own row set (`offset_eligible`), others every S row."""
+    return base.row_reference(segment, offset_rows=space in OFFSET_SPACES)
+
+
+def _row_references(rows: pd.DataFrame, reference: Mapping) -> pd.DataFrame:
+    """Per row: key (else adapter) reference values of `dataset.row_reference` (NaN when neither exists)."""
+    keys = list(zip(rows["adapter"], rows["process"]))
+    lookup = {key: dataset.reference_for(reference, *key) for key in set(keys)}
+    fields = ("logMedian", "median", "offsetMedian")
+    values = {f: [(lookup[k] or {}).get(f, np.nan) for k in keys] for f in fields}
+    return pd.DataFrame(values, index=rows.index, dtype="float64")
+
+
+def space_values(rows: pd.DataFrame, times: pd.DataFrame, reference: Mapping, space: str) -> pd.DataFrame:
+    """Space columns of `rows` (index = rows index; NaN where a column is undefined for the row):
+    log_elapsed = ln(max(elapsed, 1 ms)) - key log median; elapsed_ratio = elapsed / key median; gap = predecessor gap
+    (rows with a predecessor); tx_offset = transaction-start offset - key median offset (transactions of >= 2 rows)."""
+    if space not in ADBENCH_SPACES:
+        raise ValueError(f"unknown_adbench_space:{space}")
+    refs = _row_references(rows, reference)
+    elapsed = rows["elapsed_ms"].astype("float64")
+    out = pd.DataFrame(index=rows.index)
+    for column in ADBENCH_SPACES[space]:
+        if column == "log_elapsed":
+            out[column] = np.log(np.maximum(elapsed, 1.0)) - refs["logMedian"]
+        elif column == "elapsed_ratio":
+            out[column] = elapsed / refs["median"].where(refs["median"] > 0)
+        elif column == "gap":
+            out[column] = times["gap"].where(times["found"].astype(bool))
+        elif column == "tx_offset":
+            out[column] = times["tx_offset"].where(times["tx_rows"] >= 2) - refs["offsetMedian"]
+    return out
+
+
+def adbench_space(base: dataset.Base, segment: str, space: str) -> pd.DataFrame:
+    """Fit matrix of a space: S rows of the segment's target keys before injection, every column defined (uid index).
+    The normal the anomalies are drawn from is the normal of the segment they are placed in (protocol
+    injection.adbench.fitRowsFrom). Offset spaces fit only later rows of transactions of >= 2 rows, against the
+    key reference of that same row set (`space_reference`)."""
+    key = ("adbenchSpace", segment, space)
+    if key not in base._cache:
+        rows = base.segment_rows(segment)
+        targets = base.target_keys(segment)
+        keep = (rows["status"] == "S").to_numpy() & np.fromiter(
+            ((a, p) in targets for a, p in zip(rows["adapter"], rows["process"])), bool, len(rows))
+        if space in OFFSET_SPACES:
+            keep &= offset_eligible(rows, base.time_values(segment))
+        values = space_values(rows[keep], base.time_values(segment)[keep], space_reference(base, segment, space), space)
+        values.index = rows.loc[keep, "uid"].to_numpy(dtype=np.int64)
+        base._cache[key] = values.replace([np.inf, -np.inf], np.nan).dropna()
+    return base._cache[key]
 
 
 def adbench_rows(rows: pd.DataFrame, plan: pd.DataFrame, matrix: pd.DataFrame,
-                 max_rows: int = ADBENCH_MAX_ROWS_PER_EVENT) -> list[tuple[str, np.ndarray]]:
+                 max_rows: int = ADBENCH_MAX_ROWS_PER_EVENT, *, times: pd.DataFrame | None = None,
+                 space: str | None = None) -> list[tuple[str, np.ndarray]]:
     """Rows of each ADBench interval event (key, [start, start + 10)): scored S rows of the key that START in the
     interval and have a feature vector, at most `max_rows` of them (seeded by the event id; a busy key has thousands of
     rows in 10 minutes and the copula sampler slows down with the count). Returns [(event_id, uids)]; the number of
-    rows in the interval before the cap is in `adbench_rows.last_counts` (event_id -> count)."""
+    rows in the interval before the cap is in `adbench_rows.last_counts` (event_id -> count). Offset spaces
+    (`OFFSET_SPACES`, needs `times`) keep only later rows of transactions of >= 2 rows (`offset_eligible`)."""
     out, counts = [], {}
     subset = _key_rows(rows, zip(plan["adapter"], plan["process"]))
     subset = subset[(subset["status"] == "S").to_numpy() & subset["uid"].isin(matrix.index).to_numpy()]
+    if space in OFFSET_SPACES:
+        if times is None:
+            raise ValueError("offset_space_needs_times")
+        subset = subset[offset_eligible(subset, times)]
     for item in plan.itertuples(index=False):
         end = int(item.start_bin) + FEATURE_MISMATCH_LENGTH - 1
         mask = ((subset["adapter"] == item.adapter) & (subset["process"] == item.process)
@@ -282,102 +480,112 @@ def adbench_rows(rows: pd.DataFrame, plan: pd.DataFrame, matrix: pd.DataFrame,
     return out
 
 
-def place_adbench(rows: pd.DataFrame, plan: pd.DataFrame, matrix: pd.DataFrame, anomalies: np.ndarray,
-                  injected_columns: Sequence[int], state: Mapping) -> Realization:
-    """Design 3.5 item 4 (ADBench Dependency etc. as an interval event, same key, 10 minutes): the rows of the interval
-    take the anomaly vectors in the injected (moving) columns; every other column keeps the row's own value.
+def place_adbench(rows: pd.DataFrame, plan: pd.DataFrame, matrix: pd.DataFrame, anomalies: np.ndarray, space: str,
+                  reference: Mapping, times: pd.DataFrame) -> Realization:
+    """ADBench vectors as an interval event (same key, 10 minutes): each scored S row of the interval takes one vector
+    of the space (`ADBENCH_SPACES`) turned back into row times; the row inputs are then recomputed from the rows (the
+    same path as every other injection), so both frames see the same, possible row.
 
-    Time-derived columns are not written as numbers but turned into row times, and the row inputs are then recomputed
-    from the rows (the same path as every other injection), so both frames see the same row and the vector stays a
-    possible row:
-    - elapsed: one processing time per row, from the injected `elapsed_ms` (adapter-centred: + adapter median) or, when
-      only `elapsed_key_centered` is injected, from that (+ key median); END = START + elapsed. `elapsed_key_centered`
-      is therefore recomputed from the same elapsed (the two columns always mean the same processing time)
-    - predecessor gap: applied only to a row that has a predecessor (START moves by new gap - old gap, END keeps the
-      elapsed); a row without one keeps gap 0 and `no_predecessor` = 1 (the injected gap is ignored, counted)
-    - a vector giving a negative elapsed, or a negative gap for a row with a predecessor, is discarded and the next
-      vector is used (counted as `vectorsDiscarded`); `anomalies` must hold enough vectors
-    - other injected columns (counts, ratios: input A fixed_value variant) are written as values (`overrides`)"""
-    columns = list(matrix.columns)
-    injected = [columns[i] for i in injected_columns]
-    time_injected = [c for c in injected if c in TIME_COLUMNS]
-    value_columns = [c for c in injected if c not in TIME_COLUMNS]
-    per_event = adbench_rows(rows, plan, matrix)
+    - log_elapsed / elapsed_ratio: elapsed = exp(v + key log median) / v x key median; END = START + elapsed
+    - gap (a row with a predecessor): START = predecessor END + v (END keeps the elapsed); a row without one keeps its
+      START (counted `gapIgnoredNoPredecessor`)
+    - tx_offset (`KEPT_COLUMNS`): fitted and drawn with the elapsed, never written back — the row (a later row of a
+      transaction of >= 2 rows, `offset_eligible`) keeps its START and so its offset; only END = START + elapsed moves.
+      Drawing one of the two columns independently of the row's own other value gives the same joint law as drawing
+      both columns apart, and the predecessor gap stays as it was
+    - a changed END moves the predecessor gap of the FOLLOWING row of the same process chain; that row is not checked or
+      constrained here (as for every elapsed cell): the row inputs are recomputed and a row whose values changed only
+      through its predecessor is excluded from the labels (input B)
+    - possible row (protocol injection.adbench.possibleRow): elapsed >= 1 ms after rounding, predecessor gap inside the
+      key's observed range when the gap drives START. Otherwise the vector is discarded (counted
+      by reason) and the next one is used; `anomalies` must hold enough vectors (else ValueError not_enough_anomalies)
+    `matrix`: the cell input's clean row units (which rows are scored); `reference` / `times`: `Base.row_reference` /
+    `Base.time_values` of the placing segment before injection."""
+    columns = ADBENCH_SPACES[space]
+    position = {name: i for i, name in enumerate(columns)}
+    per_event = adbench_rows(rows, plan, matrix, times=times, space=space)
     in_interval = dict(adbench_rows.last_counts)
+    dropped = {}
     subset = _key_rows(rows, zip(plan["adapter"], plan["process"])).copy()
     by_uid = pd.Series(subset.index, index=subset["uid"].to_numpy())
-    adapter_median = state["groupMedians"].get("elapsed_ms", {})
-    key_median, adapter_elapsed = state["keyElapsedMedian"], state["adapterElapsedMedian"]
-    position = {name: columns.index(name) for name in columns}
-    overrides, records, cursor = [], [], 0
-    counts = {"vectorsDiscarded": 0, "negativeElapsedDiscarded": 0, "negativeGapDiscarded": 0,
-              "gapIgnoredNoPredecessor": 0, "rowsRetimed": 0}
+    time_by_uid = times.loc[subset.index].set_axis(subset["uid"].to_numpy(), axis=0)
+    records, cursor = [], 0
+    counts = {"vectorsDiscarded": 0, **{reason: 0 for reason in DISCARD_REASONS}, "gapIgnoredNoPredecessor": 0,
+              "rowsRetimed": 0, "rowsStartMoved": 0}
     for (event_id, uids), item in zip(per_event, plan.itertuples(index=False)):
         if not len(uids):
+            dropped[event_id] = "no_row_in_interval"
             continue
-        clean = matrix.loc[uids]
-        override_rows, placed = [], []
+        ref = dataset.reference_for(reference, item.adapter, item.process)
+        if ref is None:
+            dropped[event_id] = "no_key_reference"
+            continue
+        placed, moved = [], []
         for uid in uids:
-            row = subset.loc[by_uid[uid]]
-            base_values = clean.loc[uid]
-            has_predecessor = "no_predecessor" in columns and base_values["no_predecessor"] == 0
+            index = by_uid[uid]
+            start = subset.at[index, "startTime"]
+            info = time_by_uid.loc[uid]
+            has_predecessor = bool(info["found"])
             while True:
                 if cursor >= len(anomalies):
-                    raise ValueError("not_enough_anomalies")
+                    raise NotEnoughVectors(counts, cursor)
                 vector = anomalies[cursor]
                 cursor += 1
-                elapsed = float(row["elapsed_ms"])
-                if "elapsed_ms" in time_injected:
-                    elapsed = float(vector[position["elapsed_ms"]]) + float(adapter_median.get(row["adapter"], np.nan))
-                elif "elapsed_key_centered" in time_injected:
-                    reference = key_median.get((row["adapter"], row["process"]), adapter_elapsed.get(row["adapter"], np.nan))
-                    elapsed = float(vector[position["elapsed_key_centered"]]) + float(reference)
-                if not np.isfinite(elapsed) or elapsed < 0:
-                    counts["vectorsDiscarded"] += 1
-                    counts["negativeElapsedDiscarded"] += 1
-                    continue
-                shift_ms = 0.0
-                if "predecessor_gap_ms" in time_injected:
+                elapsed = float(subset.at[index, "elapsed_ms"])
+                if "log_elapsed" in position:
+                    elapsed = float(np.exp(float(vector[position["log_elapsed"]]) + ref["logMedian"]))
+                elif "elapsed_ratio" in position:
+                    elapsed = float(vector[position["elapsed_ratio"]]) * ref["median"]
+                reason = None
+                if not np.isfinite(elapsed):
+                    reason = "elapsed_not_finite"
+                elif round(elapsed) < MIN_ELAPSED_MS:
+                    reason = "elapsed_below_1ms"
+                new_start = start
+                if reason is None and "gap" in position:
                     if has_predecessor:
-                        gap = float(vector[position["predecessor_gap_ms"]])
-                        if not np.isfinite(gap) or gap < 0:
-                            counts["vectorsDiscarded"] += 1
-                            counts["negativeGapDiscarded"] += 1
-                            continue
-                        shift_ms = gap - float(base_values["predecessor_gap_ms"])
+                        gap = float(vector[position["gap"]])
+                        low, high = ref["gapRange"] or (np.nan, np.nan)
+                        if not (np.isfinite(gap) and low <= gap <= high):
+                            reason = "gap_outside_range"
+                        else:
+                            new_start = start + pd.to_timedelta(round(gap - float(info["gap"])), unit="ms")
                     else:
                         counts["gapIgnoredNoPredecessor"] += 1
+                if reason is not None:
+                    counts["vectorsDiscarded"] += 1
+                    counts[reason] += 1
+                    continue
                 break
-            index = by_uid[uid]
-            if time_injected:
-                start = subset.at[index, "startTime"] + pd.to_timedelta(round(shift_ms), unit="ms")
-                subset.at[index, "startTime"] = start
-                subset.at[index, "endTime"] = start + pd.to_timedelta(round(elapsed), unit="ms")
-                counts["rowsRetimed"] += 1
-            if value_columns:
-                override_rows.append([float(vector[position[c]]) for c in value_columns])
+            subset.at[index, "startTime"] = new_start
+            subset.at[index, "endTime"] = new_start + pd.to_timedelta(round(elapsed), unit="ms")
+            counts["rowsRetimed"] += 1
+            if new_start != start:
+                moved.append(index)
+                counts["rowsStartMoved"] += 1
             placed.append(index)
+        if not placed:
+            continue
         index = np.asarray(placed)
-        if time_injected:
-            realize._refresh_bins(subset, index)
-            realize._mark(subset, index, event_id, "endTime")
-            if "predecessor_gap_ms" in time_injected:
-                realize._mark(subset, index, event_id, "startTime")
-        if value_columns:
-            overrides.append(pd.DataFrame(override_rows, index=uids, columns=value_columns))
-            realize._mark(subset, index, event_id, "features")
+        realize._refresh_bins(subset, index)
+        realize._mark(subset, index, event_id, "endTime")
+        if moved:
+            realize._mark(subset, np.asarray(moved), event_id, "startTime")
         records.append({"event_id": event_id, "adapter": item.adapter, "process": item.process,
                         "start_bin": int(item.start_bin), "end_bin": int(item.start_bin) + FEATURE_MISMATCH_LENGTH - 1,
-                        "rows": int(len(uids)), "rows_in_interval": in_interval.get(event_id, int(len(uids))),
+                        "rows": int(len(placed)), "rows_in_interval": in_interval.get(event_id, int(len(uids))),
                         "rows_capped": in_interval.get(event_id, 0) > ADBENCH_MAX_ROWS_PER_EVENT,
-                        "max_rows_per_event": ADBENCH_MAX_ROWS_PER_EVENT})
+                        "max_rows_per_event": ADBENCH_MAX_ROWS_PER_EVENT, "space": space,
+                        "reference_basis": ref["basis"]})
     subset["injected"] = subset["event_id"].notna()
     table = pd.DataFrame(records)
-    over = pd.concat(overrides) if overrides else pd.DataFrame(columns=value_columns)
-    return Realization(table, subset, rows.iloc[0:0], overrides={"_": over},
-                       log={"rowsPlaced": int(sum(len(u) for _, u in per_event)), "vectorsUsed": cursor, **counts,
-                            "timeColumns": time_injected, "valueColumns": value_columns,
-                            "recomputedFromRows": [c for c in TIME_COLUMNS if c in columns]})
+    used = cursor
+    return Realization(table, subset, rows.iloc[0:0], overrides={},
+                       log={"rowsPlaced": int(counts["rowsRetimed"]), "vectorsUsed": used, **counts,
+                            "discardShare": counts["vectorsDiscarded"] / used if used else 0.0,
+                            "space": space, "spaceColumns": list(columns), "droppedEvents": dropped,
+                            "columnsKept": [c for c in columns if c in KEPT_COLUMNS],
+                            "recomputedFromRows": [c for c in TIME_COLUMNS if c in matrix.columns]})
 
 
 # ---------------------------------------------------------------- patch units
@@ -579,6 +787,10 @@ def numalogic_targets(context: BuildContext, plans: pd.DataFrame, work: Path) ->
     base = context.base
     base.bins[context.segment].to_parquet(work / "segment_bins.parquet", index=False)
     base.bins["train"].to_parquet(work / "train_bins.parquet", index=False)
+    # protocol difficulty.sizeReference: the size is computed against the placing segment (before injection) and also
+    # recorded against training, or the other way round
+    sized, recorded = ("train_bins", "segment_bins") if size_reference(context.protocol) == "training" \
+        else ("segment_bins", "train_bins")
     columns = ["event_id", "adapter", "process", "start_bin", "type", "level", "seed"]
     table = plans[columns].copy()
     table["magnitude"] = plans["magnitude"] if "magnitude" in plans else "rescaled"
@@ -586,7 +798,8 @@ def numalogic_targets(context: BuildContext, plans: pd.DataFrame, work: Path) ->
     done = _gen_run(context, ["research.evaluation.model_selection.generators.numalogic_gen", "--bins",
                               str(work / "segment_bins.parquet"), "--plan", str(work / "plan.parquet"), "--out-target",
                               str(work / "target.parquet"), "--out-events", str(work / "events.parquet"),
-                              "--reference-bins", str(work / "train_bins.parquet"),
+                              "--reference-bins", str(work / f"{sized}.parquet"),
+                              "--record-bins", str(work / f"{recorded}.parquet"),
                               "--elapsed-difficulty", elapsed_mode(context.protocol)])
     if done.returncode != 0:
         raise RuntimeError("numalogic_gen failed: " + done.stderr[-2000:])
@@ -596,6 +809,7 @@ def numalogic_targets(context: BuildContext, plans: pd.DataFrame, work: Path) ->
 
 def adbench_anomalies(context: BuildContext, matrix: np.ndarray, count: int, mode: str, seed: int,
                       columns: Sequence[int] | None, work: Path) -> dict:
+    """`count` anomaly vectors of `mode` fitted on `matrix` (the space matrix of the placing segment)."""
     fit_rows = context.protocol["injection"]["adbench"]["fitRows"]
     if mode != "dependency":
         return adbench.generate_anomalies(matrix, count, mode=mode, seed=seed, fit_rows=fit_rows, columns=columns)
@@ -622,6 +836,16 @@ def _event_frame(cell: Cell, batch: int, table: pd.DataFrame) -> pd.DataFrame:
     out["level"] = cell.level
     out["input"] = cell.input
     out["design_type"] = DESIGN_TYPES.get(cell.type, cell.type)
+    entry = cell_entry(cell)
+    out["user_type"] = entry["userType"] if entry else None
+    out["role"] = entry["role"] if entry else None
+    out["modification"] = entry["modification"] if entry else None
+    out["cause_card"] = entry["causeCard"] if entry else None
+    out["point_kind"] = difficulty.point_kind(cell.level, cell.type)
+    out["strength_rank"] = difficulty.strength_rank(cell.level)
+    if "strength_rule" not in out:
+        out["strength_rule"] = (f"ADBench {cell.type.removeprefix('adbench_')} (no strength knob)"
+                                if cell.generator == "adbench" else None)
     for column in ("realized_multiple", "x_median_elapsed"):  # always present (NaN when not a count / delay event)
         if column not in out:
             out[column] = np.nan
@@ -638,7 +862,7 @@ def _event_frame(cell: Cell, batch: int, table: pd.DataFrame) -> pd.DataFrame:
     x_median = out["x_median_elapsed"].astype("float64")
     if "x_median" in out:
         x_median = x_median.fillna(out["x_median"].astype("float64"))
-    flags = [claim_flags(cell, None if pd.isna(x) else float(x)) for x in x_median]
+    flags = [claim_flags(cell, None if pd.isna(x) else float(x), entry) for x in x_median]
     out["claim"] = [f[0] for f in flags]
     out["claim_reason"] = [f[1] for f in flags]
     out["structural"] = cell.type in STRUCTURAL_TYPES
@@ -676,9 +900,12 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
     manifest["settings"] = settings
     if context.gen_python is None and any(c.generator == "numalogic" or c.type == "adbench_dependency" for c in cells):
         raise RuntimeError("generation_env_python_required: Numalogic / ADBench dependency cells need --gen-python")
-    plans = {cell: plan_batches(ready, cell, seed=context.seed, ratio=injection["ratioOfScorableKeyMinutes"],
-                                per_cell=injection["minEventsPerCell"], guard=injection["guardMinutes"]) for cell in cells}
+    midnight = int(injection.get("midnightGuardMinutes", 0))
     rows = base.segment_rows(segment)
+    readies = {cell: _ready_for(cell, ready, rows, base, segment, protocol) for cell in cells}
+    plans = {cell: plan_batches(readies[cell], cell, seed=context.seed, ratio=injection["ratioOfScorableKeyMinutes"],
+                                per_cell=injection["minEventsPerCell"], guard=injection["guardMinutes"],
+                                midnight_guard=midnight) for cell in cells}
     # Numalogic: one generation-env call for every numalogic batch of this (plan, seed, segment)
     numa_cells = [c for c in cells if c.generator == "numalogic"]
     numa_events = numa_targets = None
@@ -694,12 +921,17 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
         if all(_ok(manifest, _batch_id(cell, b)) for b in range(len(plans[cell]))):
             continue
         matrix, _ = base.row_units[(segment, cell.input)]
-        sizes = [ADBENCH_VECTOR_MARGIN * sum(len(u) for _, u in adbench_rows(rows, plan, matrix)) for plan in plans[cell]]
+        entry = cell_entry(cell, protocol) or {}
+        times = base.time_values(segment)
+        sizes = [ADBENCH_VECTOR_MARGIN * sum(len(u) for _, u in adbench_rows(rows, plan, matrix, times=times,
+                                                                             space=entry.get("space")))
+                 for plan in plans[cell]]
         total = int(sum(sizes))
-        reference = matrix.to_numpy(dtype="float64")
-        mode = cell.type.removeprefix("adbench_")
-        columns = adbench.moving_columns(reference)["moving"] if cell.variant == "moving_only" else None
-        if not total or (columns is not None and mode == "dependency" and len(columns) < 2):
+        reference = adbench_space(base, segment, entry.get("space", "")).to_numpy(dtype="float64") \
+            if entry.get("space") in ADBENCH_SPACES else None
+        mode = entry.get("mode", cell.type.removeprefix("adbench_"))
+        columns = None
+        if not total or reference is None:
             continue  # the per-batch path records the reason
         try:
             # the draw covers every planned batch (not only the pending ones) with a seed of (seed, cell): a batch reads
@@ -713,10 +945,12 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
     per_cell, top_ups = injection["minEventsPerCell"], injection.get("topUpBatches", 3)
     attempts_max = int(injection.get("maxBatchAttempts", MAX_BATCH_ATTEMPTS))
 
-    def failed(batch_id: str, cell: Cell, error: Exception) -> None:
+    def failed(batch_id: str, cell: Cell, error: Exception, plan: pd.DataFrame) -> None:
+        # the planned events of a failed batch injected nothing: G3 counts them (reason batch_failed)
         before = manifest["batches"].get(batch_id, {}).get("attempts", 0)
         manifest["batches"][batch_id] = {"cell": cell.id, "status": "failed", "error": repr(error)[:300],
-                                         "attempts": int(before) + 1, "topUp": batch >= len(plans[cell])}
+                                         "attempts": int(before) + 1, "topUp": batch >= len(plans[cell]),
+                                         "planned": int(len(plan)), "log": dict(getattr(error, "log", {}) or {})}
 
     for cell in cells:
         batch = -1
@@ -742,34 +976,37 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
                 if done >= per_cell or batch >= len(plans[cell]) + top_ups:
                     break
                 cap = plans[cell][0].attrs["cap"]
-                planned = sum(e.get("planned", 0) for e in manifest["batches"].values() if e["cell"] == cell.id)
+                planned = sum(e.get("planned", 0) for e in manifest["batches"].values()
+                              if e["cell"] == cell.id and e.get("status") == "ok")
                 kept = done / planned if planned else 1.0  # share of planned events that changed something so far
-                plan = plan_one(ready, cell, seed=context.seed, batch=batch,
+                plan = plan_one(readies[cell], cell, seed=context.seed, batch=batch,
                                 count=math.ceil(1.2 * (per_cell - done) / max(kept, 0.05)), cap=cap,
-                                guard=injection["guardMinutes"])
+                                guard=injection["guardMinutes"], midnight_guard=midnight)
                 if not len(plan):
                     break
                 if cell.generator == "numalogic":
                     try:
                         cell_events, cell_targets, _ = numalogic_targets(context, plan, out / "_numalogic" / batch_id)
                     except Exception as error:
-                        failed(batch_id, cell, error)
+                        failed(batch_id, cell, error, plan)
                         continue
             started = time.perf_counter()
             try:
                 realized = _realize(context, cell, plan, rows, cell_events, cell_targets, out / "_work" / batch_id,
                                     batch=batch)
             except Exception as error:  # a generator failure is recorded for the cell, other cells go on
-                failed(batch_id, cell, error)
+                failed(batch_id, cell, error, plan)
                 log(f"[inject] {batch_id} failed: {error!r}")
                 continue
             event_table = _event_frame(cell, batch, realized.events) if len(realized.events) else pd.DataFrame()
             realized.events = event_table
+            dropped = dropped_events(plan, event_table, realized.log)
             patch = _patch(context, realized)
-            _save(out / batch_id, event_table, patch)
+            _save(out / batch_id, event_table, patch, realized)
             manifest["batches"][batch_id] = {"cell": cell.id, "status": "ok", "planned": int(len(plan)),
                                              "topUp": batch >= len(plans[cell]),
                                              "events": int(len(event_table)), "cap": plan.attrs.get("cap"),
+                                             "dropped": int(sum(dropped.values())), "droppedByReason": dropped,
                                              "seconds": round(time.perf_counter() - started, 2), **patch.info,
                                              "log": _short_log(realized.log)}
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1, default=_json_default), encoding="utf-8")
@@ -778,6 +1015,34 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
     manifest["cells"] = cell_states(manifest, cells, per_cell, attempts_max)
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1, default=_json_default), encoding="utf-8")
     return manifest
+
+
+def _ready_for(cell: Cell, ready: pd.DataFrame, rows: pd.DataFrame, base: dataset.Base, segment: str,
+               protocol: Mapping) -> pd.DataFrame:
+    """Ticks an event of the cell may be placed at: offset-space cells only on keys that have later rows of
+    multi-row transactions (`offset_eligible`) in the segment."""
+    entry = cell_entry(cell, protocol) or {}
+    if entry.get("space") not in OFFSET_SPACES:
+        return ready
+    keep = (rows["status"] == "S").to_numpy() & offset_eligible(rows, base.time_values(segment))
+    keys = set(zip(rows.loc[keep, "adapter"], rows.loc[keep, "process"]))
+    return ready[np.fromiter(((a, p) in keys for a, p in zip(ready["adapter"], ready["process"])), bool, len(ready))]
+
+
+def dropped_events(plan: pd.DataFrame, event_table: pd.DataFrame, log: Mapping) -> dict[str, int]:
+    """Planned events of a batch that did not survive (planned - kept), counted by reason: generator_no_change
+    (Numalogic left the event out), rows_unchanged (realize changed no row), no_row_in_interval / no_key_reference
+    (ADBench), no_change (other generators)."""
+    kept = set(event_table["event_id"]) if len(event_table) else set()
+    named = dict(log.get("droppedEvents", {}) or {})
+    unrealized = set(log.get("unrealizedEvents", []) or [])
+    out: dict[str, int] = {}
+    for event_id in plan["event_id"]:
+        if event_id in kept:
+            continue
+        reason = named.get(event_id) or ("rows_unchanged" if event_id in unrealized else "no_change")
+        out[reason] = out.get(reason, 0) + 1
+    return out
 
 
 def _cell_events(manifest: Mapping, cell: Cell) -> int:
@@ -834,8 +1099,11 @@ def _short_log(log: Mapping) -> dict:
             out["gapMedianRelDiff"] = gap.groupby("channel")["medianRelDiff"].median().to_dict() if len(gap) else {}
         elif key in ("unrealizedEvents",):
             out[key] = len(value)
-        elif key in ("rowsPlaced", "vectorsUsed", "vectorsDiscarded", "negativeElapsedDiscarded", "negativeGapDiscarded",
-                     "gapIgnoredNoPredecessor", "rowsRetimed", "timeColumns", "valueColumns", "adbench", "vectorDraws"):
+        elif key == "droppedEvents":
+            out["droppedEvents"] = len(value)
+        elif key in ("rowsPlaced", "vectorsUsed", "vectorsDiscarded", *DISCARD_REASONS, "discardShare",
+                     "gapIgnoredNoPredecessor", "rowsRetimed", "rowsStartMoved", "space", "columnsKept",
+                     "spaceColumns", "adbench", "vectorDraws", "vectorsConsumedAllDraws", "vectorsDiscardedAllDraws"):
             out[key] = value
     return out
 
@@ -852,10 +1120,13 @@ def _realize(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.Dat
     if cell.generator == "numalogic":
         ids = set(plan["event_id"])
         table = numa_events[numa_events["event_id"].isin(ids)] if numa_events is not None and len(numa_events) else pd.DataFrame()
+        missing = {e: "generator_no_change" for e in ids - set(table["event_id"] if len(table) else [])}
         if not len(table):
-            return Realization(pd.DataFrame(), rows.iloc[0:0], rows.iloc[0:0], log={"generated": 0})
+            return Realization(pd.DataFrame(), rows.iloc[0:0], rows.iloc[0:0], log={"generated": 0, "droppedEvents": missing})
         targets = numa_targets[numa_targets["event_id"].isin(ids)]
-        return realize_window_targets(rows, table.reset_index(drop=True), targets, context.seed)
+        out = realize_window_targets(rows, table.reset_index(drop=True), targets, context.seed)
+        out.log["droppedEvents"] = missing
+        return out
     if cell.generator == "local_benchmark":
         tables, targets = [], []
         segment_bins = base.bins[context.segment]
@@ -877,7 +1148,8 @@ def _realize(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.Dat
             return Realization(pd.DataFrame(), rows.iloc[0:0], rows.iloc[0:0])
         return realize_window_targets(rows, pd.DataFrame(tables), pd.concat(targets, ignore_index=True), context.seed)
     if cell.generator == "custom":
-        out = realize_feature_mismatch(rows, plan, base.elapsed_scales, cell.level, elapsed_mode(context.protocol))
+        sized, recorded = size_scales(base, context.segment, context.protocol)
+        out = realize_feature_mismatch(rows, plan, sized, cell.level, elapsed_mode(context.protocol), recorded)
         if len(out.events):
             out.events["elapsed_mode"] = elapsed_mode(context.protocol)
         return out
@@ -886,52 +1158,73 @@ def _realize(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.Dat
     if cell.generator == "server_p02":
         return realize_p02(rows, plan, _p02_fit(context), cell.level, context.seed)
     if cell.generator == "adbench":
-        matrix, _ = base.row_units[(context.segment, cell.input)]
-        reference = matrix.to_numpy(dtype="float64")
-        moving = adbench.moving_columns(reference)
-        mode = cell.type.removeprefix("adbench_")
-        columns = moving["moving"] if cell.variant == "moving_only" else None
-        if columns is not None and mode == "dependency" and len(columns) < 2:
-            raise ValueError("dependency_needs_two_moving_columns")
-        count = sum(len(u) for _, u in adbench_rows(rows, plan, matrix))
-        if not count:
-            return Realization(pd.DataFrame(), rows.iloc[0:0], rows.iloc[0:0])
-        need = ADBENCH_VECTOR_MARGIN * count
-        pool = context.pools.get(cell.id)
-        offsets = pool["offsets"] if pool else None
-        if pool is not None and batch + 1 < len(offsets) and offsets[batch + 1] - offsets[batch] >= need:
-            generated = pool["generated"]  # the planned batch's own slice of the cell draw
-            vectors = generated["anomalies"][offsets[batch]:offsets[batch + 1]]
-        else:  # top-up batch or no cell draw: its own draw, seeded by the batch
-            generated = adbench_anomalies(context, reference, need, mode, _seed(context.seed, cell.id, "batch", batch),
-                                          columns, work)
-            vectors = generated["anomalies"]
-        try:
-            realized = place_adbench(rows, plan, matrix, vectors, generated["injectedColumns"], base.row_state)
-            realized.log["vectorDraws"] = ADBENCH_VECTOR_MARGIN
-        except ValueError as error:  # more vectors discarded than the margin allows: fresh, larger draws (seeded by batch)
-            if str(error) != "not_enough_anomalies":
-                raise
-            realized = None
-            for factor in ADBENCH_RETRY_FACTORS:
-                generated = adbench_anomalies(context, reference, factor * count, mode,
-                                              _seed(context.seed, cell.id, "retry", batch, factor), columns, work)
-                try:
-                    realized = place_adbench(rows, plan, matrix, generated["anomalies"], generated["injectedColumns"],
-                                             base.row_state)
-                    break
-                except ValueError as again:
-                    if str(again) != "not_enough_anomalies":
-                        raise
-            if realized is None:
-                raise ValueError(f"adbench_vectors_mostly_impossible: fewer than {count} of "
-                                 f"{ADBENCH_RETRY_FACTORS[-1] * count} vectors are possible rows")
-            realized.log["vectorDraws"] = factor
-        realized.overrides = {cell.input: realized.overrides["_"]}
-        realized.log["adbench"] = {"injectedColumns": [matrix.columns[i] for i in generated["injectedColumns"]],
-                                   "movingShare": dict(zip(matrix.columns, moving["share"])), "variant": generated["variant"]}
-        return realized
+        return _realize_adbench(context, cell, plan, rows, work, batch)
     raise ValueError(f"unknown_generator:{cell.generator}")
+
+
+def _realize_adbench(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame, work: Path,
+                     batch: int) -> Realization:
+    base, segment = context.base, context.segment
+    entry = cell_entry(cell, context.protocol)
+    if entry is None or entry.get("space") not in ADBENCH_SPACES:
+        raise ValueError(f"adbench_cell_without_space:{cell.id}")
+    space, mode = entry["space"], entry["mode"]
+    matrix, _ = base.row_units[(segment, cell.input)]
+    reference = adbench_space(base, segment, space).to_numpy(dtype="float64")
+    row_reference, times = space_reference(base, segment, space), base.time_values(segment)
+    count = sum(len(u) for _, u in adbench_rows(rows, plan, matrix, times=times, space=space))
+    if not count:
+        return Realization(pd.DataFrame(), rows.iloc[0:0], rows.iloc[0:0],
+                           log={"droppedEvents": {e: "no_row_in_interval" for e in plan["event_id"]}})
+    need = ADBENCH_VECTOR_MARGIN * count
+    pool = context.pools.get(cell.id)
+    offsets = pool["offsets"] if pool else None
+    if pool is not None and batch + 1 < len(offsets) and offsets[batch + 1] - offsets[batch] >= need:
+        generated = pool["generated"]  # the planned batch's own slice of the cell draw
+        vectors = generated["anomalies"][offsets[batch]:offsets[batch + 1]]
+    else:  # top-up batch or no cell draw: its own draw, seeded by the batch
+        generated = adbench_anomalies(context, reference, need, mode, _seed(context.seed, cell.id, "batch", batch),
+                                      None, work)
+        vectors = generated["anomalies"]
+    consumed = discarded = 0
+    reasons = {reason: 0 for reason in DISCARD_REASONS}
+
+    def add_failed(error: NotEnoughVectors) -> None:
+        nonlocal consumed, discarded
+        consumed += error.consumed
+        discarded += int(error.counts.get("vectorsDiscarded", 0))
+        for reason in DISCARD_REASONS:
+            reasons[reason] += int(error.counts.get(reason, 0))
+
+    try:
+        realized = place_adbench(rows, plan, matrix, vectors, space, row_reference, times)
+        realized.log["vectorDraws"] = ADBENCH_VECTOR_MARGIN
+    except NotEnoughVectors as error:  # more vectors discarded than the margin allows: fresh, larger draws (seeded by batch)
+        add_failed(error)
+        realized = None
+        for factor in ADBENCH_RETRY_FACTORS:
+            generated = adbench_anomalies(context, reference, factor * count, mode,
+                                          _seed(context.seed, cell.id, "retry", batch, factor), None, work)
+            try:
+                realized = place_adbench(rows, plan, matrix, generated["anomalies"], space, row_reference, times)
+                break
+            except NotEnoughVectors as again:
+                add_failed(again)
+        if realized is None:
+            raise BatchFailed(f"adbench_vectors_mostly_impossible: fewer than {count} of "
+                              f"{ADBENCH_RETRY_FACTORS[-1] * count} vectors are possible rows",
+                              {"vectorsConsumedAllDraws": int(consumed), "vectorsDiscardedAllDraws": int(discarded),
+                               **reasons})
+        realized.log["vectorDraws"] = factor
+    # discard share and reasons over every draw of the batch (a failed draw is fully consumed)
+    realized.log["vectorsConsumedAllDraws"] = int(consumed + realized.log["vectorsUsed"])
+    realized.log["vectorsDiscardedAllDraws"] = int(discarded + realized.log["vectorsDiscarded"])
+    for reason in DISCARD_REASONS:
+        realized.log[reason] = int(realized.log.get(reason, 0)) + reasons[reason]
+    realized.overrides = {cell.input: pd.DataFrame()}  # the patch is built for the cell's own input only
+    realized.log["adbench"] = {"space": space, "mode": mode, "fitRows": generated.get("fitRows"),
+                               "variant": generated.get("variant"), "equivalence": "unverified"}
+    return realized
 
 
 def _patch(context: BuildContext, realized: Realization) -> Patch:
@@ -965,8 +1258,24 @@ def _patch(context: BuildContext, realized: Realization) -> Patch:
     return Patch(window, sequences, window_removed, row_tables, row_removed, info)
 
 
-def _save(directory: Path, event_table: pd.DataFrame, patch: Patch) -> None:
+CHANGED_ROW_COLUMNS = ("uid", "adapter", "process", "startTime", "endTime", "elapsed_ms", "status", "start_bin",
+                       "end_bin", "event_id", "clone_of", "changed")
+
+
+def _save(directory: Path, event_table: pd.DataFrame, patch: Patch, realized: Realization | None = None) -> None:
     directory.mkdir(parents=True, exist_ok=True)
+    if realized is not None and len(event_table):  # validity inputs (validity.py)
+        keys = set(zip(event_table["adapter"], event_table["process"]))
+        changed = realized.rows[realized.rows["event_id"].notna()] if "event_id" in realized.rows else realized.rows.iloc[0:0]
+        if len(changed):
+            changed = changed[np.fromiter(((a, p) in keys for a, p in zip(changed["adapter"], changed["process"])),
+                                          bool, len(changed))]
+        changed[[c for c in CHANGED_ROW_COLUMNS if c in changed.columns]].to_parquet(directory / "changed_rows.parquet",
+                                                                                     index=False)
+        removed = realized.removed["uid"].to_numpy(dtype=np.int64) if len(realized.removed) else np.zeros(0, np.int64)
+        np.save(directory / "removed_uids.npy", removed)
+        if realized.bins is not None:
+            realized.bins.to_parquet(directory / "event_bins.parquet", index=False)
     event_table.to_parquet(directory / "events.parquet", index=False)
     patch.window.to_parquet(directory / "window.parquet", index=False)
     np.save(directory / "sequences.npy", patch.sequences)

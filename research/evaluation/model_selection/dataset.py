@@ -123,6 +123,35 @@ class Base:
         keys = self.target_keys(segment)
         return np.fromiter(((a, p) in keys for a, p in zip(meta["adapter"], meta["process"])), bool, len(meta))
 
+    def segment_scales(self, segment: str) -> dict:
+        """`elapsed_scales` of the segment's own S rows before injection (protocol difficulty.sizeReference
+        'placing_segment': the size of an event is computed against the normal it is placed in)."""
+        if ("scales", segment) not in self._cache:
+            rows = self.segment_rows(segment)
+            self._cache[("scales", segment)] = elapsed_scales(rows[(rows["status"] == "S").to_numpy()])
+        return self._cache[("scales", segment)]
+
+    def time_values(self, segment: str) -> pd.DataFrame:
+        """`data.row_time_values` of the segment's rows before injection (index = frame index)."""
+        if ("timeValues", segment) not in self._cache:
+            self._cache[("timeValues", segment)] = data.row_time_values(self.segment_rows(segment))
+        return self._cache[("timeValues", segment)]
+
+    def row_reference(self, segment: str, *, offset_rows: bool = False) -> dict:
+        """Per key (adapter fallback) of the segment's S rows before injection: medians of log elapsed (ms, floor 1),
+        elapsed and transaction-start offset, and the observed [min, max] of predecessor gap (rows with a predecessor)
+        and offset (rows of transactions with >= 2 rows). Used by the ADBench spaces and the possible-row check.
+        `offset_rows`: only later rows of transactions of >= 2 rows (offset > 0; the Feature Mismatch main cell's rows)."""
+        key = ("rowReference", segment, bool(offset_rows))
+        if key not in self._cache:
+            rows, times = self.segment_rows(segment), self.time_values(segment)
+            if offset_rows:
+                keep = ((times["tx_rows"].fillna(1).to_numpy() >= 2)
+                        & (times["tx_offset"].fillna(0).to_numpy(dtype="float64") > 0))
+                rows, times = rows[keep], times[keep]
+            self._cache[key] = row_reference(rows, times)
+        return self._cache[key]
+
 
 def row_meta(frame: pd.DataFrame, matrix: pd.DataFrame) -> pd.DataFrame:
     rows = frame.loc[matrix.index]
@@ -184,6 +213,40 @@ def elapsed_scales(train_rows: pd.DataFrame) -> dict:
 
 def scale_for(scales: Mapping, adapter: str, process: str) -> difficulty.Scale | None:
     return scales["key"].get((adapter, process)) or scales["adapter"].get(adapter)
+
+
+def row_reference(rows: pd.DataFrame, times: pd.DataFrame) -> dict:
+    """See `Base.row_reference`. Returns {"key": {(adapter, process): entry}, "adapter": {adapter: entry}}; an entry
+    holds logMedian, median, offsetMedian, gapRange, offsetRange, n."""
+    keep = (rows["status"] == "S").to_numpy() & rows["elapsed_ms"].notna().to_numpy() & (rows["elapsed_ms"] >= 0).to_numpy()
+    table = pd.DataFrame({"adapter": rows["adapter"].to_numpy(), "process": rows["process"].to_numpy(),
+                          "elapsed": rows["elapsed_ms"].to_numpy(dtype="float64"),
+                          "gap": times["gap"].where(times["found"].astype(bool)).to_numpy(dtype="float64"),
+                          "offset": times["tx_offset"].where(times["tx_rows"] >= 2).to_numpy(dtype="float64")})[keep]
+    table["log"] = np.log(np.maximum(table["elapsed"].to_numpy(), 1.0))
+
+    def entries(columns):
+        out = {}
+        for key, group in table.groupby(columns, sort=False):
+            key = key if len(columns) > 1 else (key[0] if isinstance(key, tuple) else key)
+            gap, offset = group["gap"].dropna(), group["offset"].dropna()
+            out[key] = {"logMedian": float(group["log"].median()), "median": float(group["elapsed"].median()),
+                        "offsetMedian": float(offset.median()) if len(offset) else 0.0,
+                        "gapRange": (float(gap.min()), float(gap.max())) if len(gap) else None,
+                        "offsetRange": (float(offset.min()), float(offset.max())) if len(offset) else None,
+                        "n": int(len(group))}
+        return out
+
+    return {"key": entries(["adapter", "process"]), "adapter": entries(["adapter"])}
+
+
+def reference_for(reference: Mapping, adapter: str, process: str, min_rows: int = difficulty.MIN_VALUES_FOR_KEY) -> dict | None:
+    """Key entry of `row_reference` when it has >= min_rows rows, else the adapter entry (marked basis)."""
+    entry = reference["key"].get((adapter, process))
+    if entry is not None and entry["n"] >= min_rows:
+        return {**entry, "basis": "key"}
+    fallback = reference["adapter"].get(adapter)
+    return {**fallback, "basis": "adapter"} if fallback is not None else None
 
 
 def load(process_csv, split: Mapping[str, Sequence[str]], plan: str, *, lookback: int = 30, inputs: Sequence[str] = ("A", "B"),

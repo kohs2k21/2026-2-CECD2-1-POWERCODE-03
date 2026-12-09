@@ -21,8 +21,10 @@ time, peak process memory (sampled), seeds, package versions, git commit and pro
 Bundles: `row` / `window` (model runs; `--inject-only` builds the batches and stops), `cross` and `rq2` (computed from
 saved results by `aggregate.py`, no model runs; the full report goes to `runs/report/<plan>/<bundle>.json`, the
 terminal gets a summary), `speed-row` / `speed-window` (decision speed measured again alone, `speed_only`), `external`
-(the same models on FlowBench / IoT-SFC / RCAEval RE2, `external/run.py`; `--flowbench`, `--iot-sfc`, `--re2`) and `rq34` (RQ3 / RQ4 from saved
-results, `runs/report/<plan>/rq34.json`).
+(the same models on FlowBench / IoT-SFC / RCAEval RE2, `external/run.py`; `--flowbench`, `--iot-sfc`, `--re2`), `rq34` (RQ3 / RQ4 from saved
+results, `runs/report/<plan>/rq34.json`) and `validity` (synthetic validity checks, `validity.py`: one seed, the tuning
+segment by default, cells of roles main / aux / fallback; `--segment eval` re-checks G2 / G3 / G7 only;
+`--attempt` = 1..3, recorded; results under `runs/validity/<plan>/<segment>/s<seed>/a<attempt>/`).
 """
 from __future__ import annotations
 
@@ -669,7 +671,7 @@ def ensure_injections(base: dataset.Base, protocol: Mapping, plan: str, seeds: S
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bundle", choices=("row", "window", "cross", "rq2", "external", "rq34", "speed-row",
-                                             "speed-window"), required=True)
+                                             "speed-window", "validity"), required=True)
     parser.add_argument("--plan", default="main", help="split plan name in --splits (main | later)")
     parser.add_argument("--process", type=Path)
     parser.add_argument("--splits", type=Path)
@@ -697,7 +699,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--frames", nargs="*", default=["row", "window"], help="external: frames to run")
     parser.add_argument("--train-scopes", nargs="*", default=["normal_only", "unlabeled_all"],
                         help="external: training scopes (normal_only = main, unlabeled_all = sensitivity)")
-    parser.add_argument("--burst", type=Path, help="rq34: customer burst sample (.npz from `external.rq34 customer-burst`)")
+    parser.add_argument("--burst", type=Path, help="rq34 / validity: customer burst sample (.npz from `external.rq34 customer-burst`)")
+    parser.add_argument("--segment", choices=("tune", "eval"), default="tune",
+                        help="validity: tune = every check; eval = re-check G2 / G3 / G7 only")
+    parser.add_argument("--attempt", type=int, default=1, help="validity: 1 = first run, at most 3 (recorded)")
+    parser.add_argument("--roles", nargs="*", help="validity: cell roles to build and check (default protocol "
+                                                   "validity.rolesChecked)")
     args = parser.parse_args(argv)
     protocol = _paths.load_protocol()
     out = args.runs / args.bundle / args.plan
@@ -734,6 +741,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
         print(json.dumps({"report": str(target), **aggregate.report_summary(report)}, ensure_ascii=False, default=str))
+        return
+    if args.bundle == "validity":
+        try:
+            summary = run_validity(args, protocol)
+        except (SettingsMismatch, ValueError) as error:
+            parser.exit(2, f"{error}\n")
+        print(json.dumps(summary, ensure_ascii=False, default=str))
         return
     if args.bundle.startswith("speed-"):
         frame = args.bundle.removeprefix("speed-")
@@ -796,6 +810,52 @@ def main(argv: Sequence[str] | None = None) -> None:
             (out / f"{config.id}.failed.json").write_text(json.dumps({"config": config.id, "error": repr(error)[:2000]}),
                                                           encoding="utf-8")
             print(json.dumps({"config": config.id, "error": repr(error)[:300]}))
+
+
+VALIDITY_INPUTS = ("B", "Bx")  # the row inputs of the catalog cells (ADBench cells use B, the FM main cell Bx)
+
+
+def run_validity(args, protocol: Mapping, *, log=print) -> dict:
+    """`--bundle validity`: build the injection batches of one seed and segment (cache under
+    `<cache>/validity/<plan>/a<attempt>/s<seed>/<segment>`) and run every check (`validity.evaluate`)."""
+    from . import validity
+    from .external import rq34
+
+    if args.process is None or args.splits is None:
+        raise ValueError("validity needs --process and --splits")
+    if args.gen_python is None:
+        raise ValueError("validity needs --gen-python (Numalogic and ADBench dependency cells)")
+    if not 1 <= int(args.attempt) <= protocol["validity"]["maxAttempts"]:  # before anything is built
+        raise ValueError(f"attempt_outside_1_{protocol['validity']['maxAttempts']}")
+    seed = int((args.seeds or protocol["seeds"][:1])[0])
+    roles = args.roles or protocol["validity"]["rolesChecked"]
+    cells = injection.default_cells(protocol, inputs=VALIDITY_INPUTS, include=args.generators, roles=roles)
+    split = json.loads(args.splits.read_text(encoding="utf-8"))["plans"][args.plan]
+    keys = _busiest_keys(args.process, split, args.keys_limit) if args.keys_limit else None
+    base = dataset.load(args.process, split, args.plan, lookback=protocol["windowFrame"]["lookbackMinutes"],
+                        inputs=VALIDITY_INPUTS, keys=keys)
+    log(json.dumps({"base": {k: v for k, v in base.info.items() if k in ("rows", "keys", "rowUnits")},
+                    "timing": base.timing}, default=str))
+    settings = run_settings(provenance_sha(), args.plan, VALIDITY_INPUTS, cells, args.generators, args.keys_limit,
+                            args.gen_python, split=split, process=args.process)
+    cache = args.cache / "validity" / args.plan / f"a{args.attempt}" / f"s{seed}" / args.segment
+    context = injection.BuildContext(base, protocol, cache, args.gen_python, seed, args.segment, VALIDITY_INPUTS,
+                                     settings={**settings, "seed": seed, "segment": args.segment,
+                                               "attempt": int(args.attempt)})
+    started = time.perf_counter()
+    try:
+        manifest = injection.build(context, cells, log=log)
+    except RuntimeError as error:
+        if "injection_cache_settings_differ" in str(error):
+            raise SettingsMismatch(str(error)) from error
+        raise
+    built = round(time.perf_counter() - started, 1)
+    result = validity.evaluate(base, protocol, cache, cells, segment=args.segment, seed=seed, attempt=args.attempt,
+                               burst=rq34.load_burst(args.burst), plan=args.plan, log=log)
+    result["build"] = {"seconds": built, "cells": manifest.get("cells", {}), "keysLimit": args.keys_limit}
+    result["settings"] = {k: v for k, v in settings.items() if k not in ("cells",)}
+    out = args.runs / "validity" / args.plan / args.segment / f"s{seed}" / f"a{args.attempt}"
+    return {**validity.write(result, out), "seconds": round(time.perf_counter() - started, 1)}
 
 
 def speed_only(base: dataset.Base, protocol: Mapping, configs: Sequence, out: Path, *, threads: int) -> None:

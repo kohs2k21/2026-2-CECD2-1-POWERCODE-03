@@ -31,6 +31,9 @@ TEXT_COLUMNS = ("transactionId", "processId", "dependProcessId", "processHubId",
 COUNT_COLUMNS = ("successCount", "errorCount", "totalCount", "retryCount", "processCount", "PROCESS_TIME")
 ROW_FEATURES_A = ("total_count", "success_count", "error_count", "retry_count", "elapsed_ms", "error_ratio")
 ROW_FEATURES_B_ADD = ("elapsed_key_centered", "predecessor_gap_ms", "no_predecessor")
+ROW_FEATURES_BX_ADD = ("tx_start_offset_ms", "pred_elapsed_ratio")  # Feature Mismatch main cell only (protocol Bx)
+ROW_KINDS = ("A", "B", "Bx")
+TX_KEY = ["transactionId", "processHubId", "retryCount"]
 SEGMENTS = ("train", "tune", "eval", "excluded")
 
 
@@ -179,29 +182,32 @@ def _key_centered(frame: pd.DataFrame, state: Mapping) -> tuple[pd.Series, dict]
     return frame["elapsed_ms"] - reference, {"keys": int(len(table)), "fallbackRows": int(used_fallback.sum())}
 
 
-def _predecessor_values(frame: pd.DataFrame, removed: pd.DataFrame | None) -> tuple[pd.Series, pd.Series, int]:
-    gap, found = predecessor_gap(frame)
+def _predecessor_values(frame: pd.DataFrame, removed: pd.DataFrame | None) -> tuple[pd.DataFrame, int]:
+    """row_time_values of `frame`; clones (`clone_of`) take their source row's predecessor gap, predecessor elapsed and
+    transaction-start offset (their own transaction id is synthetic)."""
+    values = row_time_values(frame)
     inherited = 0
     if "clone_of" in frame and frame["clone_of"].notna().any():
         clones = frame["clone_of"].notna()
         sources = frame[~clones]
         if removed is not None and len(removed):
             sources = pd.concat([sources, removed[~removed["uid"].isin(sources["uid"])]], ignore_index=True)
-        source_gap, source_found = predecessor_gap(sources)
-        by_uid_gap = pd.Series(source_gap.to_numpy(), index=sources["uid"].to_numpy())
-        by_uid_found = pd.Series(source_found.to_numpy(), index=sources["uid"].to_numpy())
+        source_values = row_time_values(sources).set_axis(sources["uid"].to_numpy(), axis=0)
         wanted = frame.loc[clones, "clone_of"].astype("int64").to_numpy()
-        gap.loc[clones] = by_uid_gap.reindex(wanted).to_numpy()
-        found.loc[clones] = by_uid_found.reindex(wanted).fillna(False).astype(bool).to_numpy()
+        taken = source_values.reindex(wanted)
+        for column in ("gap", "pred_elapsed", "tx_offset"):
+            values.loc[clones, column] = taken[column].to_numpy()
+        values.loc[clones, "found"] = taken["found"].fillna(False).astype(bool).to_numpy()
         inherited = int(clones.sum())
-    return gap, found, inherited
+    return values, inherited
 
 
 def row_inputs(frame: pd.DataFrame, state: Mapping, kind: str = "A", *, removed: pd.DataFrame | None = None
                ) -> tuple[pd.DataFrame, dict]:
-    """Input A or B of `frame` with a fixed training state (`fit_row_inputs`). Rows with a missing value are dropped
-    (server skips them); index = frame index. For B see `input_b`."""
-    if kind not in ("A", "B"):
+    """Input A, B or Bx of `frame` with a fixed training state (`fit_row_inputs`). Rows with a missing value are dropped
+    (server skips them); index = frame index. For B see `input_b`; Bx = B + transaction-start offset + elapsed ratio to
+    the predecessor (protocol rowFrame.inputSets.Bx)."""
+    if kind not in ROW_KINDS:
         raise ValueError("invalid_input_kind")
     matrix = apply_group_centering(raw_features_a(frame), frame["adapterType"], state["groupMedians"])[list(ROW_FEATURES_A)]
     complete = matrix.notna().all(axis=1) & np.isfinite(matrix.to_numpy(dtype="float64")).all(axis=1)
@@ -210,9 +216,17 @@ def row_inputs(frame: pd.DataFrame, state: Mapping, kind: str = "A", *, removed:
     if kind == "A":
         return matrix, info
     key_centered, key_state = _key_centered(frame, state)
-    gap, found, inherited = _predecessor_values(frame, removed)
-    extra = pd.DataFrame({"elapsed_key_centered": key_centered, "predecessor_gap_ms": gap.where(found, 0.0),
+    times, inherited = _predecessor_values(frame, removed)
+    found = times["found"].astype(bool)
+    extra = pd.DataFrame({"elapsed_key_centered": key_centered, "predecessor_gap_ms": times["gap"].where(found, 0.0),
                           "no_predecessor": (~found).astype("float64")}, index=frame.index)
+    if kind == "Bx":
+        elapsed = frame["elapsed_ms"].astype("float64")
+        before = times["pred_elapsed"].astype("float64")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = elapsed / before.where(found & (before > 0))
+        extra["tx_start_offset_ms"] = times["tx_offset"].astype("float64")
+        extra["pred_elapsed_ratio"] = ratio.where(np.isfinite(ratio), 0.0).fillna(0.0)
     matrix = matrix.join(extra.loc[matrix.index])
     complete_b = matrix.notna().all(axis=1)
     info.update(keyCentered=key_state, droppedIncompleteB=int((~complete_b).sum()), clonesInherited=inherited,
@@ -241,10 +255,17 @@ def key_centered_elapsed(frame: pd.DataFrame, train_mask: pd.Series) -> tuple[pd
 def predecessor_gap(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
     """Gap (ms) from the end of the predecessor PROCESS (same transaction/hub/retry, process_id == this row's
     depend_process_id) to this row's start. Returns (gap, found). Ambiguous predecessors (more than one row) -> not found."""
-    ident = ["transactionId", "processHubId", "retryCount"]
+    gap, found, _ = predecessor_detail(frame)
+    return gap, found
+
+
+def predecessor_detail(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """`predecessor_gap` plus the predecessor's elapsed in ms (NaN when not found)."""
+    ident = TX_KEY
     left = frame[ident + ["dependProcessId", "startTime"]].copy()
     left["_row"] = np.arange(len(frame))
-    right = frame[ident + ["processId", "endTime"]].rename(columns={"processId": "dependProcessId", "endTime": "_predEnd"})
+    right = frame[ident + ["processId", "endTime", "startTime"]].rename(
+        columns={"processId": "dependProcessId", "endTime": "_predEnd", "startTime": "_predStart"})
     for column in ("dependProcessId",):
         left[column] = left[column].astype("object")
         right[column] = right[column].astype("object")
@@ -256,14 +277,30 @@ def predecessor_gap(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
     right = right[right["_n"] == 1].drop(columns="_n")
     merged = left[left["dependProcessId"].notna()].merge(right, on=ident + ["dependProcessId"], how="left")
     gap = pd.Series(np.nan, index=range(len(frame)), dtype="float64")
+    before = pd.Series(np.nan, index=range(len(frame)), dtype="float64")
     found = pd.Series(False, index=range(len(frame)))
     ok = merged["_predEnd"].notna()
     rows = merged.loc[ok, "_row"].to_numpy()
     gap.iloc[rows] = ((merged.loc[ok, "startTime"] - merged.loc[ok, "_predEnd"]).dt.total_seconds() * 1000).to_numpy()
+    before.iloc[rows] = ((merged.loc[ok, "_predEnd"] - merged.loc[ok, "_predStart"]).dt.total_seconds() * 1000).to_numpy()
     found.iloc[rows] = True
     gap.index = frame.index
     found.index = frame.index
-    return gap, found
+    before.index = frame.index
+    return gap, found, before
+
+
+def row_time_values(frame: pd.DataFrame) -> pd.DataFrame:
+    """Per row: predecessor gap / found / predecessor elapsed (`predecessor_detail`), transaction-start offset
+    `tx_offset` = START - earliest START of the same transaction/hub/retry (ms, >= 0) and `tx_rows` = rows of that
+    transaction. Index = frame index."""
+    gap, found, before = predecessor_detail(frame)
+    keys = [frame[c].astype("object") for c in TX_KEY]
+    first = frame.groupby(keys, dropna=False, sort=False)["startTime"].transform("min")
+    size = frame.groupby(keys, dropna=False, sort=False)["startTime"].transform("size")
+    offset = (frame["startTime"] - first).dt.total_seconds() * 1000
+    return pd.DataFrame({"gap": gap, "found": found, "pred_elapsed": before, "tx_offset": offset.astype("float64"),
+                         "tx_rows": size.astype("int64")}, index=frame.index)
 
 
 def input_b(frame: pd.DataFrame, train_mask: pd.Series, centered: Sequence[str] = ROW_FEATURES_A, *,

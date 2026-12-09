@@ -1,5 +1,5 @@
 {
-  "version": "model-selection-protocol-v8",
+  "version": "model-selection-protocol-v9",
   "note": "No customer values here. Data paths and split dates are passed on the command line (--process, --transaction, --splits).",
   "splitsFileExample": {
     "note": "Fictitious dates; the real file lives outside Git and is passed with --splits. Plans: main (default) and later (sensitivity); the old plan with whole-system zero-traffic tuning days is not used",
@@ -99,6 +99,20 @@
           "transaction_share": "whole-transaction END is after the row END almost always: not known at decision time"
         },
         "scaler": "RobustScaler"
+      },
+      "Bx": {
+        "base": "B",
+        "add": [
+          "tx_start_offset_ms",
+          "pred_elapsed_ratio"
+        ],
+        "definitions": {
+          "tx_start_offset_ms": "START - earliest START among the PROCESS rows of the same transaction/hub/retry (>= 0; the earliest row has 0). The TRANSACTION table START is not read: some PROCESS rows start before it, and the PROCESS-row start needs no second file and is known when the row starts",
+          "pred_elapsed_ratio": "elapsed / elapsed of the unique predecessor row (same rule as predecessor_gap_ms); 0 when there is no predecessor or its elapsed <= 0"
+        },
+        "use": "only the Feature Mismatch main cell (ADBench dependency) and the row configurations that score it; every other cell keeps input B",
+        "recomputeAfterInjection": true,
+        "scaler": "RobustScaler"
       }
     },
     "ruleQuantile": 0.99
@@ -119,107 +133,665 @@
   "injection": {
     "ratioOfScorableKeyMinutes": 0.01,
     "guardMinutes": 40,
+    "midnightGuardMinutes": 30,
+    "midnightGuardNote": "no event minute may fall in the first midnightGuardMinutes minutes after midnight (KST): arrivals dip there every day",
     "balance": "cell",
-    "balanceNote": "'cell' = same requested count per (type, level) cell = max(minEventsPerCell, ratio-based count / cells); cells that cannot be filled on the target keys report the filled count",
-    "levels": [
-      "hard",
-      "medium",
-      "easy"
-    ],
-    "windowTypes": [
-      "sudden_spike_count",
-      "sudden_spike_count_elapsed",
-      "zero_drop",
-      "gradual_drift"
-    ],
-    "rowTypes": {
-      "feature_mismatch_row_elapsed": {
-        "sigma": {
-          "hard": 2.0,
-          "medium": 3.0,
-          "easy": 5.0
-        }
+    "balanceNote": "'cell' = same requested count per cell = max(minEventsPerCell, ratio-based count / cells); cells that cannot be filled on the target keys report the filled count",
+    "roles": {
+      "main": "the paired public-generator cell of a type (redesign mapping table): used for conclusions when the validity check passes",
+      "aux": "second pairing of a type: used next to the main cell when the validity check passes, reported apart",
+      "fallback": "custom cell kept buildable for a main cell that may fail its type check (zero-drop full stop): used as the claim cell of a point, marked custom, only when the main cell of that point fails G7 on the TUNING segment (validity.fallbackSwitch); otherwise shown only",
+      "cross": "custom / repository generators: cross-check only, scores marked custom, never a conclusion cell",
+      "reference": "reference cells (native size, partial drop, count loss): shown, never a conclusion cell"
+    },
+    "modificationLevels": {
+      "original": "public code called with its defaults; only position and columns chosen",
+      "parameters_only": "public code unchanged; settings (size, ratio, direction, alpha) or a transform before / after (log space, floor at 0, rescaling) changed",
+      "structure_change": "a calculation the public code does not have (linear trend in an interval, row clones, placing in a time interval); also when only a part is borrowed",
+      "custom": "no public counterpart (own or repository generator)",
+      "rule": "a cell's modification is the most changed of its parts; placing in a time interval and cloning or removing rows are structure_change"
+    },
+    "cells": [
+      {
+        "generator": "numalogic",
+        "type": "sudden_spike_count",
+        "userType": "sudden_spike",
+        "frame": "window",
+        "role": "main",
+        "points": [
+          "x1_2",
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "original",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: Numalogic global, sign +, arrivals",
+          "size": "parameters_only: rescaled to the strength point",
+          "rows": "structure_change: the window target is realized by cloning rows of the key"
+        },
+        "causeCard": "spike_count",
+        "publicSource": "numalogic 0.13.2 AnomalyGenerator global",
+        "structural": true
       },
-      "feature_mismatch_row_count_loss": {
-        "loss": {
-          "hard": 0.05,
-          "medium": 0.2,
-          "easy": 0.5
-        }
+      {
+        "generator": "numalogic",
+        "type": "sudden_spike_count_elapsed",
+        "userType": "sudden_spike",
+        "frame": "window",
+        "role": "main",
+        "points": [
+          "x1_2",
+          "x1_5",
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "original",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: Numalogic collective, sign +, arrivals + elapsed_p95",
+          "size": "parameters_only: rescaled to the strength point",
+          "rows": "structure_change: row clones and stretched row elapsed"
+        },
+        "causeCard": "spike_count_elapsed",
+        "publicSource": "numalogic 0.13.2 AnomalyGenerator collective"
+      },
+      {
+        "generator": "numalogic",
+        "type": "sudden_spike_count_elapsed",
+        "userType": "sudden_spike",
+        "frame": "window",
+        "role": "reference",
+        "points": [
+          "medium"
+        ],
+        "variant": "native",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: Numalogic collective with its own size (not rescaled)",
+          "rows": "structure_change: row clones and stretched row elapsed"
+        },
+        "causeCard": "spike_count_elapsed",
+        "publicSource": "numalogic 0.13.2 AnomalyGenerator collective"
+      },
+      {
+        "generator": "adbench",
+        "type": "adbench_global_elapsed",
+        "userType": "sudden_spike",
+        "frame": "row",
+        "role": "main",
+        "points": [
+          "single"
+        ],
+        "variant": "log_space",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: ADBench Global (uniform over [min x 1.1, max x 1.1] of the fitted normal)",
+          "space": "parameters_only: log elapsed minus the key log median (placing segment)",
+          "placement": "structure_change: rows of one key in a 10-minute interval (at most maxRowsPerEvent)"
+        },
+        "causeCard": "spike_row_global",
+        "publicSource": "ADBench generate_realistic_synthetic global",
+        "mode": "global",
+        "space": "log_elapsed",
+        "input": "B",
+        "pairing": "our interpretation: the source report does not name the ADBench kind for Spike"
+      },
+      {
+        "generator": "adbench",
+        "type": "adbench_local_elapsed",
+        "userType": "sudden_spike",
+        "frame": "row",
+        "role": "aux",
+        "points": [
+          "single"
+        ],
+        "variant": "log_space",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: ADBench Local (GMM covariance x alpha)",
+          "space": "parameters_only: log elapsed minus the key log median (placing segment)",
+          "placement": "structure_change: rows of one key in a 10-minute interval"
+        },
+        "causeCard": "spike_row_local",
+        "publicSource": "ADBench generate_realistic_synthetic local",
+        "mode": "local",
+        "space": "log_elapsed",
+        "input": "B",
+        "pairing": "our interpretation"
+      },
+      {
+        "generator": "numalogic",
+        "type": "zero_drop_global",
+        "userType": "zero_drop",
+        "frame": "window",
+        "role": "main",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "original",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: Numalogic global, sign -, arrivals, Numalogic's own size",
+          "size": "parameters_only: floor at 0 (counts cannot be negative); length = strength point",
+          "rows": "structure_change: rows starting in the minute are removed"
+        },
+        "causeCard": "zero_drop_global",
+        "publicSource": "numalogic 0.13.2 AnomalyGenerator global",
+        "structural": true,
+        "note": "whether the floor reaches 0 is measured per event (zero_minute_share); G7 decides between this cell and the full stop"
+      },
+      {
+        "generator": "numalogic",
+        "type": "zero_drop",
+        "userType": "zero_drop",
+        "frame": "window",
+        "role": "fallback",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "custom",
+        "modification": "custom",
+        "modificationParts": {
+          "generation": "custom: every arrival of the interval removed (full stop); no public counterpart",
+          "rows": "structure_change: rows starting in the interval are removed"
+        },
+        "causeCard": "zero_drop_full_stop",
+        "publicSource": "none (custom)",
+        "structural": true,
+        "note": "kept buildable: used only when the validity run shows that zero_drop_global does not reach 0 (switch rule: validity.fallbackSwitch, decided on the tuning segment only)"
+      },
+      {
+        "generator": "numalogic",
+        "type": "gradual_drift",
+        "userType": "gradual_drift",
+        "frame": "window",
+        "role": "main",
+        "points": [
+          "x1_2",
+          "x1_5",
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "structure_change",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "structure_change: Numalogic SyntheticTSGenerator.trend() (slope x time) added inside the event interval only; not a public anomaly generator",
+          "size": "slope set so that the last minute reaches the strength point",
+          "rows": "structure_change: stretched row elapsed"
+        },
+        "causeCard": "drift_trend",
+        "publicSource": "numalogic 0.13.2 SyntheticTSGenerator.trend (borrowed calculation)",
+        "publicPrototype": false
+      },
+      {
+        "generator": "adbench",
+        "type": "adbench_cluster_elapsed",
+        "userType": "gradual_drift",
+        "frame": "row",
+        "role": "aux",
+        "points": [
+          "single"
+        ],
+        "variant": "ratio_space",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: ADBench Cluster (GMM means x alpha)",
+          "space": "parameters_only: elapsed / key median (placing segment), so means x alpha = about alpha x the key median",
+          "placement": "structure_change: rows of one key in a 10-minute interval"
+        },
+        "causeCard": "drift_row_cluster",
+        "publicSource": "ADBench generate_realistic_synthetic cluster",
+        "mode": "cluster",
+        "space": "elapsed_ratio",
+        "input": "B",
+        "pairing": "our interpretation: end state of a drift"
+      },
+      {
+        "generator": "adbench",
+        "type": "adbench_dependency",
+        "userType": "feature_mismatch",
+        "frame": "row",
+        "role": "main",
+        "points": [
+          "single"
+        ],
+        "variant": "log_space",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: ADBench Dependency (vine copula normal, anomalies drawn per column from a KDE)",
+          "space": "parameters_only: log elapsed minus the key log median, transaction-start offset minus the key median; fitted on later rows of transactions of two or more rows only, with that row set's key reference (placing segment)",
+          "rowMapping": "structure_change: only the elapsed of each Dependency vector is written to the row (END = START + elapsed); the drawn offset is not used and the row keeps its START, so its own offset. Drawing one of the two columns independently of the other gives the same joint law as drawing both apart (two columns), and the predecessor gap does not move (decided rule)",
+          "placement": "structure_change: later rows of transactions of two or more rows of one key in a 10-minute interval"
+        },
+        "causeCard": "fm_dependency",
+        "publicSource": "ADBench generate_realistic_synthetic dependency",
+        "mode": "dependency",
+        "space": "log_elapsed_offset",
+        "input": "Bx",
+        "note": "the relation is broken by an elapsed drawn apart from the row's own offset; whether it is broken enough is the FM check (relation-out share over every injected row, weaker rank correlation)"
+      },
+      {
+        "generator": "adbench",
+        "type": "adbench_local",
+        "userType": "feature_mismatch",
+        "frame": "row",
+        "role": "aux",
+        "points": [
+          "single"
+        ],
+        "variant": "log_space",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: ADBench Local",
+          "space": "parameters_only: log elapsed minus the key log median, predecessor gap in ms",
+          "placement": "structure_change: rows of one key in a 10-minute interval"
+        },
+        "causeCard": "fm_row_local",
+        "publicSource": "ADBench generate_realistic_synthetic local",
+        "mode": "local",
+        "space": "log_elapsed_gap",
+        "input": "B"
+      },
+      {
+        "generator": "numalogic",
+        "type": "feature_mismatch_window",
+        "userType": "feature_mismatch",
+        "frame": "window",
+        "role": "aux",
+        "points": [
+          "medium"
+        ],
+        "variant": "fixed_value",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: Numalogic causal on completions and fail_rate",
+          "size": "parameters_only: direction fixed (completions down, fail rate up); fail-rate step is a fixed size (sigma floor)",
+          "rows": "structure_change: delayed completions, STATUS F"
+        },
+        "causeCard": "fm_window_causal",
+        "publicSource": "numalogic 0.13.2 AnomalyGenerator causal"
+      },
+      {
+        "generator": "custom",
+        "type": "feature_mismatch_elapsed",
+        "userType": "feature_mismatch",
+        "frame": "row",
+        "role": "cross",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "custom",
+        "modification": "custom",
+        "modificationParts": {
+          "generation": "custom: row elapsed shifted by the strength point (log space)"
+        },
+        "causeCard": "cross_elapsed_shift",
+        "publicSource": "none (custom)"
+      },
+      {
+        "generator": "server_p02",
+        "type": "p02_delay",
+        "userType": "feature_mismatch",
+        "frame": "row",
+        "role": "cross",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "relaxed_parent",
+        "modification": "custom",
+        "modificationParts": {
+          "generation": "repository server profile P02 delay multipliers 1.5 / 2 / 3 (parent check relaxed)"
+        },
+        "causeCard": "cross_p02",
+        "publicSource": "repository server profile (not public)"
+      },
+      {
+        "generator": "local_benchmark",
+        "type": "time_burst",
+        "userType": "sudden_spike",
+        "frame": "window",
+        "role": "cross",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "custom",
+        "modification": "custom",
+        "modificationParts": {
+          "generation": "repository earlier benchmark constants on the real normal series"
+        },
+        "causeCard": "cross_time_burst",
+        "publicSource": "repository earlier benchmark (not public)",
+        "structural": true
+      },
+      {
+        "generator": "local_benchmark",
+        "type": "input_stop",
+        "userType": "zero_drop",
+        "frame": "window",
+        "role": "cross",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "custom",
+        "modification": "custom",
+        "modificationParts": {
+          "generation": "repository earlier benchmark constants on the real normal series"
+        },
+        "causeCard": "cross_input_stop",
+        "publicSource": "repository earlier benchmark (not public)",
+        "structural": true
+      },
+      {
+        "generator": "local_benchmark",
+        "type": "gradual_degradation",
+        "userType": "gradual_drift",
+        "frame": "window",
+        "role": "cross",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "custom",
+        "modification": "custom",
+        "modificationParts": {
+          "generation": "repository earlier benchmark constants on the real normal series"
+        },
+        "causeCard": "cross_gradual_degradation",
+        "publicSource": "repository earlier benchmark (not public)",
+        "structural": false
+      },
+      {
+        "generator": "numalogic",
+        "type": "partial_drop",
+        "userType": "zero_drop",
+        "frame": "window",
+        "role": "reference",
+        "points": [
+          "half"
+        ],
+        "variant": "reference",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: Numalogic global, sign -, to half the active median",
+          "rows": "structure_change: rows starting in the interval are removed"
+        },
+        "causeCard": "reference_partial_drop",
+        "publicSource": "numalogic 0.13.2 AnomalyGenerator global"
+      },
+      {
+        "generator": "row_effect",
+        "type": "count_loss",
+        "userType": "feature_mismatch",
+        "frame": "row",
+        "role": "reference",
+        "points": [
+          "medium"
+        ],
+        "variant": "fixed_value",
+        "modification": "custom",
+        "modificationParts": {
+          "generation": "custom: success_count x (1 - loss)",
+          "rows": "custom: success_count of the interval's rows lowered"
+        },
+        "causeCard": "reference_count_loss",
+        "publicSource": "none (custom)"
+      }
+    ],
+    "causeCards": {
+      "spike_count": {
+        "userType": "sudden_spike",
+        "fault": "traffic surge, L7 DDoS, infinite loop (source report 3.3 cause column)",
+        "value": "arrivals per minute of one key",
+        "direction": "up",
+        "duration": "10 minutes",
+        "size": "strength point x the key's active-minute median arrivals",
+        "causeFit": "ok"
+      },
+      "spike_count_elapsed": {
+        "userType": "sudden_spike",
+        "fault": "traffic surge, L7 DDoS, infinite loop (source report 3.3 cause column)",
+        "value": "arrivals and elapsed p95 per minute of one key",
+        "direction": "both up",
+        "duration": "10 minutes",
+        "size": "arrivals: strength point x active median; elapsed: the strength point (sigma distance or multiple, whichever is larger)",
+        "causeFit": "ok"
+      },
+      "spike_row_global": {
+        "userType": "sudden_spike",
+        "fault": "traffic surge, L7 DDoS, infinite loop (source report 3.3 cause column): only their elapsed side",
+        "value": "elapsed of the key's rows in a 10-minute interval; the row count stays the same",
+        "direction": "both: elapsed drawn uniformly over the extended range of the fitted log elapsed, so rows can be faster or slower than normal (the public generator has no direction)",
+        "duration": "10 minutes",
+        "size": "no strength knob (ADBench Global)",
+        "causeFit": "weak"
+      },
+      "spike_row_local": {
+        "userType": "sudden_spike",
+        "fault": "traffic surge, L7 DDoS, infinite loop (source report 3.3 cause column): only their elapsed side",
+        "value": "elapsed of the key's rows in a 10-minute interval; the row count stays the same",
+        "direction": "both: elapsed drawn with a wider spread (covariance x alpha), faster or slower than normal",
+        "duration": "10 minutes",
+        "size": "no strength knob (alpha fixed)",
+        "causeFit": "weak"
+      },
+      "zero_drop_global": {
+        "userType": "zero_drop",
+        "fault": "L4 disconnection, process down, deadlock (source report 3.3 cause column)",
+        "value": "arrivals per minute of one key",
+        "direction": "down, floored at 0",
+        "duration": "3 / 10 / 30 minutes",
+        "size": "Numalogic's own size; reaching 0 is measured",
+        "causeFit": "ok"
+      },
+      "zero_drop_full_stop": {
+        "userType": "zero_drop",
+        "fault": "L4 disconnection, process down, deadlock (source report 3.3 cause column)",
+        "value": "arrivals per minute of one key",
+        "direction": "to 0 (full stop)",
+        "duration": "3 / 10 / 30 minutes",
+        "size": "every arrival removed",
+        "causeFit": "ok"
+      },
+      "drift_trend": {
+        "userType": "gradual_drift",
+        "fault": "memory leak, connection pool exhaustion, I/O bottleneck (source report 3.3 cause column)",
+        "value": "elapsed p95 per minute of one key",
+        "direction": "up, linear in time",
+        "duration": "60 minutes",
+        "size": "the last minute reaches the strength point",
+        "causeFit": "ok"
+      },
+      "drift_row_cluster": {
+        "userType": "gradual_drift",
+        "fault": "memory leak, connection pool exhaustion, I/O bottleneck (source report 3.3 cause column): their end state only, not the gradual part",
+        "value": "elapsed of the key's rows in a 10-minute interval",
+        "direction": "up: a step to an end state for the whole interval, no ramp (cluster means x alpha, alpha = 5: about 5 x the key median)",
+        "duration": "10 minutes",
+        "size": "no strength knob (alpha fixed at 5)",
+        "causeFit": "weak"
+      },
+      "fm_dependency": {
+        "userType": "feature_mismatch",
+        "fault": "source report 3.3 cause column: routing error (timeout and partial loss, in the same column, are left out: they do not have this shape)",
+        "reading": "our reading, not in the source: a routed-wrong call takes an elapsed that does not fit where the row sits in its transaction (e.g. a wrong call order)",
+        "value": "elapsed of rows that are not the first row of a transaction of two or more rows (10-minute interval of one key); their transaction-start offset stays as it was",
+        "direction": "relation broken: the elapsed is drawn alone from its normal marginal (both directions), apart from the row's own offset",
+        "duration": "10 minutes",
+        "size": "no strength knob (ADBench Dependency)",
+        "causeFit": "weak"
+      },
+      "fm_row_local": {
+        "userType": "feature_mismatch",
+        "fault": "external API timeout, routing error (source report 3.3 cause column): matches a timeout only weakly",
+        "value": "elapsed and predecessor gap of the key's rows in a 10-minute interval",
+        "direction": "both: wider spread of elapsed and predecessor gap, faster or slower than normal",
+        "duration": "10 minutes",
+        "size": "no strength knob (alpha fixed)",
+        "causeFit": "weak"
+      },
+      "fm_window_causal": {
+        "userType": "feature_mismatch",
+        "fault": "external API timeout, partial loss, routing error (source report 3.3 cause column)",
+        "value": "completions and fail rate per minute",
+        "direction": "completions down, then fail rate up",
+        "duration": "about 10 minutes per column, staggered",
+        "size": "fixed fail-rate step (sigma floor)",
+        "causeFit": "ok"
+      },
+      "cross_elapsed_shift": {
+        "userType": "feature_mismatch",
+        "fault": "cross-check (custom)",
+        "value": "row elapsed",
+        "direction": "up",
+        "duration": "10 minutes",
+        "size": "strength point",
+        "causeFit": "ok"
+      },
+      "cross_p02": {
+        "userType": "feature_mismatch",
+        "fault": "cross-check (server profile)",
+        "value": "row elapsed",
+        "direction": "up",
+        "duration": "10 minutes",
+        "size": "x1.5 / 2 / 3",
+        "causeFit": "ok"
+      },
+      "cross_time_burst": {
+        "userType": "sudden_spike",
+        "fault": "cross-check (earlier benchmark)",
+        "value": "arrivals",
+        "direction": "up",
+        "duration": "5 / 8 / 12 minutes",
+        "size": "earlier benchmark constants",
+        "causeFit": "ok"
+      },
+      "cross_input_stop": {
+        "userType": "zero_drop",
+        "fault": "cross-check (earlier benchmark)",
+        "value": "arrivals",
+        "direction": "down",
+        "duration": "5 / 10 / 20 minutes",
+        "size": "earlier benchmark constants",
+        "causeFit": "ok"
+      },
+      "cross_gradual_degradation": {
+        "userType": "gradual_drift",
+        "fault": "cross-check (earlier benchmark)",
+        "value": "elapsed p95",
+        "direction": "up",
+        "duration": "20 / 30 / 40 minutes",
+        "size": "earlier benchmark constants",
+        "causeFit": "ok"
+      },
+      "reference_partial_drop": {
+        "userType": "zero_drop",
+        "fault": "reference",
+        "value": "arrivals",
+        "direction": "down",
+        "duration": "10 minutes",
+        "size": "half the active median",
+        "causeFit": "ok"
+      },
+      "reference_count_loss": {
+        "userType": "feature_mismatch",
+        "fault": "reference",
+        "value": "success_count",
+        "direction": "down",
+        "duration": "10 minutes",
+        "size": "x (1 - 0.2)",
+        "causeFit": "ok"
       }
     },
+    "zeroElapsedRows": "never created: a realized elapsed below 1 ms is an impossible value (0 ms rows are a shape this round does not build)",
     "adbench": {
-      "modes": [
-        "local",
-        "global",
-        "cluster",
-        "dependency"
-      ],
       "alpha": 5,
       "percentage": 0.1,
       "fitRows": 2000,
-      "claimModes": [
-        "dependency"
-      ],
-      "robustnessOnlyModes": [
-        "local",
-        "global",
-        "cluster"
-      ],
-      "columnRule": {
-        "variant": "moving_only",
-        "movingShare": 0.01,
-        "rule": "a column is injected only when >= 1% of normal rows differ from its median; 0/1 indicator columns never",
-        "fixedValueVariant": "all non-constant columns (earlier behaviour): marked variant=fixed_value, not used for performance claims",
-        "placement": "anomaly vectors go to the S rows of one key that start in a 10-minute interval, at most maxRowsPerEvent rows per event (seeded choice; the event table records rows, rows_in_interval, rows_capped). Time-derived columns are turned into row times and the row inputs are recomputed from the rows: one processing time per row (from elapsed_ms, + adapter median), END = START + elapsed, so elapsed_key_centered always means the same time; a predecessor gap only moves START of a row that has a predecessor (no predecessor -> gap 0, injected gap ignored and counted); a vector with a negative elapsed, or a negative gap for a row with a predecessor, is discarded and the next one used (counted). Other injected columns (input A fixed_value variant) are written as values",
-        "dependencyWithInputA": "skipped (input A has fewer than two moving columns)"
+      "fitRowsFrom": "S rows of the placing segment's target keys (pre-injection); a space with a gap column uses rows with a predecessor; an offset space uses only later rows of transactions of two or more rows, with the key reference of that same row set",
+      "spaces": {
+        "log_elapsed": {
+          "columns": [
+            "log_elapsed"
+          ],
+          "drivers": {
+            "log_elapsed": "elapsed = exp(v + key log median)"
+          }
+        },
+        "elapsed_ratio": {
+          "columns": [
+            "elapsed_ratio"
+          ],
+          "drivers": {
+            "elapsed_ratio": "elapsed = v x key median"
+          }
+        },
+        "log_elapsed_gap": {
+          "columns": [
+            "log_elapsed",
+            "gap"
+          ],
+          "drivers": {
+            "log_elapsed": "elapsed",
+            "gap": "START = predecessor END + v (rows with a predecessor; others keep their START, counted)"
+          }
+        },
+        "log_elapsed_offset": {
+          "columns": [
+            "log_elapsed",
+            "tx_offset"
+          ],
+          "drivers": {
+            "log_elapsed": "elapsed: END = START + elapsed",
+            "tx_offset": "fitted and drawn, not written back: the row keeps its START and its offset"
+          }
+        }
       },
+      "keyReference": "key medians (log elapsed, elapsed, transaction-start offset) and the observed range of predecessor gap come from the S rows of the PLACING segment before injection (the normal the anomaly is made from); an offset space uses only later rows of transactions of two or more rows; adapter values when the key has fewer than 30 rows",
+      "possibleRow": "a vector is used only when the realized row is possible: elapsed >= 1 ms after rounding, END >= START, predecessor gap inside the key's observed range (negative values included) when the gap drives START. Otherwise it is discarded and the next vector is used (constrained draw); discards are counted per reason and cell. A changed END moves the predecessor gap of the following row; that row is not constrained (as for every elapsed cell): its inputs are recomputed and it is excluded from the labels",
+      "replaces": "v8 discarded every negative predecessor gap and every vector with a negative adapter-centred elapsed (normal rows have negative gaps too)",
       "maxRowsPerEvent": 20,
       "vectorMargin": 3,
-      "frames": "ADBench cells are row-frame cells only (an event changes at most maxRowsPerEvent rows, the window frame barely sees it): window configurations do not score them; a row configuration scores only the cells of its own input",
       "retryFactors": [
         8,
         20,
         50
       ],
       "vectorSeeds": "one draw per cell with seed (seed, cell) covering every PLANNED batch, each batch reads its own fixed slice (the same vectors after a resume); top-up and retry draws are seeded by (seed, cell, batch)",
-      "skippedCells": {
-        "adbench/adbench_dependency/single/A/fixed_value": "not built: the copula refuses input A's constant columns (every column is injected in fixed_value); a not-claimed reference cell"
-      },
-      "limitSlowSide": "vectors that cannot be a real row (negative elapsed, negative gap with a predecessor) are discarded and the next vector is used: the kept ADBench anomalies lean to slower rows. The discarded share per cell (discarded / consumed vectors) is in the manifest log and next to the cell table (aggregate.discarded_vectors); measured values stay out of this file"
-    },
-    "crossGenerators": {
-      "window": [
-        "numalogic",
-        "local_benchmark"
-      ],
-      "row": [
-        "adbench",
-        "server_profile_p02_p04"
-      ]
+      "frames": "ADBench cells are row-frame cells (an event changes at most maxRowsPerEvent rows): a row configuration scores the cells of its own input only, window configurations none",
+      "skippedCells": {},
+      "equivalence": {
+        "status": "unverified",
+        "note": "the transcription in generators/adbench.py was not compared with the upstream file (not downloaded). local / cluster / global equal the server port by test; dependency is checked by its own tests only",
+        "upstreamFile": "adbench/datasets/data_generator.py at commit f7fed68dea6901fe9a81ed51b251b1d2456790cd of github.com/Minqi824/ADBench (size not checked)"
+      }
     },
     "delayMinMultipleForClaims": 2.0,
     "minEventsPerCell": 30,
-    "referenceCells": [
-      {
-        "type": "partial_drop",
-        "level": "half",
-        "note": "arrivals to half of the active training median"
-      },
-      {
-        "type": "feature_mismatch_window",
-        "level": "medium",
-        "variant": "fixed_value",
-        "note": "fail-rate step is a fixed size (sigma floor); events adding 0 failures after rounding are skipped and counted"
-      }
-    ],
     "numalogicMagnitude": {
       "default": "rescaled",
       "options": [
         "rescaled",
         "native"
       ],
-      "nativeCell": "numalogic sudden_spike_count_elapsed medium with Numalogic's own size (variant native): a 'public generator as is' reference cell, claim = false"
+      "nativeCell": "numalogic sudden_spike_count_elapsed medium with Numalogic's own size (variant native): a 'public generator as is' reference cell",
+      "zeroDropGlobal": "always native (Numalogic's own size) with a floor at 0"
     },
     "serverP02Variant": {
       "default": "relaxed_parent",
@@ -243,7 +815,8 @@
     "topUpBatches": 3,
     "resume": "a cache folder or result made with other settings (protocol hash without rqRules, plan and split days, data file name and size, inputs, cell list, skipped cells, generators, key limit, target-key rule, generation env) is not reused: the run stops with an error",
     "maxBatchAttempts": 3,
-    "eventVariant": "an event's variant is its cell's variant (original / custom / reference / fixed_value / native / moving_only / relaxed_parent); a Numalogic recipe's own label is kept in generator_variant"
+    "eventVariant": "an event's variant is its cell's variant; a Numalogic recipe's own label is kept in generator_variant",
+    "eventColumns": "every event records role, user_type, modification, cause_card, the strength point and its rule (strength_rule), the size against the placing segment (x_median / x_median_elapsed / target_multiple) and against training (x_median_train / x_median_elapsed_train / count_median_train), sigma distance (target_sigma) and the normal quantile position of the target value (normal_quantile)"
   },
   "difficulty": {
     "madScale": 1.4826,
@@ -269,9 +842,9 @@
       "medium": 2.0,
       "easy": 5.0
     },
-    "countMultipleBase": "median arrivals over active training minutes (arrivals >= 1) of the key; adapter_type when the key has < 30 active training minutes",
+    "countMultipleBase": "median arrivals over active minutes (arrivals >= 1) of the key in the reference segment (sizeReference); adapter_type when the key has < 30 active minutes",
     "partialDropMultiple": 0.5,
-    "sigmaReference": "training segment of the key (adapter_type fallback); elapsed and fail rate use sigma steps, count spikes use countMultiples",
+    "sigmaReference": "placing segment of the key (adapter_type fallback), see sizeReference; elapsed and fail rate use sigma steps, count spikes use countMultiples",
     "elapsedDifficulty": {
       "mode": "sigma_or_multiple",
       "options": [
@@ -287,12 +860,225 @@
       "sigma_or_multiple": "the larger of +k sigma and the distance reaching 2x / 3x / 5x the key median (Hard / Medium / Easy); every event is then at least 2x",
       "appliesTo": [
         "numalogic sudden_spike_count_elapsed (elapsed part)",
-        "numalogic gradual_drift",
-        "custom feature_mismatch_elapsed"
+        "numalogic gradual_drift (end of the trend)",
+        "custom feature_mismatch_elapsed (cross-check)"
       ],
       "notAffected": "local_benchmark gradual_degradation (earlier benchmark increments) and server P02 (profile multipliers 1.5 / 2 / 3)",
       "recorded": "every delay event keeps its sigma distance (target_sigma) and the multiple of the median it reaches (x_median_elapsed / x_median)",
       "decision": "default 'sigma_or_multiple' (coordinator recommendation, the user confirms); 'sigma' stays selectable"
+    },
+    "sizeReference": {
+      "mode": "placing_segment",
+      "options": [
+        "placing_segment",
+        "training"
+      ],
+      "text": "the strength RULE (sigma steps, multiples) is fixed here; the SIZE is computed against the normal of the segment the event is placed in (tuning or evaluation, before injection), key else adapter_type. The same target is also expressed against the training segment and recorded (later split: tuning and evaluation days are months apart)"
+    },
+    "strengthPoints": {
+      "judge": [
+        "hard",
+        "medium",
+        "easy"
+      ],
+      "reference": [
+        "x1_2",
+        "x1_5"
+      ],
+      "order": [
+        "x1_2",
+        "x1_5",
+        "hard",
+        "medium",
+        "easy"
+      ],
+      "referenceMultiples": {
+        "x1_2": 1.2,
+        "x1_5": 1.5
+      },
+      "text": "judge points = the confirmed rule (the larger of +k sigma and 2x / 3x / 5x the key median for elapsed; count multiples 2 / 5). Only points at 2x or more are judged. Reference points 1.2x and 1.5x show where a rule or model starts to catch the anomaly (strength curve): recorded, never judged or claimed (D11: below 2x counts as normal variation). A reference point uses the multiple alone (no sigma step). Count-only spikes: their Hard point is 1.5x, so it is a reference point too (judged points: Medium 2x, Easy 5x)",
+      "belowTwoTimes": {
+        "sudden_spike_count": [
+          "hard"
+        ]
+      }
+    }
+  },
+  "validity": {
+    "version": "validity-v1",
+    "segment": "tune",
+    "rule": "every check is measured on events injected into the TUNING segment's normal (one seed). The evaluation segment is built once with the fixed settings and re-checked for G2, G3 and G7 only; its values never change a setting (validity.py refuses the other checks there)",
+    "maxAttempts": 3,
+    "attempts": "a person may change a cell's settings and run again at most twice (attempt 1 = first run). The attempt number is passed on the command line and recorded; nothing searches settings automatically",
+    "rolesChecked": [
+      "main",
+      "aux",
+      "fallback"
+    ],
+    "blocking": [
+      "G1",
+      "G2",
+      "G3",
+      "G5",
+      "G7",
+      "FM"
+    ],
+    "display": [
+      "G4",
+      "G6",
+      "G5 reported values"
+    ],
+    "statuses": {
+      "pass": "every blocking check passed: used for model comparison",
+      "pass_no_observation": "every blocking check passed but there is no customer case for G6: used, marked in the conclusion",
+      "validity_failed": "a blocking check failed (attempt and retries left recorded): left out of model comparison when no retry is left",
+      "reference_cell": "cross-check, reference or fallback cell (see fallbackSwitch), or a cell whose evaluation re-check (G2 / G3 / G7) failed: shown, never used for conclusions"
+    },
+    "evalStatuses": {
+      "recheck_pass": "G2, G3 and G7 hold on the evaluation segment",
+      "reference_cell": "an evaluation re-check failed: the cell is not rebuilt, it becomes a reference cell"
+    },
+    "G1": {
+      "text": "a person compares each cause card with the mapping table and the source report's cause column; the code checks that every cell has a cause card with every field and that its mapping fields are filled, and writes the card table",
+      "cardFields": [
+        "userType",
+        "fault",
+        "value",
+        "direction",
+        "duration",
+        "size",
+        "causeFit"
+      ],
+      "cellFields": [
+        "userType",
+        "frame",
+        "role",
+        "points",
+        "modification",
+        "modificationParts",
+        "causeCard",
+        "publicSource"
+      ],
+      "causeFitText": "ok = the card's cause matches what the code changes; weak = the pairing is kept (user-confirmed mapping) but the cause matches the generated shape only in part: carried into cells.csv and validity.json, and every conclusion sentence of the cell says so"
+    },
+    "G2": {
+      "maxImpossibleRows": 0,
+      "maxDiscardShare": 0.1,
+      "impossibleRow": [
+        "END < START",
+        "elapsed < 0",
+        "elapsed below 1 ms (0 ms rows are not built)",
+        "counts negative or not whole",
+        "predecessor gap outside the key's observed normal range (negative values included)"
+      ],
+      "impossibleWindow": [
+        "arrivals or completions negative or not whole",
+        "fail rate outside 0..1"
+      ],
+      "discardShare": "ADBench discarded vectors / consumed vectors, per cell"
+    },
+    "G3": {
+      "minEventsPerCellSeed": 30,
+      "maxNothingInjected": 0,
+      "text": "events per cell and seed that changed something; nothingInjected = planned - kept over every batch (top-up batches included, a filled cell does not hide them), by reason, plus the planned events of batches that failed (batch_failed) and zero-drop events without arrivals before the injection"
+    },
+    "G4": {
+      "text": "display only. Per event: sigma distance, multiple of the key median, normal quantile position of the target value. Preview = share caught by a fixed rule: row cells = injected rows whose elapsed > the adapter's training p99 (row units); window cells = injected ticks where any of the three window one-line rules fires (tick units). The same share on the segment's clean units is the floor",
+      "ruleQuantile": 0.99
+    },
+    "G5": {
+      "maxAucDrop": 0.02,
+      "outsideQuantile": 0.999,
+      "text": "blocking part: along the strength order of one (generator, type, variant, input) the single-value AUC of a judge point must not be lower than the previous judge point's by more than maxAucDrop (compared with a 1e-9 tolerance); reference points are drawn on the curve and never block. Zero-Drop's axis is the length (3 / 10 / 30 minutes), not a size: a longer stop is not always further from the normal per minute, so a false failure is possible (kept as designed, noted)",
+      "values": {
+        "row": "elapsed of injected rows",
+        "sudden_spike_count": "arrivals per minute",
+        "sudden_spike_count_elapsed": "elapsed p95 per minute",
+        "zero_drop": "arrivals per minute (direction down)",
+        "gradual_drift": "elapsed p95 per minute",
+        "feature_mismatch_window": "fail rate per minute"
+      },
+      "tolerance": 1e-09
+    },
+    "G6": {
+      "bootstrap": 200,
+      "interval": 0.95,
+      "statistics": [
+        "shareAboveNormalP95",
+        "ksWasserstein",
+        "singleValueAuc"
+      ],
+      "leftOut": "medianMultiple (the strength was set by multiples: not an independent statistic)",
+      "text": "display only: synthetic vs a customer case, both divided by their own key's normal median; overlap shown as n/3 (aggregate.rq3_compare without the median multiple). Not a confirmed fault on either side",
+      "cases": {
+        "sudden_spike": "customer burst sample (--burst .npz from external.rq34 customer-burst, 5-minute arrivals / key median), cause unconfirmed; the synthetic side is summed to the same 5-minute unit",
+        "zero_drop": "minutes inside the midnight guard (injection.midnightGuardMinutes after midnight KST, training + tuning days): arrivals / key active median; probably a daily schedule",
+        "feature_mismatch": "non-S PROCESS rows (F / P / Z) of training + tuning days: elapsed / key S median",
+        "gradual_drift": null
+      },
+      "cannotJudge": "a comparison that cannot be judged (too few values) counts as no observation"
+    },
+    "G7": {
+      "sudden_spike": {
+        "text": "realized arrivals multiple / target multiple per event (realized = mean arrivals over the event minutes / count median)",
+        "medianRatio": [
+          0.75,
+          1.25
+        ],
+        "minShareAtLeast": 0.9,
+        "atLeast": 0.5
+      },
+      "zero_drop": {
+        "text": "judged: share of the event minutes that had arrivals before the injection and have 0 after it (an event with no such minute changed nothing and counts in G3 nothingInjected); the share of all event minutes at 0 is recorded too; events overlapping the first midnightGuardMinutes after midnight",
+        "minZeroMinuteShare": 0.9,
+        "maxMidnightOverlap": 0,
+        "appliesTo": "zero_drop_global (the full stop reaches 0 by definition: midnight check only)"
+      },
+      "gradual_drift": {
+        "text": "Spearman of minute index vs realized elapsed p95 inside the interval (event median); median over the last endMinutes minutes of realized / target p95 (event median)",
+        "minSpearman": 0.8,
+        "endRatio": [
+          0.75,
+          1.25
+        ],
+        "endMinutes": 6,
+        "endMinutesNote": "endMinutes (6) is not a design number: added by the builder so that one minute does not decide the end ratio; reported as a difference from the design"
+      },
+      "appliesTo": "window main / fallback cells of the type; row cells and the causal aux cell: not applicable"
+    },
+    "FM": {
+      "densityQuantile": 0.05,
+      "minRelationOutShare": 0.15,
+      "pair": [
+        "log_elapsed",
+        "tx_start_offset_ms"
+      ],
+      "otherPairs": [
+        [
+          "log_elapsed",
+          "predecessor_gap_ms"
+        ],
+        [
+          "log_elapsed",
+          "log_pred_elapsed_ratio"
+        ]
+      ],
+      "minNormalRowsPerKey": 30,
+      "maxNormalRowsPerKey": 2000,
+      "text": "FM main cell only. Per key a Gaussian KDE on half of the key's normal (pair) values of the segment (standardized); the normal and the key reference are the injected row set (later rows of transactions of two or more rows). A point is 'outside the relation' when its density is below the densityQuantile of that half's densities. Pass = relation-out share over every injected row (a row that could not be judged counts as not broken) >= minRelationOutShare AND |Spearman| of the pair on injected rows < |Spearman| on the same keys' normal rows (both key-centred). Recorded: per event relation-out share, per column single-value AUC, the normal floor on the other half, the share of injected rows whose elapsed changed by 1 ms or more"
+    },
+    "outputs": {
+      "validity.json": "version, plan, segment, seed, attempt, protocol version and hash, thresholds (this block), per cell: status, role, user type, generator, type, point, input, modification, cause card, checks {G1..G7, FM: values + pass}, blockingFailed, events; strengthCurve; causeCards; nonNormalRows (aggregate counts only)",
+      "cells.csv": "one row per cell: status and the main value of each check",
+      "strength_curve.csv": "per (generator, type, variant) and strength point: rule, sizes, G4 preview and floor, G5 AUC",
+      "cause_cards.csv": "per cell: the cause card and mapping fields (G1, for the reviewer)"
+    },
+    "fallbackSwitch": {
+      "zero_drop": {
+        "main": "numalogic/zero_drop_global",
+        "fallback": "numalogic/zero_drop (variant custom)",
+        "rule": "decided on the TUNING segment only: when a main zero_drop_global cell fails G7 there it is not fixed and run again; the fallback cell (full stop, marked custom) of the same point becomes the claim cell of Zero-Drop; no attempt is used. The tuning validity.json carries fallbackSwitches.zero_drop.active and, on the fallback cells, statusIfUsed and fallbackActive. The evaluation file never decides or copies the switch (fallbackSwitches.zero_drop.decidedIn = tune); there a fallback cell only carries its own re-check status (statusIfUsed). Aggregation reads the switch from the tuning file (separate work)"
+      }
     }
   },
   "scoring": {
@@ -363,21 +1149,24 @@
   },
   "claims": {
     "notClaimed": [
-      "variant fixed_value or reference",
-      "ADBench local/global/cluster (robustness only)",
-      "delay cells with x_median < delayMinMultipleForClaims (D11)",
-      "numalogic native-size cell (public generator as is: reference)"
+      "role reference (claim_reason fixed_value_or_reference; native size: public_generator_native)",
+      "role cross: custom / repository generators (claim_reason cross_check_custom)",
+      "role fallback: zero-drop full stop, not claimed by itself (claim_reason fallback_custom_pending); used as the claim cell of a point only when the tuning validity file turns the switch on (validity.fallbackSwitch), marked custom",
+      "strength reference points x1_2 / x1_5 (claim_reason strength_reference_point)",
+      "delay cells with x_median < delayMinMultipleForClaims (D11)"
     ],
+    "validityGate": "claim = the cell may enter conclusions; only cells whose validity status is pass or pass_no_observation (validity.json) are used",
     "structural": {
       "types": [
         "zero_drop",
+        "zero_drop_global",
         "sudden_spike_count",
         "input_stop",
         "time_burst"
       ],
       "use": "left out of RQ1/RQ2 (the row frame cannot see them by construction); kept inside one frame"
     },
-    "frames": "ADBench cells are claimed in the row frame only; the window-frame RQ2 / generator cross use Numalogic vs the local benchmark"
+    "frames": "ADBench cells are row-frame cells; the window frame uses the Numalogic cells"
   },
   "rqRules": {
     "status": "proposed, needs user decision; fixed before the main run (aggregate.py reads these values and implements exactly these rules: aggregate.RULES)",

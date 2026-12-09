@@ -148,7 +148,7 @@ def test_numalogic_generator_injects_and_scales():
     assert abs(np.nanmean(drop_shift) - difficulty.count_shift(median, 0.5)) < 0.15  # partial drop: half of the median
     zero = targets[targets["event_id"] == "E4"]
     assert len(zero) == difficulty.ZERO_DROP_MINUTES["medium"] and (zero["arrivals"] == 0).all()
-    assert set(events["variant"]) == {"original", "custom"}
+    assert set(events["variant"]) == {"original", "custom", "structure_change"}  # drift: trend inside the interval
     # busier key: the same fail-rate step adds failures, so the causal event is generated
     busy = bins.assign(arrivals=bins["arrivals"] * 100, completions=bins["completions"] * 100)
     events_busy, targets_busy, skipped_busy = numalogic_gen.generate(busy, plan[plan["event_id"] == "E2"],
@@ -270,3 +270,73 @@ def test_elapsed_mode_and_per_plan_native_magnitude():
         assert abs(multiple.loc[event_id, "x_median_elapsed"] - 2.0) < 1e-6 and multiple.loc[event_id, "target_sigma"] > 2.0
         assert multiple.loc[event_id, "elapsed_mode"] == "sigma_or_multiple"
     assert sigma.loc["D2", "magnitude"] == "native" and not sigma.loc["D2", "scaled"]
+
+
+@pytest.mark.generation_env
+def test_zero_drop_global_keeps_numalogic_size_floored_at_zero():
+    """Zero-Drop main cell: Numalogic global (sign -) with its own size, floored at 0, length = the level's minutes;
+    the share of event minutes at 0 arrivals is recorded (G7 reads it)."""
+    from research.evaluation.model_selection.generators import numalogic_gen
+
+    segment = _count_bins("P_A", 400, start=30_001_000)
+    plan = pd.DataFrame([{"event_id": f"Z{i}", "adapter": "DB.READER", "process": "P_A",
+                          "start_bin": 30_001_000 + 50 + 100 * i, "type": "zero_drop_global", "level": level,
+                          "seed": 5 + i, "magnitude": "rescaled"} for i, level in enumerate(("hard", "medium", "easy"))])
+    events, targets, skipped = numalogic_gen.generate(segment, plan, reference_bins=segment)
+    assert not skipped and set(events["magnitude"]) == {"native"} and events["target_sigma"].isna().all()
+    series = numalogic_gen.dense_series(segment, "DB.READER", "P_A")
+    for event in events.itertuples():
+        block = targets[targets["event_id"] == event.event_id]
+        assert len(block) == difficulty.ZERO_DROP_MINUTES[event.level]
+        before = series["arrivals"].to_numpy()[block["bin"].to_numpy() - series.attrs["first_bin"]]
+        after = block["arrivals"].fillna(pd.Series(before, index=block.index)).to_numpy()
+        assert (after >= 0).all() and (after <= before).all() and (after < before).any()  # down, never below 0
+        assert event.zero_minute_share == pytest.approx(float(np.mean(after == 0)))  # reaching 0 is measured, not forced
+        assert "floor at 0" in event.strength_rule
+
+
+@pytest.mark.generation_env
+def test_gradual_drift_is_a_linear_trend_reaching_the_strength_point():
+    """Drift main cell: SyntheticTSGenerator.trend() added inside the interval: the added amount grows linearly from 0
+    and the last minute is (target - median) above where it was; the target is the confirmed rule (2x / 3x / 5x or more)."""
+    from research.evaluation.model_selection.generators import numalogic_gen
+
+    segment = _count_bins("P_A", 400, start=30_001_000)
+    plan = pd.DataFrame([{"event_id": f"T{i}", "adapter": "DB.READER", "process": "P_A",
+                          "start_bin": 30_001_000 + 20 + 120 * i, "type": "gradual_drift", "level": level, "seed": 9}
+                         for i, level in enumerate(("x1_2", "medium", "easy"))])
+    events, targets, _ = numalogic_gen.generate(segment, plan, reference_bins=segment, elapsed_mode="sigma_or_multiple")
+    series = numalogic_gen.dense_series(segment, "DB.READER", "P_A")
+    scale = numalogic_gen.channel_scale(series, "elapsed_p95")
+    for event in events.itertuples():
+        block = targets[targets["event_id"] == event.event_id].sort_values("bin")
+        assert len(block) == 60
+        before = series["elapsed_p95"].to_numpy()[block["bin"].to_numpy() - series.attrs["first_bin"]]
+        added = block["elapsed_p95"].to_numpy() - before
+        steps = np.diff(added)
+        assert abs(added[0]) < 1.0 and np.allclose(steps, steps.mean(), atol=1.0)  # linear, rounded to whole ms
+        wanted = {"x1_2": 1.2, "medium": 3.0, "easy": 5.0}[event.level]
+        assert event.x_median_elapsed >= wanted - 1e-6
+        reach = np.expm1(scale.center + event.target_sigma * scale.sigma) - np.expm1(scale.center)
+        assert abs(added[-1] - reach) <= 1.0 and event.trend_slope_ms == pytest.approx(reach / 59)
+
+
+@pytest.mark.generation_env
+def test_reference_points_and_training_record():
+    """Reference points use the multiple alone (1.2x); the size follows the reference bins and is also recorded
+    against the record bins (training)."""
+    from research.evaluation.model_selection.generators import numalogic_gen
+
+    segment = _count_bins("P_A", 300, start=30_001_000)
+    train = _count_bins("P_A", 600).assign(arrivals=lambda f: f["arrivals"] * 2)  # training median 12, segment 6
+    plan = pd.DataFrame([{"event_id": "R1", "adapter": "DB.READER", "process": "P_A", "start_bin": 30_001_100,
+                          "type": "sudden_spike_count", "level": "x1_2", "seed": 4},
+                         {"event_id": "R2", "adapter": "DB.READER", "process": "P_A", "start_bin": 30_001_200,
+                          "type": "sudden_spike_count_elapsed", "level": "x1_5", "seed": 4}])
+    events, _, _ = numalogic_gen.generate(segment, plan, reference_bins=segment, record_bins=train,
+                                          elapsed_mode="sigma_or_multiple")
+    events = events.set_index("event_id")
+    assert events.loc["R1", "target_multiple"] == 1.2 and events.loc["R1", "count_median"] == 6.0
+    assert events.loc["R1", "count_median_train"] == 12.0 and events.loc["R1", "target_multiple_train"] == pytest.approx(0.6)
+    assert abs(events.loc["R2", "x_median_elapsed"] - 1.5) < 1e-6 and events.loc["R2", "target_multiple"] == 1.5
+    assert "reference point" in events.loc["R1", "strength_rule"]

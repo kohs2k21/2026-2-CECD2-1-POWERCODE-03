@@ -16,12 +16,25 @@ import pandas as pd
 from .generators import numalogic_gen
 
 DEFAULT_GUARD = 40  # W 30 + grouping gap 10
+KST_OFFSET_MINUTES = 9 * 60  # bins are UTC epoch minutes; the source times are KST
+
+
+def minute_of_day_kst(bins) -> np.ndarray:
+    """KST minute of the day (0 = 00:00) of UTC epoch-minute bins."""
+    return (np.asarray(bins, dtype=np.int64) + KST_OFFSET_MINUTES) % 1440
+
+
+def touches_midnight(start: int, end: int, guard: int) -> bool:
+    """True when any minute of [start, end] falls in the first `guard` minutes after midnight (KST)."""
+    if guard <= 0:
+        return False
+    return bool((minute_of_day_kst(np.arange(int(start), int(end) + 1)) < guard).any())
 
 
 def event_length(event_type: str, level: str) -> int:
     from . import difficulty
 
-    if event_type == "zero_drop":
+    if event_type in ("zero_drop", "zero_drop_global"):
         return difficulty.ZERO_DROP_MINUTES[level]
     local = {"time_burst": (5, 8, 12), "input_stop": (5, 10, 20), "gradual_degradation": (20, 30, 40)}
     if event_type in local:  # generators/local_benchmark lengths by level (earlier benchmark's constants)
@@ -35,8 +48,12 @@ def event_length(event_type: str, level: str) -> int:
 
 def plan_events(ticks: pd.DataFrame, cells: Sequence[tuple[str, str]], *, ratio: float, seed: int,
                 guard: int = DEFAULT_GUARD, keys: Sequence[tuple[str, str]] | None = None,
-                balance: str = "cell", min_per_cell: int = 0) -> pd.DataFrame:
+                balance: str = "cell", min_per_cell: int = 0, midnight_guard: int = 0,
+                lengths: Mapping[tuple[str, str], int] | None = None) -> pd.DataFrame:
     """ticks: scorable ticks (adapter, process, tick, not_ready). cells: (type, level) list.
+    midnight_guard: no event minute in the first `midnight_guard` minutes after midnight KST (protocol
+    injection.midnightGuardMinutes; the daily arrival dip there would look like an injected drop).
+    lengths: event length per (type, level) when it is not `event_length` (row-interval generators: 10 minutes).
     balance='cell' (default): every (type, level) cell asks for the same number of events,
     max(min_per_cell, ratio-based total / cells); events are spread over keys round-robin and fall back to the next key
     when a key has no free room. balance='key': every key gets the same number per cell (at least 1).
@@ -52,7 +69,12 @@ def plan_events(ticks: pd.DataFrame, cells: Sequence[tuple[str, str]], *, ratio:
     if not available:
         return pd.DataFrame(columns=columns)
     scorable = sum(len(v) for v in available.values())
-    mean_length = float(np.mean([event_length(t, l) for t, l in cells]))
+    lengths = dict(lengths or {})
+
+    def length_of(event_type, level):
+        return int(lengths.get((event_type, level), event_length(event_type, level)))
+
+    mean_length = float(np.mean([length_of(t, l) for t, l in cells]))
     total = max(len(cells), int(round(ratio * scorable / mean_length)))
     rng = np.random.default_rng(seed)
     ordered_keys = sorted(available)
@@ -61,12 +83,14 @@ def plan_events(ticks: pd.DataFrame, cells: Sequence[tuple[str, str]], *, ratio:
     records = []
 
     def place(key, event_type, level) -> bool:
-        length = event_length(event_type, level)
+        length = length_of(event_type, level)
         pool = minutes[key]
         for _ in range(200):
             start = int(pool[rng.integers(len(pool))])
             end = start + length - 1
             if not np.isin(np.arange(start, end + 1), pool).all():
+                continue
+            if touches_midnight(start, end, midnight_guard):
                 continue
             if any(start <= b + guard and a <= end + guard for a, b in taken[key]):
                 continue

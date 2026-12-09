@@ -28,7 +28,7 @@
    - 실제 실패가 낀 창: S가 아닌 행(N·F·P·Z·H)이 걸친 분(시작 분~끝 분, END 없으면 시작 분)이 창 [t−W, t)에 하나라도 드는 (키, tick)은(주입 전 전체 행 사용 — 구간 첫 W분 창에 드는 전날 행 포함) `windows.failure_window_flag`로 표시해 판정선·비주입 경보 수·PR-AUC·경보율에서 뺌(제외 단위 수·그 경보 수는 따로 보고). 외부 자료의 대상 밖 라벨도 같은 `exclude` 인자로 처리
    - 채점 함수: `baselines`(한 줄 규칙, 키별 robust z 최대값) → `metrics`(PR-AUC, 고정 경보율 재현율, F1, 묶음 경보 예산 판정선, 사건 단위 재현율·탐지 지연, 시드 범위)
 8. 배선 확인: `python -m research.evaluation.model_selection.pipeline_smoke ... --gen-python <생성 환경 python> --out <runs 폴더>`(모델 없음, 수치는 동작 확인용)
-9. 본 평가 실행기: `python -m research.evaluation.model_selection.run_eval --bundle row|window|cross|rq2|speed-row|speed-window|external|rq34 --plan main|later --process <PROCESS.csv> --splits <splits.json> --gen-python <생성 환경 python> [--seeds ...] [--models ...] [--inputs A B] [--threads 4] [--inject-only] [--dry-run]`
+9. 본 평가 실행기: `python -m research.evaluation.model_selection.run_eval --bundle row|window|cross|rq2|speed-row|speed-window|external|rq34|validity --plan main|later --process <PROCESS.csv> --splits <splits.json> --gen-python <생성 환경 python> [--seeds ...] [--models ...] [--inputs A B] [--threads 4] [--inject-only] [--dry-run]`
    - 실행 순서(안마다): ① `--bundle row --inject-only`(시드 5개 주입 묶음만 만듦) → ② `--bundle row`(행 구성) → ③ `--bundle window`(창 구성) → ④ `--bundle speed-row`·`--bundle speed-window`(판정 속도만 따로) → ⑤ `--bundle rq2`·`--bundle cross`(보고). ②·③·④는 한 번에 하나만 돌림: 같이 돌리면 판정 속도 값이 흔들림
    - 보고(`rq2`·`cross`)는 자르지 않고 `runs/report/<안>/<묶음>.json`에 저장, 터미널에는 답 요약만
    - 분할 안(실제 날짜는 Git 밖 `--splits` 파일에만): `main`(기본, 학습·튜닝·평가가 같은 주) | `later`(민감도: 같은 학습, 튜닝은 학습 주의 하루, 평가는 몇 달 뒤). 튜닝 날에 시스템 전체 유입이 0이던 예전 안은 쓰지 않음
@@ -76,28 +76,34 @@
 
 - `A`: 운영 6개 변수(총·성공·오류·재시도 건수, 처리시간, 오류 비율), 모두 어댑터 유형별 학습 중앙값을 뺌
 - `B`: A + 키(어댑터, PROCESS_ID) 학습 중앙값을 뺀 처리시간 + 선행 PROCESS 끝~이 행 시작 간격(음수 그대로, 선행이 없으면 0) + `no_predecessor`(선행 없음 1/0). 거래 전체 시간 비율은 판정 시점에 알 수 없어 뺌
+- `Bx`(Feature Mismatch 주 칸 전용, protocol `rowFrame.inputSets.Bx`): B + `tx_start_offset_ms`(같은 거래·허브·재시도의 PROCESS 행 중 가장 이른 START부터 이 행 START까지, ≥ 0) + `pred_elapsed_ratio`(이 행 처리시간 ÷ 선행 행 처리시간, 선행 없음·0이면 0). 거래 시작은 TRANSACTION 표가 아니라 PROCESS 행에서 잼(파일 하나로 판정 시점에 알 수 있음). 다른 칸은 모두 B 그대로
 
 ## 생성기 출처·라이선스
 
 | 생성기 | 출처 | 라이선스 | 이 폴더에서 쓰는 방식 |
 |---|---|---|---|
-| ADBench `generate_realistic_synthetic` | Minqi824/ADBench 커밋 f7fed68(서버 이식본과 같은 고정) | BSD 2-Clause(고지문 `generators/adbench.py` 머리) | 생성 순서를 그대로 옮겨 이상 부분만 씀. local·global·cluster는 서버 이식본과 같은 값인지 시험으로 확인 |
+| ADBench `generate_realistic_synthetic` | Minqi824/ADBench 커밋 f7fed68(서버 이식본과 같은 고정) | BSD 2-Clause(고지문 `generators/adbench.py` 머리) | 생성 순서를 그대로 옮겨 이상 부분만 씀. local·global·cluster는 서버 이식본과 같은 값인지 시험으로 확인. **원본 파일과의 동등성은 미확인**(protocol `injection.adbench.equivalence`): 확인 방법 = 커밋 f7fed68dea6901fe9a81ed51b251b1d2456790cd의 `adbench/datasets/data_generator.py`를 받아 sha256이 `generators/adbench.py`의 `SOURCE_SHA256`과 같은지 보고, `generate_realistic_synthetic`의 네 갈래를 줄 단위로 대조. **Dependency(FM 주 칸)는 벡터 중 처리시간만 행에 옮기고 거래 시작 간격은 행의 원래 값을 그대로 둠**(START 안 옮김, 확정 규칙 — 아래 ADBench 공간) |
 | copulas(VineCopula, GaussianKDE) | sdv-dev/Copulas 0.15.0 | BUSL-1.1(설치판 메타데이터 기준) | ADBench dependency에서만 호출. 연구용 생성에만 쓰고 운영에 넣지 않음 |
-| Numalogic `AnomalyGenerator` | numaproj/numalogic 0.13.2 | Apache-2.0 | 고치지 않고 호출. 위치·길이·모양은 Numalogic, 크기는 난이도 σ에 맞춰 다시 조정(`native_sigma`에 원래 크기 기록) |
+| Numalogic `AnomalyGenerator` | numaproj/numalogic 0.13.2 | Apache-2.0 | 고치지 않고 호출. 위치·길이·모양은 Numalogic, 크기는 강도 점에 맞춰 다시 조정(`native_sigma`에 원래 크기 기록). Zero-Drop 주 칸(`zero_drop_global`)은 원래 크기 그대로 0에서 자름 |
+| Numalogic `SyntheticTSGenerator.trend()` | numaproj/numalogic 0.13.2 | Apache-2.0 | Gradual Drift 주 칸: 기울기 × 시간을 사건 구간 안에만 더함(구조 변경, 공개 이상 생성기 원형 아님). 기울기는 마지막 분이 강도 점에 닿게 정함 |
 | 이 저장소의 이전 벤치마크 생성기 | `research/anomaly_detection/code/evaluation_benchmark/generate.py` | 저장소 코드 | `stable_seed` import, 폭주·중단·점진 악화의 세기·모양 상수를 실제 정상 계열 위 창 목표로 재사용 |
 | 서버 ESB 프로필 P02·P04 | `server/worker/trainer/synthetic_generation.py` | 저장소 코드 | import해서 호출(부모 TRANSACTION 행 필요) |
 
 - copulas는 BUSL-1.1이라 연구용 생성에만 쓰고 배포물(`server/`, 이미지)에 넣지 않음
-- 사건 표의 `variant`는 칸의 변형(참고·고정값·원래 크기 칸은 사건에도 그대로 남음, Numalogic 조리법의 자체 표시는 `generator_variant`): `original` = 공개 생성기의 유형, `fixed_value` = 실패율 변형(실패율 σ가 하한에 걸려 난이도별 고정 크기; 참고 1칸), `custom` = 원형에 없는 것(0건 중단, 처리시간 선형 증가)과 이전 벤치마크 방식
+- 사건 표의 `variant`는 칸의 변형(참고·고정값·원래 크기 칸은 사건에도 그대로 남음, Numalogic 조리법의 자체 표시는 `generator_variant`): `original` = 공개 생성기의 유형, `fixed_value` = 실패율 변형(실패율 σ가 하한에 걸려 고정 크기), `structure_change` = 공개 계산을 원형에 없는 방식으로 씀(구간 안 추세), `custom` = 원형에 없는 것(완전 중단)과 이전 벤치마크 방식, ADBench는 공간 이름(`log_space`·`ratio_space`)
 - 사건 표의 `magnitude`: `rescaled`(기본, 난이도 σ로 다시 조정) | `native`(Numalogic 원래 크기) | `custom`
 - 실패율 목표가 행 단위로 반올림해 실패 0건이 되거나 Numalogic이 실패율을 움직이지 않은 사건은 만들지 않고 건너뛴 수를 이유별로 보고
 
-## 난이도
+## 난이도(강도 점)
 
-- 건수 Spike: 그 키의 학습 구간 "활동한 분(유입 ≥ 1) 유입 수 중앙값"의 1.5 / 2 / 5배(바뀐 분들의 평균 기준)(키의 활동 분이 30개 미만이면 어댑터 유형 값). 부분 감소 참고 칸은 그 중앙값의 절반
-- 처리시간·실패율(건수+처리시간 Spike의 처리시간 성분 포함): 학습 구간 그 키(없으면 어댑터 유형)의 σ로 +2 / 3 / 5σ
+- 강도 "규칙"은 protocol에 고정(σ 단계·배수), 실제 "크기"는 사건을 놓는 구간(튜닝 또는 평가)의 주입 전 정상으로 계산(protocol `difficulty.sizeReference.mode = placing_segment`). 같은 목표를 학습 구간 기준으로 바꾼 값도 사건 표에 남김(`x_median_elapsed_train`·`x_median_train`·`count_median_train`·`target_multiple_train`)
+- 강도 점(protocol `difficulty.strengthPoints`): 판정 점 Hard / Medium / Easy(확정 규칙: 2배 이상만 판정) + 곡선 참고 점 `x1_2`·`x1_5`(배수만, σ 단계 없음). 참고 점은 "어느 강도부터 잡히나" 곡선에 기록만 하고 판정·주장에 쓰지 않음(`claim_reason=strength_reference_point`). 건수만 Spike는 Hard가 1.5배라 이것도 참고 점(`belowTwoTimes`; 판정 점은 Medium 2배·Easy 5배, 곡선 점은 `x1_2`·Hard 1.5배). 사건 표에 `strength_rule`(규칙 글), `point_kind`(judge·reference·single), `strength_rank`
+- 건수 Spike: 그 키의 "활동한 분(유입 ≥ 1) 유입 수 중앙값"의 1.5 / 2 / 5배(바뀐 분들의 평균 기준; 1.5배는 참고 점, 판정은 2·5배)(키의 활동 분이 30개 미만이면 어댑터 유형 값). 부분 감소 참고 칸은 그 중앙값의 절반
+- 처리시간·실패율(건수+처리시간 Spike의 처리시간 성분 포함): 그 키(없으면 어댑터 유형)의 σ로 +2 / 3 / 5σ
 - 처리시간 난이도 방식(protocol `difficulty.elapsedDifficulty.mode`): `sigma_or_multiple`(기본, +kσ와 중앙값 2 / 3 / 5배에 닿는 거리 중 큰 쪽 — 모든 사건이 2배 이상) | `sigma`(위 σ 그대로, 고를 수 있음). Numalogic 처리시간 Spike·점진 드리프트, 자체 처리시간 이동에 적용. 사건 표에 실제 σ 거리(`target_sigma`)와 중앙값 배수(`x_median_elapsed`·`x_median`), `elapsed_mode`가 남음. 이전 벤치마크 점진 악화와 서버 P02는 영향 없음
-- 생성 전용 환경에는 `--reference-bins`(학습 구간 칸 표)가 필수(없으면 오류, 배선 확인만 `--allow-segment-reference`). 기준값이 학습 구간에서 나오고, 사건 표 `scale_basis`에 key / adapter가 남음
+- 생성 전용 환경에는 `--reference-bins`(크기 기준 칸 표: 주입 전 놓는 구간)가 필수(없으면 오류, 시험만 `--allow-segment-reference`), `--record-bins`(학습 구간)는 기록용. 사건 표 `scale_basis`에 key / adapter가 남음
+- Zero-Drop 주 칸은 Numalogic 원래 크기(강도 조정 없음), 길이만 3 / 10 / 30분. 0에 닿았는지는 사건마다 `zero_minute_share`로 잼(맞추지 않음)
+- Zero-Drop 대체 전환(protocol `validity.fallbackSwitch`): 주 칸(`zero_drop_global`)의 한 점이 G7을 못 넘으면 고쳐 다시 하지 않고(시도 횟수를 쓰지 않음) 같은 점의 대체 칸(완전 중단, "자체" 표시)을 Zero-Drop의 주장 칸으로 씀. 모으기 반영은 따로(아래 결과 파일 절)
 
 ## 주입 묶음(모든 모델이 같은 자료를 봄)
 
@@ -106,16 +112,78 @@
 - 묶음마다 깨끗한 구간의 복사본에 사건을 넣고, 바뀐 것만 다시 계산: 바뀐 분 칸이 창에 드는 tick(`windows.changed_bins` → `ticks_after_change`, 수집 범위·첫 활동·기준값은 주입 전 값)과, 바뀐·복제(원본 포함)·지운 행이 든 거래의 행의 입력 A/B(사건이 모두 빠진 키는 넣지 않음). 시험(`test_patch_units_equal_a_full_recompute`)이 구간 전체를 다시 계산한 값과 같음을 확인
 - 실제 실패 제외는 두 틀이 같음: 행 단위도 경보 tick(END 분 + 1)의 창이 S 아닌 행에 닿으면 제외
 - 라벨: 창 t의 [t−W, t)가 사건 구간과 겹치면 주입. 창 값이 바뀌었는데 주입 라벨이 아니면(예: 완료 지연이 구간 밖 1분으로 번짐) 제외. 행은 주입이 바꾼 행·복제 행이 주입, 선행 행이 바뀌어 값만 달라진 행(입력 B)은 제외
-- 아무것도 바꾸지 못한 사건은 버리고 수를 보고(manifest)
-- 생성기별 칸: Numalogic(4유형 × 3난이도 + 참고 2칸), 처리시간 이동(`realize.shift_elapsed`, 행 σ, 10분), 이전 벤치마크(폭주·중단·점진 악화 × 3), 서버 P02(relaxed, 1.5·2·3배), 건수 유실(참고), ADBench(local·global·cluster·dependency × 입력)
-- ADBench는 정상 자료에서 실제로 움직이는 열(행의 1% 이상이 중앙값과 다름, 0/1 표시 열 제외)에만 주입(`variant=moving_only`). 모든 열을 흔드는 원래 방식은 `variant=fixed_value`로 표시하고 성능 주장에서 뺌
-- ADBench 이상 벡터는 같은 키 10분 구간의 S 행 중 최대 20행(시드로 고름, `maxRowsPerEvent`; 사건 표 `rows`·`rows_in_interval`·`rows_capped`)에 넣음. 시간에서 나온 열은 행 시각으로 바꾼 뒤 행에서 입력을 다시 계산: 처리시간 하나(`elapsed_ms` + 어댑터 중앙값)로 END = START + 처리시간을 정해 `elapsed_ms`·`elapsed_key_centered`가 같은 처리시간을 뜻함, 선행 간격은 선행이 있는 행만 START를 옮김(선행 없는 행은 간격 0 유지, 무시한 수 기록), 음수 처리시간이나 선행 있는 행의 음수 간격이 나오는 벡터는 버리고 다음 벡터를 씀(버린 수 기록). 그 밖의 열(입력 A `fixed_value`)은 값으로 넣음. 행에 넣은 값이 창 집계에도 같이 반영됨
+- 아무것도 바꾸지 못한 사건은 버리고 묶음마다 수와 이유를 남김(manifest `dropped`·`droppedByReason`: `generator_no_change` = Numalogic이 사건을 내지 않음, `rows_unchanged` = 행이 바뀌지 않음, `no_row_in_interval`·`no_key_reference` = ADBench, `no_change` = 그 밖). 타당성 G3가 이 수를 그대로 셈(보충 묶음이 채워도 지워지지 않음)
+- 자정 회피: 사건의 어느 분도 자정(KST) 뒤 30분(`midnightGuardMinutes`) 안에 들지 않음(매일 그때 유입이 줄어 주입 감소와 섞임)
+- 처리시간 0ms 행은 만들지 않음(`zeroElapsedRows`): ADBench는 반올림 1ms 미만 벡터를 버림, 타당성 G2가 "주입이 만든 0ms 행"을 셈(정상 0ms 행의 복제·늘림은 따로 셈)
+- 묶음마다 타당성 검사 입력을 같이 남김: `changed_rows.parquet`(바뀐·복제 행의 시각·처리시간·상태, 주입 표시), `removed_uids.npy`, 창 칸은 `event_bins.parquet`(사건 구간 분마다 실제 값, 생성기 목표 `target_<값>`, 주입 전 유입 `arrivals_before`). 실패한 묶음도 manifest `log`에 소비·버린 벡터 수를 남김(G2 버림 비율에 들어감)
+
+### 칸 목록(protocol `injection.cells`, 재설계 대응표)
+
+칸마다 사용자 유형(`userType`), 틀, 역할(`role`), 강도 점, 바꾼 정도(`modification`: original·parameters_only·structure_change·custom, 부분별 `modificationParts`), 원인 카드(`causeCard` → `injection.causeCards`), 공개 출처를 적음. 사건 표에 `role`·`user_type`·`modification`·`cause_card`가 남음.
+
+- 바꾼 정도 표기 규칙(protocol `modificationLevels.rule`): 칸의 바꾼 정도 = 부분 중 가장 많이 바꾼 것. 시간 구간에 놓기, 행 복제·제거는 구조 변경. 그래서 창 목표를 행 복제·제거로 옮기는 Numalogic 칸과 행 시각으로 바꿔 놓는 ADBench 칸은 모두 구조 변경
+- 원인 맞음(`causeFit`, 원인 카드마다): `ok` | `weak`(사용자가 정한 짝은 그대로 두되, 원인이 생성된 모양과 일부만 맞음 — `spike_row_global`·`spike_row_local`(건수는 그대로, 처리시간이 양쪽으로 벗어남), `drift_row_cluster`(서서히가 아니라 계단 꼴 끝 상태), `fm_dependency`(원문 원인 열에서는 라우팅 오류만 쓰고 타임아웃·부분 유실은 뺌; "호출 순서가 어긋난 호출"은 원문에 없는 우리 해석 — 카드의 `reading` 칸), `fm_row_local`(양방향, 타임아웃과 약하게만 맞음)). `cells.csv`·`validity.json`에 따라가고, 그 칸의 결론 문장에 함께 적음
+
+| 유형 | 칸(생성기/유형) | 틀 | 역할 | 강도 점 | 바꾼 정도 |
+|---|---|---|---|---|---|
+| Sudden Spike | numalogic/sudden_spike_count(global +, 건수) | 창 | 주 | x1_2·H(1.5배, 참고)·M·E | 구조 변경(행 복제) |
+| Sudden Spike | numalogic/sudden_spike_count_elapsed(collective +, 건수+처리시간) | 창 | 주 | x1_2·x1_5·H·M·E | 구조 변경(행 복제) |
+| Sudden Spike | 같은 칸 원래 크기(`native`) | 창 | 참고 | M | 구조 변경(행 복제) |
+| Sudden Spike | adbench/adbench_global_elapsed(로그 처리시간 공간) | 행 | 주 | 하나 | 구조 변경 |
+| Sudden Spike | adbench/adbench_local_elapsed(로그 처리시간 공간) | 행 | 보조 | 하나 | 구조 변경 |
+| Zero-Drop | numalogic/zero_drop_global(global −, 원래 크기, 0에서 자름) | 창 | 주 | H·M·E(3·10·30분) | 구조 변경(행 제거) |
+| Zero-Drop | numalogic/zero_drop(완전 중단, 자체) | 창 | 대체(주 칸이 G7 실패 시 그 점에 씀) | H·M·E | 자체 |
+| Gradual Drift | numalogic/gradual_drift(trend, 구간 안만) | 창 | 주 | x1_2·x1_5·H·M·E | 구조 변경(공개 원형 아님) |
+| Gradual Drift | adbench/adbench_cluster_elapsed(처리시간 ÷ 키 중앙값 공간, 끝 상태) | 행 | 보조 | 하나 | 구조 변경 |
+| Feature Mismatch | adbench/adbench_dependency(입력 Bx, 로그 처리시간 + 거래 시작 간격으로 맞추고 처리시간만 옮김, 2행 이상 거래의 첫 행이 아닌 행만) | 행 | 주 | 하나 | 구조 변경 |
+| Feature Mismatch | adbench/adbench_local(로그 처리시간 + 선행 간격) | 행 | 보조 | 하나 | 구조 변경 |
+| Feature Mismatch | numalogic/feature_mismatch_window(causal) | 창 | 보조 | M | 구조 변경(행으로 옮김) |
+| 교차(자체) | custom 처리시간 이동, server_p02, 이전 벤치마크 3가지 | 행·창 | 교차 | H·M·E | 자체 |
+| 참고 | numalogic/partial_drop, row_effect/count_loss | 창·행 | 참고 | 하나 | 구조 변경·자체 |
+
+- 역할: 주·보조 = 타당성 통과 시 결론에 씀(보조는 따로 보고), 대체 = 주 칸이 G7을 못 넘은 점에만 씀(위 전환 규칙), 교차 = 교차 확인만("자체" 표시, 결론 칸 아님), 참고 = 보이기만
+- ADBench 공간(protocol `injection.adbench.spaces`): 정상은 놓는 구간의 대상 키 S 행(주입 전)으로 맞춤(최대 `fitRows`), 키 기준값(로그 처리시간·처리시간·거래 시작 간격 중앙값, 선행 간격 관측 범위)도 그 구간에서. 벡터를 행 시각으로 바꿈: 처리시간 → END = START + 처리시간, 선행 간격(선행 있는 행만) → START = 선행 END + 값
+- 거래 시작 간격 공간(FM 주 칸, 확정 규칙): **2행 이상 거래의 첫 행이 아닌 행**(행 단위, `injection.offset_eligible`; 첫 행은 정의상 간격 0)만 씀 — 맞추는 정상(분포), 키 기준값(`injection.space_reference`), 주입 행이 모두 이 행 집합. 사건은 그런 행이 있는 키에만 놓고, 구간 안에 그런 행이 없으면 그 사건은 `no_row_in_interval`로 빠짐(G3가 셈). 행에는 **Dependency 벡터의 처리시간만** 옮기고(END = START + 처리시간) START는 그대로라 거래 시작 간격·선행 간격은 행의 원래 값(벡터의 간격 값은 쓰지 않음, `columnsKept`). 두 열 중 하나만 다른 열과 따로 뽑아도 결합 분포는 "각 열을 따로 뽑은 것"과 같고, 선행 간격이 그대로라 "있을 수 있는 행" 제약과 부딪히지 않음. 관계가 실제로 깨졌는지는 FM 검사가 봄
+- 처리시간을 바꾼 행의 END가 움직이면 같은 흐름의 **다음 행의 선행 간격**이 달라짐: 모든 처리시간 칸(ADBench Global·Local·Dependency, Numalogic 처리시간)과 같이 그 행은 막거나 고치지 않고, 행 입력을 다시 계산하며 선행만 바뀌어 값이 달라진 행은 라벨에서 제외(입력 B)
+- 있을 수 있는 행만 씀(protocol `possibleRow`, "제약 안에서 뽑기"): 반올림 처리시간 1ms 이상, 선행 간격이 START를 정하는 공간에서 키의 관측 범위 안(음수 포함). 아니면 그 벡터를 버리고 다음 벡터(이유별 수 `elapsed_not_finite`·`elapsed_below_1ms`·`gap_outside_range`, 칸별 버림 비율 `discardShare`; 재시도 뽑기까지 합친 값 `vectorsConsumedAllDraws`·`vectorsDiscardedAllDraws`). v8의 "음수 간격은 모두 버림"을 바꿈(정상에도 음수 간격이 있음)
+- ADBench 이상 벡터는 같은 키 10분 구간의 S 행 중 최대 20행(시드로 고름, `maxRowsPerEvent`; 사건 표 `rows`·`rows_in_interval`·`rows_capped`)에 넣고, 행에서 입력을 다시 계산(칸의 입력만 묶음 단위로 만듦). 행에 넣은 값이 창 집계에도 같이 반영됨
 - ADBench 벡터 시드: 칸마다 (시드, 칸)으로 계획된 모든 묶음 몫을 한 번에 뽑고 묶음마다 자기 몫(고정 구간)을 읽음 — 이어 하기로 한 묶음만 다시 만들어도 같은 벡터. 보충 묶음·재시도(벡터 8·20·50배)는 (시드, 칸, 묶음)으로 뽑음
-- 건너뛴 칸: 입력 A `fixed_value`의 dependency 칸은 copula가 상수 열을 받지 않아 만들지 않음(칸 목록에서 빼고 `injection.skipped_cells`·실행 설정 `skippedCells`에 이유와 함께 남김)
-- ADBench 칸은 행 틀 칸: 행 구성은 자기 입력의 칸만, 창 구성은 ADBench 칸을 채점하지 않음. 창 틀 RQ2·생성기 교차는 Numalogic ↔ 이전 벤치마크
-- Numalogic 원래 크기 1칸(`numalogic/sudden_spike_count_elapsed/medium/native`): "공개 생성기 원형" 참고 칸, 주장에 쓰지 않음(`claim_reason=public_generator_native`)
+- 건너뛴 칸: v9에는 없음(`skippedCells` 빈 표)
 - 사건 창 라벨: 사건과 겹치는 창은 값이 그대로여도 묶음 단위로 넣고 주입 라벨을 붙임
-- 주장 표시(`claim`): 고정값·참고 칸, ADBench local·global·cluster(강건성만), 지연형 중 학습 중앙값의 2배 미만(D11)은 성능 주장에서 뺌. 구조상 행 틀이 못 보는 칸(0건 중단, 건수만 Spike)은 `structural`로 표시하고 RQ1·RQ2에서 뺌
+- 주장 표시(`claim`, `claim_reason`): 참고(`fixed_value_or_reference`·`public_generator_native`), 교차(`cross_check_custom`), 대체(`fallback_custom_pending`), 강도 참고 점(`strength_reference_point`), 지연형 중 중앙값 2배 미만(D11, `d11_below_2x`)은 주장에서 뺌. 결론에는 주장 칸 중 타당성 상태가 통과인 칸만 씀(아래 "합성 타당성 검사"). 구조상 행 틀이 못 보는 칸(0건 중단, 건수만 Spike)은 `structural`로 표시하고 RQ1·RQ2에서 뺌
+
+## 합성 타당성 검사(`validity.py`, protocol `validity`)
+
+- 튜닝 구간 정상에만 주입해 잼(시드 1개). 평가 구간은 고정 설정으로 한 번 만들고 G2·G3·G7만 다시 확인(`--segment eval`). G4·G5·G6·FM 함수는 평가 구간을 받으면 오류(`EvaluationSegmentRefused`)라 평가 값이 설정에 들어가지 않음
+- 통과 숫자는 protocol에서 읽고 결과(`thresholds`)에 그대로 남김. 설정을 자동으로 찾는 코드는 없음: 사람이 설정을 고쳐 다시 돌릴 때 `--attempt 2|3`을 주고(최대 2회 재시도) 결과에 시도 번호·남은 재시도가 남음
+
+| 검사 | 재는 값 | 통과 기준 | 막는지 |
+|---|---|---|---|
+| G1 원인 맞춤 | 칸의 대응 항목·원인 카드 칸이 다 있는지(코드), 카드 내용 대조(사람, `cause_cards.csv`) | 빈 칸 없음 + reviewer 대조 | 막음 |
+| G2 있을 수 있는 값 | 끝 < 시작(음수 처리시간은 같은 행이라 합계에 한 번만), 주입이 만든 0ms 행, 키 관측 범위 밖 선행 간격, 분 칸 건수 음수·소수, 실패율 0~1 밖, ADBench 버림 비율(실패한 묶음·재뽑기 포함, 이유별 누적) | 있을 수 없는 행 0, 버림 ≤ 10% | 막음 |
+| G3 생성 성공 | 칸·시드당 값이 바뀐 사건 수, 주입 0건 = 계획 수 − 남은 수(모든 성공 묶음, 보충 포함, 이유별) + 실패한 묶음의 계획 사건(`batch_failed`) + 주입 전 유입이 없던 Zero-Drop 사건 | ≥ 30, 0 | 막음 |
+| G4 강도 기록 | σ 거리·키 중앙값 배수(놓는 구간·학습 기준)·정상 분위 위치, 고정 규칙 미리보기(행: 처리시간 > 어댑터 학습 p99, 행 단위 / 창: 한 줄 규칙 3개, tick 단위)와 같은 키 깨끗한 단위의 바닥값 | — | 표시만 |
+| G5 위치 | 주입 값 ÷ 키 정상 중앙값 대 같은 키 정상: KS·Wasserstein(로그), 방향 맞춘 단일 값 AUC, 정상 p99.9 밖 비율 | (생성기, 유형, 변형, 입력) 강도 곡선에서 판정 점끼리만 비교: 앞 판정 점보다 AUC가 0.02(+1e-9) 넘게 줄면 그 곡선의 판정 점 전체 실패. 참고 점은 곡선에 기록만(막지 않음). 한 점 칸·FM 주 칸은 해당 없음 | 막음(줄지 않음만) |
+| G6 고객 사례 | Spike = `--burst` 몰림 날 표본(5분 유입 합; 합성도 사건 안 5분 합으로 맞춤), Zero-Drop = 자정 보호 구간(`midnightGuardMinutes`, 자정 뒤 30분) 유입(학습+튜닝), FM = S 아닌 행(F·P·Z) 처리시간(학습+튜닝), Drift = 없음. 양쪽 키 정상 중앙값 기준, `aggregate.rq3_compare`에서 배수를 뺀 3개 → n/3. 비교가 판단 못 함이면 관측 없음 | — | 표시만(사례 없으면 상태 "통과·관측 근거 없음") |
+| G7 유형별 | Spike: 사건별 실현 ÷ 목표 유입(중앙값 0.75~1.25, 90% 이상이 0.5 이상). Zero-Drop: 주입 전 유입이 있던 분 중 0이 된 비율 ≥ 0.9(`zero_drop_global`만; 전체 분 0건 비율도 기록), 자정 30분 겹침 0. Drift: 시각-처리시간 순위 상관 사건 중앙값 ≥ 0.8, 끝 6분 실현 ÷ 목표 0.75~1.25(끝 6분은 설계에 없던 숫자, 아래 한계 19) | 왼쪽 | 막음(창 주·대체 칸) |
+| FM 주 칸 | 같은 키 정상 (로그 처리시간, 거래 시작 간격) 쌍 절반으로 2차원 KDE, 밀도 하위 5% 밖 = 관계 밖. 다른 절반이 바닥값. 정상·키 기준값은 주입 행과 같은 행 집합(2행 이상 거래의 첫 행이 아닌 행). 분모 = 모든 주입 행(KDE를 못 맞춘 키·정상 행이 모자란 키의 행은 "관계 안 깨짐"으로 셈). 처리시간이 실제로 바뀐 행 비율(1ms 이상, `elapsedChangedShare`), START가 움직인 행 수(`rowsStartMoved`, 0이어야 함), 첫 행이 아닌 주입 행 수(`rowsNotFirstOfTransaction`), 순위 상관 절댓값 비교, 열별 단일 값 AUC, 다른 쌍(선행 간격·선행 처리시간 비)도 보고 | 관계 밖 비율 ≥ 15%이고 순위 상관이 정상보다 약함 | 막음 |
+
+- 칸 상태: `pass`(막는 검사 모두 통과, 사례 있음) | `pass_no_observation`(통과, 그 칸 값과 같은 종류의 고객 사례 없음 또는 비교 판단 못 함) | `validity_failed`(막는 검사 하나라도 실패 — 남은 재시도 기록) | `reference_cell`(교차·참고·대체 칸, 또는 평가 구간 재확인 실패). 평가 구간 결과는 `recheck_pass` | `reference_cell`(교차·참고·대체 칸은 늘 `reference_cell`)
+- `--attempt` 범위(1~3)는 주입을 만들기 전에 확인함
+- 서버 실행(사용자 승인 뒤, 1단계): `python -m research.evaluation.model_selection.run_eval --bundle validity --plan main --process <PROCESS.csv> --splits <splits.json> --gen-python <생성 환경 python> [--seeds 11] [--attempt 1] [--burst <burst.npz>]` → 같은 명령에 `--segment eval`로 평가 구간 재확인. 칸 역할 기본 = 주·보조·대체(`--roles`로 바꿈), 입력은 B·Bx만 만듦. 주입 캐시 `cache/validity/<안>/a<시도>/s<시드>/<구간>/`
+
+### 타당성 결과 파일(`runs/validity/<안>/<구간>/s<시드>/a<시도>/`, B 작업이 읽는 형식)
+
+- `validity.json`: `version`(validity-v1), `plan`, `segment`, `seed`, `attempt`, `protocolVersion`, **`adbenchEquivalence`**(protocol `injection.adbench.equivalence` — 지금은 `status: unverified`, ADBench 칸 결론에 "원본과 동등성 미확인"을 함께 적음), `fallbackSwitches` = {`zero_drop`: {`active`, `points`(G7 실패한 주 칸 점), `mainFailedG7`[칸 id], `fallbackCells`[쓰게 된 대체 칸 id]}}, `thresholds`(protocol `validity` 전체), `cells` = {칸 id: {`status`, `blockingFailed`[검사 이름], `role`, `userType`, `generator`, `type`, `point`, `pointKind`, `input`, `variant`, `modification`, `causeCard`, `causeFit`, `attempt`, `retriesLeft`, `events`, 대체 칸만 `statusIfUsed`(주 칸으로 쓸 때의 상태)·`fallbackActive`, `checks` = {`G1`…`G7`, `FM`: 값과 `pass`(true·false·null = 해당 없음)}}}, `strengthCurve`[행], `causeCards`[행], `nonNormalRows`(구간·상태별 건수), `build`(주입 시간·칸 상태), `settings`
+- `cells.csv`: 칸마다 한 줄 — `cell, status, role, userType, generator, type, point, pointKind, input, modification, causeFit, statusIfUsed, fallbackActive, events, attempt, retriesLeft, blockingFailed, G1, G2_impossible, G2_discardShare, G2, G3, G3_nothingInjected, G4_preview, G4_floor, G5_auc, G5_outside, G5, G6_overlap, G7, G7_value, FM, FM_relationOut, FM_elapsedChanged, batchesFailed`
+- `strength_curve.csv`: (생성기, 유형, 변형, 입력) × 강도 점 — 규칙 글, σ 거리·배수(놓는 구간·학습)의 중앙값, 정상 분위, 미리보기·바닥값·단위, AUC, 정상 밖 비율, 상태
+- `cause_cards.csv`: 칸(생성기, 유형, 변형, 입력)마다 대응 항목, `causeFit`, 원인 카드(`card_fault`·`card_value`·`card_direction`·`card_duration`·`card_size`)
+- B 작업에서 쓰는 법:
+  - 튜닝·평가 파일은 칸 id(`cells`의 키, 사건 표 `cell` 열과 같음)로 잇는다. 결론 칸 = 사건 표 `claim`이 참(참고 점·교차·참고·대체 칸은 `claim` 거짓 — 참고 점 칸은 상태가 `pass`여도 `claim`으로 거름)이고, 튜닝 상태가 `pass`·`pass_no_observation`이며, 평가 상태가 `recheck_pass`인 칸. 평가가 `reference_cell`이면 참고 칸으로 내림
+  - Zero-Drop 대체 전환은 **튜닝 파일만 읽는다**: 튜닝 `fallbackSwitches.zero_drop.active`면 `fallbackCells`의 대체 칸을 그 점의 주장 칸으로(튜닝 상태는 `statusIfUsed`), 결과에 "자체" 표시. **평가 파일에서는 그 대체 칸의 상태(`statusIfUsed` = 자기 G2·G3·G7 재확인)만 읽는다** — 평가 파일은 전환을 정하지도 옮겨 적지도 않음(`fallbackSwitches.zero_drop.decidedIn = tune`, `fallbackActive` 없음). 평가 값이 결론 칸을 고르지 않게 하려는 것
+  - 시도가 여럿이면 가장 큰 `a<시도>` 폴더가 최종. 재시도는 모든 칸을 새 캐시(`cache/validity/<안>/a<시도>/…`)에 다시 만든다(실패 칸만 고르지 않음)
+  - `settings.protocolSha256`이 ML 실행 결과의 `runSettings.protocolSha256`과 같아야 같은 protocol로 만든 주입임
+  - 칸의 `causeFit`이 `weak`이면 결론 문장에 함께 적음
 
 ## 모델(`models.py`)
 
@@ -199,11 +267,18 @@
 7. 간접 영향 행: 행 제거·처리시간 변경은 같은 거래 뒤 행의 선행 간격·선행 없음 값을 바꿈. realize가 이 행 목록(`indirect`: 행 id, 사건 id)을 돌려주고 행 틀 채점에서 제외(수는 보고)
 8. 실패 창에 닿은 사건: 사건 채점 구간 [시작+1, 끝+W]에 실제 실패 제외 단위가 있으면 그 사건은 경보 기회가 줄어듦. 재현율을 그 사건을 뺀 값(`eventRecallWithoutTouching`)과 함께 보고. S가 아닌 행 중 END 분이 START 분보다 앞선 행은 작은 분~큰 분 전체를 걸친 것으로 봄(`windows.row_minute_span`)
 9. 대상 키 규칙은 운영과 다름: 운영 서버는 기대 유입 0인 키도 그 창 유입이 5건 이상이면 채점함(`server/worker/trend_aggregation.py` `tick_status`: 유입 < 5 이면서 기대 유입 < 5일 때만 준비 안 됨, 524행 근처; 기대 유입 = 학습 tick 유입의 중앙값, `key_reference` 471행 근처; 정규화 `normalize`는 중앙값·MAD 바닥으로 그런 키의 유입 z를 크게 냄). 여기서는 그 키를 평가에서 빼므로 비주입 경보 수가 운영보다 적게 나옴. 서버처럼 모든 키로 학습한 trend-IF 민감도 구성을 함께 보고
-10. ADBench 벡터는 실제로 있을 수 있는 행만 남김(음수 처리시간·선행 있는 행의 음수 간격 벡터를 버리고 다음 벡터를 씀): 남은 이상은 대부분 "느려지는" 쪽. 칸별 버린 벡터 비율(버린 수 ÷ 소비한 수, `aggregate.discarded_vectors` → `discardedVectorShare`, rq2 보고의 `adbenchDiscarded`)을 칸 표와 함께 적음
+10. ADBench 벡터는 실제로 있을 수 있는 행만 남김(v9: 처리시간은 로그 공간에서 뽑고, 1ms 미만·유한하지 않은 처리시간, 선행 간격 열이 있는 공간에서는 키 관측 범위 밖 간격 벡터를 버림; 거래 시작 간격 열은 행에 옮기지 않아 버림 사유가 아님). v8은 음수 간격을 모두 버려 남은 이상이 "느려지는" 쪽으로 치우쳤음; v9에서 버림 비율이 10% 아래로 내려가는지는 타당성 실행 전이라 모름. 칸별 버린 벡터 비율(버린 수 ÷ 소비한 수, `aggregate.discarded_vectors` → `discardedVectorShare`, rq2 보고의 `adbenchDiscarded`)을 칸 표와 함께 적음
 11. FlowBench Hugging Face 판에는 실행 id·작업 종류·시각이 없음: 계획의 실행 단위 분할 대신 공개 분할을 쓰고, 창 틀·사건·하루 묶음 예산이 없음. 이상 종류(cpu·hdd 제한)도 나뉘어 있지 않음
 12. IoT-SFC는 이번 실행에서 돌리지 않음(파일을 받지 못함). 코드는 지어낸 zip으로만 시험했고 실제 zip으로는 확인하지 못함. 실제 열·라벨 이름은 `inspect`로 확인한 뒤 `external_protocol.json`의 정규식으로 나눔; 짝 없는 라벨은 제외하고 이름별로 셈. 창 처리시간 값은 5% 표본에서 나옴(건수·완료·실패는 정확)
 13. RQ3는 통계 모양만 비교함: 모양이 비슷해도 원인이 같다는 뜻은 아님. 고객 몰림 날은 원인이 확인되지 않은 이상 후보
 14. 같은 IoT 자료로 한 다른 팀 실험 수치와는 채점 대상(공격 전체 대 flood·DoS)과 입력이 달라 바로 견줄 수 없음
+15. 합성 타당성 통과는 "고객 자료 제약 안에서 그럴듯하다"까지임. 원인 카드는 사람이 대조하고, 고객 사례는 어느 것도 확인된 장애가 아님. G6 Spike는 사례(몰림 날 표본의 5분 유입 합)와 합성(사건 안 5분 유입 합)을 같은 5분 단위로 견줌. 다만 사례는 몰림 날 하루의 표본이라 키·날짜 폭이 합성과 다름
+16. Gradual Drift 주 칸은 Numalogic의 추세 계산을 구간 안에만 쓴 구조 변경(공개 이상 생성기 원형 아님). Zero-Drop 주 칸(global −)이 0에 닿는지는 실행 전 모름. 유입이 거의 일정한 키(σ ≈ 0)에서는 Numalogic이 아무것도 바꾸지 못해 사건이 0건이 됨(G3가 막음) — 튜닝 G7을 못 넘은 점은 대체 칸(완전 중단)을 "자체" 표시로 씀(전환 규칙, 튜닝 결과에서만 정함)
+17. ADBench 이식본과 원본 파일의 동등성은 확인하지 않음(받지 않음). 입력 Bx의 거래 시작 간격은 PROCESS 행 기준이라, 측정 때 쓴 TRANSACTION 표 시작과 값이 다름
+18. 모으기(`aggregate.py`·`rqRules`)는 아직 v8 칸 이름을 씀(예: `rqRules.rq5.rowTypes`의 `adbench_local`·`adbench_global`·`adbench_cluster`). v9 칸(역할·타당성 상태)에 맞춘 모으기는 따로 고침 — 그 전에는 v9 결과로 RQ 답을 내지 않음
+19. G7 Drift의 "끝 6분"(`endMinutes`)은 설계에 없던 숫자(한 분이 끝 값을 정하지 않게 builder가 넣음) — 설계와 다른 점. Zero-Drop의 G5는 강도 축이 세기가 아니라 길이(3·10·30분)라, 긴 중단이 분 단위로 정상에서 더 멀지 않을 수 있어 거짓 실패가 날 수 있음(설계대로 둠)
+20. FM 주 칸은 2행 이상 거래의 첫 행이 아닌 행에만 넣으므로, 그런 행이 드문 키·구간에서는 사건이 빠져 G3가 실패할 수 있음. 또 Dependency 벡터 중 처리시간만 행에 옮기고 간격은 원래 값을 두므로(원문과 다른 점), 관계가 깨지는 것은 "처리시간이 그 행의 간격과 따로 뽑힘" 하나뿐 — 깨진 정도는 FM 검사(관계 밖 비율·순위 상관)로만 확인
+21. 예외로 실패한 묶음의 계획 사건은 G3 "주입 0건"에 `batch_failed`로 들어감(`cells.csv` `batchesFailed`). 실패한 묶음이 있으면 그 칸은 G3로 막힘
 
 ## 시험
 

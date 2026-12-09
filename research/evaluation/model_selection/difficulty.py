@@ -5,7 +5,9 @@ elapsed in log1p space, floor 0.05 (same as the server elapsed MAD floor). Fail 
 (server ratio floor). Levels: Hard / Medium / Easy.
 Count spikes are multiples, not sigma: x1.5 / x2 / x5 of the key's median arrivals over active training minutes
 (arrivals >= 1); the partial-drop reference cell is half of that median. The elapsed part of a count+elapsed spike stays
-in sigma. All reference values come from the training segment (key, else its adapter_type).
+in sigma. Reference values come from the segment the event is placed in (protocol difficulty.sizeReference; training
+is recorded next to it), key else its adapter_type.
+Strength curve: judge points Hard / Medium / Easy plus reference points 1.2x / 1.5x (multiple only, never judged).
 """
 from __future__ import annotations
 
@@ -93,6 +95,58 @@ def multiple_of_median(scale: Scale, steps: float) -> float | None:
 
 ELAPSED_MODES = ("sigma", "sigma_or_multiple")
 ELAPSED_MULTIPLES = {"hard": 2.0, "medium": 3.0, "easy": 5.0}
+# strength curve (protocol difficulty.strengthPoints): judge points = LEVELS; reference points below 2x are shown on the
+# curve only and use the multiple alone (no sigma step)
+REFERENCE_MULTIPLES = {"x1_2": 1.2, "x1_5": 1.5}
+STRENGTH_ORDER = ("x1_2", "x1_5", "hard", "medium", "easy")
+SIZE_REFERENCES = ("placing_segment", "training")
+
+
+# protocol difficulty.strengthPoints.belowTwoTimes: judge-named points below 2x (recorded like reference points)
+BELOW_TWO_TIMES = {"sudden_spike_count": ("hard",)}
+
+
+def is_reference_point(level: str, cell_type: str | None = None) -> bool:
+    """A curve point that is recorded and never judged or claimed: the 1.2x / 1.5x points, and judge-named points below
+    2x of a type (count-only spike Hard = 1.5x)."""
+    return level in REFERENCE_MULTIPLES or level in BELOW_TWO_TIMES.get(cell_type or "", ())
+
+
+def point_kind(level: str, cell_type: str | None = None) -> str:
+    """judge | reference | single (one-point cells such as ADBench)."""
+    if is_reference_point(level, cell_type):
+        return "reference"
+    return "judge" if level in LEVELS else "single"
+
+
+def count_multiple(level: str) -> float | None:
+    """Count multiple of a strength point (count spikes): judge points 1.5 / 2 / 5, reference points their multiple."""
+    return REFERENCE_MULTIPLES.get(level, COUNT_MULTIPLES.get(level))
+
+
+def strength_rule(level: str, channel: str = "elapsed", mode: str = "sigma_or_multiple") -> str:
+    """Human-readable rule of a strength point (recorded per event)."""
+    if level in REFERENCE_MULTIPLES:
+        return f"{REFERENCE_MULTIPLES[level]:g}x the key median (multiple only, reference point)"
+    if channel == "count":
+        return f"{COUNT_MULTIPLES[level]:g}x the key active-minute median"
+    if mode == "sigma":
+        return f"+{SIGMA_STEPS[level]:g} sigma"
+    return f"larger of +{SIGMA_STEPS[level]:g} sigma and {ELAPSED_MULTIPLES[level]:g}x the key median"
+
+
+def strength_rank(level: str) -> int:
+    """Position on the strength curve (unknown levels last)."""
+    return STRENGTH_ORDER.index(level) if level in STRENGTH_ORDER else len(STRENGTH_ORDER)
+
+
+def normal_quantile(normal: Iterable[float], value: float) -> float | None:
+    """Share of the normal values at or below `value` (empirical quantile position of a target value)."""
+    array = np.asarray(list(normal), dtype="float64")
+    array = array[np.isfinite(array)]
+    if not len(array) or value is None or not math.isfinite(value):
+        return None
+    return float((array <= value).mean())
 
 
 def steps_for_multiple(scale: Scale, multiple: float) -> float | None:
@@ -108,9 +162,13 @@ def elapsed_steps(scale: Scale | None, level: str, mode: str = "sigma") -> float
     """Elapsed difficulty of a level as a sigma distance (protocol `difficulty.elapsedDifficulty.mode`):
     - 'sigma': +2 / +3 / +5 sigma (Hard / Medium / Easy); events below 2x the median are marked not claimable (D11)
     - 'sigma_or_multiple': the larger of +k sigma and the distance that reaches 2x / 3x / 5x the median
-    The multiple reached is `multiple_of_median(scale, steps)` either way (recorded per event)."""
+    The multiple reached is `multiple_of_median(scale, steps)` either way (recorded per event).
+    A reference point (x1_2, x1_5) is the distance reaching its multiple, whatever the mode (NaN without a scale)."""
     if mode not in ELAPSED_MODES:
         raise ValueError("invalid_elapsed_mode")
+    if level in REFERENCE_MULTIPLES:
+        needed = steps_for_multiple(scale, REFERENCE_MULTIPLES[level]) if scale is not None else None
+        return float("nan") if needed is None else needed
     steps = SIGMA_STEPS[level]
     if mode == "sigma" or scale is None:
         return steps

@@ -186,6 +186,8 @@ export const useNotificationLiveUpdates = (latestSeq: string | undefined) => {
         if (mode === "reconcile") reconcileNotifications(cache, userId, snapshot);
         else invalidateRef.current();
       },
+      // 이동 조회가 실패하면 비교할 기준이 없으므로 이동 전처럼 배지(와 화면에 붙은 목록)를 다시 조회한다(이동 한 번에 한 번).
+      navigationFailed: () => invalidateRef.current(),
       subscribe: (subscriber) => subscribeDecisionStream(subscriber),
       publish: (state) => setResult({ owner, state }),
     });

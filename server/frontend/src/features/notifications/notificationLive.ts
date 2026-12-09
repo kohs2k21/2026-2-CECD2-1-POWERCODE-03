@@ -33,6 +33,8 @@ type Options = {
    * reconcile = 이 응답과 경계·미확인 수가 다른 배지·목록만 다시 조회(첫 기준 조회·설정 변경 뒤·화면 이동).
    */
   invalidate(snapshot: NotificationList, mode: RefreshMode): void;
+  /** 화면 이동으로 시작한 조회가 실패했을 때(기준이 이미 있을 때만, 조회 한 번에 한 번): 비교할 기준이 없으므로 배지·목록을 다시 조회한다. */
+  navigationFailed?(): void;
   subscribe(subscriber: Subscription): () => void;
   publish(state: NotificationLiveState): void;
   current(): boolean;
@@ -86,6 +88,8 @@ export function createNotificationMonitor(options: Options) {
   let pending = false;
   // 전체 다시 조회를 원한 요청(이벤트·복귀·수동 확인)이 아직 반영되지 않았는지. 맞추기(reconcile) 요청은 이 값을 바꾸지 않는다.
   let wantFull = false;
+  // 화면 이동(reconcile())이 요청했고 아직 조회로 반영되지 않았는지. 실패하면 그 이동에서 배지·목록을 다시 조회한다.
+  let wantNavigation = false;
   const valid = () => !stopped && options.current();
   const active = () => valid() && options.online() && options.visible();
   const update = (patch: Partial<NotificationLiveState>) => {
@@ -123,6 +127,8 @@ export function createNotificationMonitor(options: Options) {
     pending = false;
     const full = wantFull;
     wantFull = false;
+    const navigation = wantNavigation;
+    wantNavigation = false;
     const controller = new AbortController();
     request = controller;
     update({ refreshing: true });
@@ -149,6 +155,7 @@ export function createNotificationMonitor(options: Options) {
     }).catch(() => {
       // 전체 다시 조회가 실패하면 그 뜻을 남겨 다음 조회(이동·복귀·이벤트)가 전체로 간다.
       if (full) wantFull = true;
+      if (navigation && boundary !== null && accepted()) options.navigationFailed?.();
       // 외부 오류 원문·접속 주소를 표시하지 않는다. 실패해도 마지막 성공 시각은 유지한다.
       if (accepted()) update({ refreshFailed: true });
     }).finally(() => {
@@ -210,7 +217,10 @@ export function createNotificationMonitor(options: Options) {
     /** 전체 다시 조회(수동 확인·작업 완료). */
     refresh: () => refresh("full"),
     /** 화면 이동: 기준 목록 한 번 읽고 다른 배지·목록만 다시 조회. */
-    reconcile: () => refresh("reconcile"),
+    reconcile: () => {
+      wantNavigation = true;
+      refresh("reconcile");
+    },
     /** 설정 변경 후 새 목록을 조용히 기준으로 고정하고, 과거 이력을 다시 알리지 않는다. */
     reset() {
       boundary = null;

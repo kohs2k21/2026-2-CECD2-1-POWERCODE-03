@@ -170,7 +170,7 @@ assert.ok(streams.every((stream) => stream.signal.aborted), "종료 뒤 모든 S
 // 앱 안 화면 이동의 알림 조회 수와 배지·기준 목록이 다를 때의 맞추기(가짜 HTTP만, 연결 이벤트 없음).
 {
   const { createMemoryRouter, RouterProvider, Outlet } = await import("react-router-dom");
-  let seq = 10, gate = null, failBadge = false;
+  let seq = 10, gate = null, failBadge = false, failBase = false, failPage = false;
   const log = [];
   const navStreams = [];
   const countBody = () => ({ latestSeq: String(seq), latestJobAt: null, unreadCount: 1, unreadByType: { decision: 1, incident: 0, protocol: 0, job: 0 } });
@@ -187,7 +187,11 @@ assert.ok(streams.every((stream) => stream.signal.aborted), "종료 뒤 모든 S
       if (failBadge) return json({ code: "notification_storage_unavailable" }, 503);
       return json(countBody());
     }
-    if (target.pathname === "/api/notifications") return json({ ...snapshot(seq), items: [item(seq)] });
+    if (target.pathname === "/api/notifications") {
+      if ((failBase && target.searchParams.get("limit") === "50") || (failPage && target.searchParams.get("limit") === "20"))
+        return json({ code: "notification_storage_unavailable" }, 503);
+      return json({ ...snapshot(seq), items: [item(seq)] });
+    }
     return json({ code: "unhandled_test_request" }, 503);
   };
   const reads = (path, limit) => log.filter((row) => row.path === path && (limit === undefined || row.limit === limit)).length;
@@ -243,6 +247,28 @@ assert.ok(streams.every((stream) => stream.signal.aborted), "종료 뒤 모든 S
     await go("/b");
     assert.equal(reads("/api/notifications/unread-count"), 1, "a failed badge is read again on navigation even if its old value matches");
     assert.equal(app.cache.getQueryState(["notifications-unread", U1]).status, "success", "the badge recovers after navigation");
+    // 기준 목록(50개) 조회가 실패하는 동안의 이동: 비교할 기준이 없으므로 이동 전처럼 배지를 다시 조회한다(이동 한 번에 한 번, 반복 없음).
+    failBase = true; seq = 13;
+    await go("/a");
+    assert.deepEqual(counts(), [1, 0, 1], "baseline failure on navigation: the badge is read once");
+    assert.equal(app.cache.getQueryData(["notifications-unread", U1]).latestSeq, "13", "the badge is current despite the failed baseline");
+    assert.equal(live.state.refreshFailed, true);
+    await go("/b");
+    assert.deepEqual(counts(), [1, 0, 1], "a failure that continues still reads the badge once per navigation");
+    failBase = false;
+    await go("/a");
+    assert.deepEqual(counts(), [0, 0, 1], "after the baseline recovers, navigation is back to the baseline read only");
+    assert.equal(live.state.refreshFailed, false);
+    // 알림 화면의 목록(20개) 조회가 실패한 뒤 같은 화면 안 이동: 실패한 목록만 다시 조회해 회복한다.
+    await go("/notifications");
+    failPage = true;
+    await act(async () => live.refresh());
+    await settleReads();
+    assert.equal(app.cache.getQueryState(["notifications-list", U1, "unread", null]).status, "error", "page list read failed");
+    failPage = false;
+    await go("/notifications");
+    assert.deepEqual(counts(), [0, 1, 1], "a failed page list is read again on navigation within the alerts page");
+    assert.equal(app.cache.getQueryState(["notifications-list", U1, "unread", null]).status, "success", "the page list recovers");
   } finally {
     await act(async () => app.view.unmount());
     await act(async () => session.logout());
@@ -250,6 +276,7 @@ assert.ok(streams.every((stream) => stream.signal.aborted), "종료 뒤 모든 S
   // 순서 경합: 목록 첫 쪽 응답(순번 12) → 새 알림 → 배지 응답(순번 13). 기준 목록(13)과 다른 목록만 다시 조회한다.
   {
     let release;
+    seq = 12;
     gate = new Promise((resolve) => { release = resolve; });
     log.length = 0;
     app = await mountAt("/notifications");

@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 from sklearn.mixture import GaussianMixture
@@ -94,10 +95,35 @@ def _upstream(X, y, mode, alpha, percentage, seed):
     return X, y
 
 
+VARIANTS = ("moving_only", "fixed_value")
+MIN_MOVING_SHARE = 0.01
+
+
+def moving_columns(matrix, *, min_share: float = MIN_MOVING_SHARE, tolerance: float = 1e-12) -> dict:
+    """Which columns really move in normal data (design 3.2/3.5: inject only there).
+
+    A column moves when at least `min_share` of the rows differ from its median. 0/1 indicator columns (e.g.
+    `no_predecessor`) are never injected: ADBench draws continuous values and a value like 0.37 would be a trace of the
+    injection rather than a fault. Returns {'moving': [...], 'share': [...], 'indicator': [...]}."""
+    array = np.asarray(matrix, dtype=np.float64)
+    if array.ndim != 2 or not len(array):
+        raise ValueError("invalid_reference_matrix")
+    median = np.median(array, axis=0)
+    share = (np.abs(array - median) > tolerance).mean(axis=0)
+    indicator = [bool(np.isin(np.unique(array[:, i]), (0.0, 1.0)).all()) for i in range(array.shape[1])]
+    moving = [i for i in range(array.shape[1]) if share[i] >= min_share and not indicator[i]]
+    return {"moving": moving, "share": [float(v) for v in share], "indicator": indicator, "minShare": min_share}
+
+
 def generate_anomalies(reference, count: int, *, mode: str, seed: int, alpha: float = ALPHA,
-                       percentage: float = PERCENTAGE, fit_rows: int | None = None) -> dict:
+                       percentage: float = PERCENTAGE, fit_rows: int | None = None,
+                       columns: Sequence[int] | None = None) -> dict:
     """Fit on `reference` (normal rows of the period the anomalies are for) and return `count` anomaly rows.
 
+    - `columns` (variant `moving_only`): only these columns are fitted and generated; every other column of an anomaly
+      row is the reference value of row 0 — callers that place anomalies on real rows overwrite only `injectedColumns`
+      and keep the row's own values elsewhere. Without `columns` (variant `fixed_value`, the earlier behaviour) every
+      non-constant column is generated, including nearly fixed ones that make any model look good
     - Constant columns are left out of the fit and filled with the reference value (same as the server port), because
       GMM/copula on a zero-variance column is degenerate
     - `fit_rows`: optional uniform subsample of the reference (seeded) to bound GMM/copula cost; reported in the result
@@ -112,6 +138,12 @@ def generate_anomalies(reference, count: int, *, mode: str, seed: int, alpha: fl
         chosen = np.sort(np.random.default_rng(seed).choice(len(matrix), size=fit_rows, replace=False))
         matrix = matrix[chosen]
     variable = np.ptp(matrix, axis=0) > 1e-12
+    variant = "fixed_value"
+    if columns is not None:
+        wanted = np.zeros(matrix.shape[1], dtype=bool)
+        wanted[list(columns)] = True
+        variable &= wanted
+        variant = "moving_only"
     if not variable.any():
         raise ValueError("all_columns_constant")
     state = np.random.get_state()
@@ -127,6 +159,7 @@ def generate_anomalies(reference, count: int, *, mode: str, seed: int, alpha: fl
     anomalies[:, variable] = values[labels == 1]
     return {"anomalies": anomalies, "mode": mode, "seed": seed, "alpha": alpha, "percentage": percentage,
             "fitRows": int(len(matrix)), "variableColumns": np.flatnonzero(variable).tolist(),
+            "injectedColumns": np.flatnonzero(variable).tolist(), "variant": variant,
             "constantColumns": np.flatnonzero(~variable).tolist(), "sourceCommit": COMMIT, "sourceSha256": SOURCE_SHA256,
             "truthMeaning": "generator distribution membership, not an ESB fault"}
 
@@ -139,9 +172,12 @@ def main() -> None:
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--fit-rows", type=int)
+    parser.add_argument("--columns", help="comma-separated column indexes to inject (variant moving_only)")
     parser.add_argument("--output", type=Path, required=True, help="output prefix (writes .npy and .json)")
     args = parser.parse_args()
-    result = generate_anomalies(np.load(args.reference), args.count, mode=args.mode, seed=args.seed, fit_rows=args.fit_rows)
+    columns = [int(v) for v in args.columns.split(",")] if args.columns else None
+    result = generate_anomalies(np.load(args.reference), args.count, mode=args.mode, seed=args.seed, fit_rows=args.fit_rows,
+                                columns=columns)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     np.save(args.output.with_suffix(".npy"), result.pop("anomalies"))
     args.output.with_suffix(".json").write_text(json.dumps(result, indent=1), encoding="utf-8")

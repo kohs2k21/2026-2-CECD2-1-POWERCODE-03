@@ -225,3 +225,48 @@ def test_adbench_dependency_runs_in_generation_env():
     assert anomalies.shape == (30, 4) and np.isfinite(anomalies).all()
     # relation broken: correlation of the two linked columns falls well below the reference's
     assert abs(np.corrcoef(anomalies[:, 0], anomalies[:, 1])[0, 1]) < 0.8 < abs(np.corrcoef(reference[:, 0], reference[:, 1])[0, 1])
+
+
+@pytest.mark.generation_env
+def test_adbench_dependency_moving_only_touches_only_given_columns():
+    reference = _reference(rows=400)
+    reference[:, 1] = reference[:, 0] * 2 + np.random.default_rng(1).normal(0, .1, 400)
+    out = adbench.generate_anomalies(reference, 20, mode="dependency", seed=3, columns=[0, 1])
+    assert out["variant"] == "moving_only" and set(out["injectedColumns"]) <= {0, 1}
+    untouched = [i for i in range(reference.shape[1]) if i not in out["injectedColumns"]]
+    np.testing.assert_array_equal(out["anomalies"][:, untouched], np.repeat(reference[:1, untouched], 20, axis=0))
+
+
+def test_elapsed_steps_modes():
+    scale = difficulty.Scale(center=float(np.log1p(1000.0)), sigma=0.05, raw_sigma=0.05, basis="key", n=100)
+    for level, multiple in difficulty.ELAPSED_MULTIPLES.items():
+        assert difficulty.elapsed_steps(scale, level, "sigma") == difficulty.SIGMA_STEPS[level]
+        steps = difficulty.elapsed_steps(scale, level, "sigma_or_multiple")
+        assert steps > difficulty.SIGMA_STEPS[level]  # a narrow key: the multiple decides
+        assert 0 <= difficulty.multiple_of_median(scale, steps) - multiple < 1e-6  # never a hair under the multiple
+    wide = difficulty.Scale(center=float(np.log1p(1000.0)), sigma=1.0, raw_sigma=1.0, basis="key", n=100)
+    assert difficulty.elapsed_steps(wide, "medium", "sigma_or_multiple") == 3.0  # +3 sigma is already above 3x
+    with pytest.raises(ValueError):
+        difficulty.elapsed_steps(scale, "medium", "other")
+
+
+@pytest.mark.generation_env
+def test_elapsed_mode_and_per_plan_native_magnitude():
+    from research.evaluation.model_selection.generators import numalogic_gen
+
+    train = _count_bins("P_A", 600)
+    segment = _count_bins("P_A", 400, start=30_001_000)
+    plan = pd.DataFrame([{"event_id": f"D{i}", "adapter": "DB.READER", "process": "P_A",
+                          "start_bin": 30_001_000 + 40 + 120 * i, "type": kind, "level": "hard", "seed": 3 + i,
+                          "magnitude": magnitude}
+                         for i, (kind, magnitude) in enumerate((("sudden_spike_count_elapsed", "rescaled"),
+                                                                ("gradual_drift", "rescaled"),
+                                                                ("sudden_spike_count_elapsed", "native")))])
+    sigma, _, _ = numalogic_gen.generate(segment, plan, reference_bins=train, elapsed_mode="sigma")
+    multiple, _, _ = numalogic_gen.generate(segment, plan, reference_bins=train, elapsed_mode="sigma_or_multiple")
+    sigma, multiple = sigma.set_index("event_id"), multiple.set_index("event_id")
+    for event_id in ("D0", "D1"):
+        assert sigma.loc[event_id, "target_sigma"] == 2.0 and sigma.loc[event_id, "x_median_elapsed"] < 2.0
+        assert abs(multiple.loc[event_id, "x_median_elapsed"] - 2.0) < 1e-6 and multiple.loc[event_id, "target_sigma"] > 2.0
+        assert multiple.loc[event_id, "elapsed_mode"] == "sigma_or_multiple"
+    assert sigma.loc["D2", "magnitude"] == "native" and not sigma.loc["D2", "scaled"]

@@ -178,17 +178,26 @@ def fit_reference(aggregation: ta.Aggregation, coverage: ta.Coverage, train_rang
 
 
 def segment_ticks(aggregation: ta.Aggregation, coverage: ta.Coverage, reference: Reference,
-                  ranges: Sequence[tuple[int, int]], *, keys: Iterable[ta.Key] | None = None) -> pd.DataFrame:
+                  ranges: Sequence[tuple[int, int]], *, keys: Iterable[ta.Key] | None = None,
+                  only: Mapping[tuple[str, str], Iterable[int]] | None = None) -> pd.DataFrame:
     """All candidate ticks of a segment with server `tick_status` and window values (raw and key z).
-    History rule: window start >= the key's first activity (Trainer batch rule)."""
+    History rule: window start >= the key's first activity (Trainer batch rule).
+    `only` = {(adapter, process): ticks}: compute just these ticks (still subject to the candidate rule) — used to
+    recompute the ticks an injection touched without redoing the whole segment."""
     series = series_by_key(aggregation)
     wanted = set(keys) if keys is not None else None
+    selected = {key: set(int(t) for t in ticks) for key, ticks in only.items()} if only is not None else None
     records = []
     for key, item in sorted(series.items()):
         if wanted is not None and key not in wanted:
             continue
+        if selected is not None and (key[1], key[2]) not in selected:
+            continue
+        chosen = selected[(key[1], key[2])] if selected is not None else None
         ref = reference.table.get(ta.key_id(key[1], key[2]))
         for tick in candidate_ticks_in(item, coverage, ranges, reference.lookback):
+            if chosen is not None and tick not in chosen:
+                continue
             window = ta.window_values(item, tick, reference.lookback)
             status = ta.tick_status(covered=True, reference=ref, history_ok=tick - reference.lookback >= item.first_active,
                                     arrivals_w=window.values["arrivals_w"])
@@ -198,6 +207,50 @@ def segment_ticks(aggregation: ta.Aggregation, coverage: ta.Coverage, reference:
                             *[window.values[name] for name in ta.FEATURE_NAMES], *z))
     columns = ["adapter", "process", "tick", "not_ready", *ta.FEATURE_NAMES, *[f"{n}_z" for n in ta.FEATURE_NAMES]]
     return pd.DataFrame(records, columns=columns)
+
+
+def ticks_after_change(aggregation: ta.Aggregation, first_active: Mapping[tuple[str, str], int | None],
+                       coverage: ta.Coverage, reference: Reference, ranges: Sequence[tuple[int, int]],
+                       wanted: Mapping[tuple[str, str], Iterable[int]]) -> pd.DataFrame:
+    """Same rows as `segment_ticks` for the requested (key, tick) pairs of a CHANGED aggregation (an injected subset of
+    keys). The candidate rule uses the keys' first activity of the clean data (`first_active`), the clean coverage and
+    the training reference, so the only thing that differs from the clean ticks is the window content.
+    A requested key with no bins left in the changed aggregation (e.g. a quiet key whose few rows near the event were all
+    removed) is computed on empty bins (0 arrivals), not dropped: its ticks still exist in the full recompute."""
+    records = []
+    by_key = {(adapter, process): counts for (_, adapter, process), counts in aggregation.bins.items()}
+    for adapter, process in sorted(wanted):
+        ticks = wanted[(adapter, process)]
+        first = first_active.get((adapter, process))
+        if first is None:
+            continue
+        series = ta.KeySeries(by_key.get((adapter, process), {}))
+        ref = reference.table.get(ta.key_id(adapter, process))
+        inside = [t for t in sorted(set(int(t) for t in ticks))
+                  if t >= first + reference.lookback and any(a < t <= b for a, b in ranges)
+                  and coverage.covers(t - reference.lookback, t)]
+        for tick in inside:
+            window = ta.window_values(series, tick, reference.lookback)
+            status = ta.tick_status(covered=True, reference=ref, history_ok=tick - reference.lookback >= first,
+                                    arrivals_w=window.values["arrivals_w"])
+            transformed = ta.transform(window.values)
+            z = ta.normalize(transformed, ref) if status is None else [np.nan] * len(ta.FEATURE_NAMES)
+            records.append((adapter, process, tick, None if status is None else status.cause,
+                            *[window.values[name] for name in ta.FEATURE_NAMES], *z))
+    columns = ["adapter", "process", "tick", "not_ready", *ta.FEATURE_NAMES, *[f"{n}_z" for n in ta.FEATURE_NAMES]]
+    return pd.DataFrame(records, columns=columns)
+
+
+def changed_bins(before: ta.Aggregation, after: ta.Aggregation) -> dict[tuple[str, str], list[int]]:
+    """Per key the minute bins whose counts/elapsed differ between two aggregations (missing = empty bin)."""
+    out: dict[tuple[str, str], list[int]] = {}
+    empty = ta.BinCounts()
+    for key in set(before.bins) | set(after.bins):
+        a, b = before.bins.get(key, {}), after.bins.get(key, {})
+        diff = [index for index in set(a) | set(b) if a.get(index, empty) != b.get(index, empty)]
+        if diff:
+            out[(key[1], key[2])] = sorted(diff)
+    return out
 
 
 def sequence_reference(bins: pd.DataFrame, train_ranges: Sequence[tuple[int, int]]) -> dict[tuple[str, str], dict[str, tuple[float, float]]]:
@@ -247,6 +300,46 @@ def sequence_input(bins: pd.DataFrame, ticks: pd.DataFrame, reference: Mapping[t
     return out
 
 
+def _channel_z(values: np.ndarray, channel: str, ref: Mapping[str, tuple[float, float]]) -> np.ndarray | None:
+    if channel in ("arrivals", "completions"):
+        values = np.nan_to_num(values, nan=0.0)
+    if channel in SEQUENCE_LOG:
+        values = np.log1p(values)
+    if channel not in ref:
+        return None
+    center, mad = ref[channel]
+    z = (values - center) / max(ta.MAD_SCALE * mad, SEQUENCE_FLOOR[channel])
+    return np.clip(np.nan_to_num(z, nan=0.0), -ta.Z_CLIP, ta.Z_CLIP)
+
+
+def sequence_matrix(bins: pd.DataFrame, ticks: pd.DataFrame,
+                    reference: Mapping[tuple[str, str], Mapping[str, tuple[float, float]]],
+                    lookback: int = ta.DEFAULT_LOOKBACK_MINUTES) -> np.ndarray:
+    """Vectorised `sequence_input` (same values; `tests` compare them): one dense per-key array over the needed
+    minutes, then fancy indexing. Shape (n_ticks, W, 4), float32."""
+    out = np.zeros((len(ticks), lookback, len(SEQUENCE_CHANNELS)), dtype=np.float32)
+    if not len(ticks):
+        return out
+    by_key = {key: group for key, group in bins.groupby(["adapter", "process"], sort=False)}
+    tick_values = ticks["tick"].to_numpy(dtype=np.int64)
+    positions = ticks.groupby(["adapter", "process"], sort=False).indices
+    for key, rows in positions.items():
+        ref = reference.get(key, {})
+        wanted = tick_values[rows]
+        low, high = int(wanted.min()) - lookback, int(wanted.max())
+        dense = pd.DataFrame(np.nan, index=pd.RangeIndex(low, high), columns=list(SEQUENCE_CHANNELS))
+        group = by_key.get(key)
+        if group is not None:
+            inside = group[(group["bin"] >= low) & (group["bin"] < high)]
+            dense.loc[inside["bin"].to_numpy(), list(SEQUENCE_CHANNELS)] = inside[list(SEQUENCE_CHANNELS)].to_numpy(dtype="float64")
+        index = (wanted - lookback - low)[:, None] + np.arange(lookback)[None, :]
+        for position, channel in enumerate(SEQUENCE_CHANNELS):
+            z = _channel_z(dense[channel].to_numpy(dtype="float64"), channel, ref)
+            if z is not None:
+                out[rows, :, position] = z[index]
+    return out
+
+
 def group_alerts(alerts: pd.DataFrame, *, end_tick: int | None = None) -> pd.DataFrame:
     """Alerts (adapter, process, tick) -> server intervals per key (`group_intervals`, gap 10 min)."""
     records = []
@@ -260,9 +353,32 @@ def group_alerts(alerts: pd.DataFrame, *, end_tick: int | None = None) -> pd.Dat
 NON_NORMAL_STATUSES = ("N", "F", "P", "Z", "H")
 
 
+def row_minute_span(frame: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Minutes a row touches in the server binning: arrivals at START, completions at END. Span = the smaller to the
+    larger of the two minutes (an END minute before the START minute still counts), the one present when the other is
+    missing; both missing -> min int64."""
+    missing = np.iinfo(np.int64).min
+    first = epoch_minutes(frame["startTime"])
+    last = epoch_minutes(frame["endTime"])
+    both = (first != missing) & (last != missing)
+    low = np.where(both, np.minimum(first, last), np.where(first == missing, last, first))
+    high = np.where(both, np.maximum(first, last), low)
+    return low, high
+
+
+def end_before_start_minute(frame: pd.DataFrame, *, non_normal_only: bool = True) -> int:
+    """Rows whose END minute is earlier than their START minute (count only; review advice 1 of the 3rd check)."""
+    rows = frame
+    if non_normal_only:
+        rows = frame[frame["status"].astype("object").isin(NON_NORMAL_STATUSES).to_numpy()]
+    missing = np.iinfo(np.int64).min
+    start, end = epoch_minutes(rows["startTime"]), epoch_minutes(rows["endTime"])
+    return int(((start != missing) & (end != missing) & (end < start)).sum())
+
+
 def failure_window_flag(frame: pd.DataFrame, ticks: pd.DataFrame, lookback: int = ta.DEFAULT_LOOKBACK_MINUTES) -> np.ndarray:
-    """True for (key, tick) whose window [t-W, t) touches at least one non-S row (N/F/P/Z/H): a row spans its START
-    minute to its END minute (START only when END is missing, END only when START is missing), because the server puts
+    """True for (key, tick) whose window [t-W, t) touches at least one non-S row (N/F/P/Z/H): a row spans the smaller to
+    the larger of its START and END minutes (`row_minute_span`; START only when END is missing), because the server puts
     arrivals at START and completions/failures/elapsed at END. Pass ALL rows before injection (including the previous
     day, whose rows fall in the first W minutes' windows), not just the evaluation segment.
     Used as an exclusion mask in `metrics` (units that are neither clean normal nor an injected event)."""
@@ -271,12 +387,8 @@ def failure_window_flag(frame: pd.DataFrame, ticks: pd.DataFrame, lookback: int 
     out = np.zeros(len(ticks), dtype=bool)
     if not len(bad) or not len(ticks):
         return out
-    missing = np.iinfo(np.int64).min
-    first = epoch_minutes(bad["startTime"])
-    last = epoch_minutes(bad["endTime"])
-    first = np.where(first == missing, last, first)
-    last = np.where(last == missing, first, np.maximum(last, first))
-    keep = first != missing
+    first, last = row_minute_span(bad)
+    keep = first != np.iinfo(np.int64).min
     keys = list(zip(bad["adapterType"].astype("object")[keep], bad["processId"].astype("object")[keep]))
     spans: dict = {}
     for key, a, b in zip(keys, first[keep], last[keep]):

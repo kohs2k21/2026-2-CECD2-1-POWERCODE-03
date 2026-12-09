@@ -122,27 +122,37 @@ def threshold_for_budget(units: pd.DataFrame, per_day: float, days: float, *,
     level by level (server rule: a new alert joins a neighbour when the gap = distance - 1 <= `gap_minutes`).
     `stoppedBy`: 'episodes' | 'share' | 'none' (every level fits). When the share cap stops the search the episode budget
     was not binding up to that point (`episodeBudgetBinding` False)."""
-    budget = per_day * days
+    return thresholds_for_budgets(units, [per_day], days, max_alert_share=max_alert_share, gap_minutes=gap_minutes,
+                                  exclude=exclude)[per_day]
+
+
+def thresholds_for_budgets(units: pd.DataFrame, per_day: Sequence[float], days: float, *,
+                           max_alert_share: float | None = 0.01, gap_minutes: int = 10,
+                           exclude: Sequence[bool] | None = None) -> dict:
+    """`threshold_for_budget` for several daily budgets in ONE walk over the scores (each budget stops at its own first
+    breach; the alert-share cap is shared). Returns {per_day: result}."""
     excluded = _unit_exclusion(units, exclude)
     units = units[~excluded]
     normal = units[~units["injected"].astype(bool)] if "injected" in units else units
     normal = normal.groupby(["adapter", "process", "tick"], sort=False)["score"].max().reset_index()
     total = len(normal)
+    budgets = {value: value * days for value in per_day}
     if not total:
-        return {"threshold": float("inf"), "episodes": 0, "budget": budget, "withinBudget": True,
-                "alertShareNonInjected": None, "stoppedBy": "none", "episodeBudgetBinding": False}
+        return {value: {"threshold": float("inf"), "episodes": 0, "budget": budgets[value], "withinBudget": True,
+                        "alertShareNonInjected": None, "stoppedBy": "none", "episodeBudgetBinding": False,
+                        "excludedUnits": int(excluded.sum())} for value in per_day}
     scores = normal["score"].to_numpy(dtype="float64")
     order = np.argsort(-scores, kind="stable")
-    key_codes = pd.factorize((normal["adapter"].astype(str) + "" + normal["process"].astype(str)).to_numpy())[0]
+    key_codes = pd.factorize((normal["adapter"].astype(str) + "\x1f" + normal["process"].astype(str)).to_numpy())[0]
     ticks = normal["tick"].to_numpy(dtype=np.int64)
     alerted: dict[int, set[int]] = {}
     episodes, count = 0, 0
-    threshold = float(np.nextafter(scores[order[0]], np.inf))  # nothing alerts
-    kept = (0, 0)
-    stopped = "none"
+    nothing = float(np.nextafter(scores[order[0]], np.inf))  # nothing alerts
+    state = {value: {"threshold": nothing, "kept": (0, 0), "stopped": None} for value in per_day}
+    open_budgets = set(per_day)
     reach = gap_minutes + 1
     position = 0
-    while position < total:
+    while position < total and open_budgets:
         level = scores[order[position]]
         level_episodes, level_count = episodes, count
         while position < total and scores[order[position]] == level:
@@ -159,20 +169,27 @@ def threshold_for_budget(units: pd.DataFrame, per_day: float, days: float, *,
                 level_count += 1
                 members.add(tick)
             position += 1
-        if level_episodes > budget:
-            stopped = "episodes"
-            break
-        if max_alert_share is not None and level_count / total > max_alert_share:
-            stopped = "share"
-            break
+        share_breach = max_alert_share is not None and level_count / total > max_alert_share
+        for value in open_budgets:
+            if level_episodes > budgets[value]:
+                state[value]["stopped"] = "episodes"
+            elif share_breach:
+                state[value]["stopped"] = "share"
+            else:
+                state[value]["threshold"] = float(level)
+                state[value]["kept"] = (level_episodes, level_count)
+        open_budgets = {v for v in open_budgets if state[v]["stopped"] is None}
         episodes, count = level_episodes, level_count
-        threshold = float(level)
-        kept = (episodes, count)
-    episodes, count = kept
-    return {"threshold": threshold, "episodes": episodes, "episodesPerDay": episodes / days if days else None,
-            "budget": budget, "withinBudget": episodes <= budget, "alertShareNonInjected": count / total,
-            "stoppedBy": stopped, "episodeBudgetBinding": stopped == "episodes", "maxAlertShare": max_alert_share,
-            "excludedUnits": int(excluded.sum())}
+    out = {}
+    for value in per_day:
+        kept_episodes, kept_count = state[value]["kept"]
+        stopped = state[value]["stopped"] or "none"
+        out[value] = {"threshold": state[value]["threshold"], "episodes": kept_episodes,
+                      "episodesPerDay": kept_episodes / days if days else None, "budget": budgets[value],
+                      "withinBudget": kept_episodes <= budgets[value], "alertShareNonInjected": kept_count / total,
+                      "stoppedBy": stopped, "episodeBudgetBinding": stopped == "episodes",
+                      "maxAlertShare": max_alert_share, "excludedUnits": int(excluded.sum())}
+    return out
 
 
 # ---------- event-level recall ----------

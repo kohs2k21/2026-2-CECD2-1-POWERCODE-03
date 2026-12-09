@@ -1,11 +1,11 @@
 {
-  "version": "model-selection-protocol-v3",
+  "version": "model-selection-protocol-v7",
   "note": "No customer values here. Data paths and split dates are passed on the command line (--process, --transaction, --splits).",
   "splitsFileExample": {
-    "note": "Fictitious dates; the real file lives outside Git and is passed with --splits",
+    "note": "Fictitious dates; the real file lives outside Git and is passed with --splits. Plans: main (default) and later (sensitivity); the old plan with whole-system zero-traffic tuning days is not used",
     "plans": {
-      "plan1": {
-        "role": "main",
+      "main": {
+        "role": "main: train, tuning and evaluation in the same week",
         "train": [
           "2000-01-01",
           "2000-01-02",
@@ -15,26 +15,23 @@
           "2000-01-04"
         ],
         "eval": [
-          "2000-01-05",
-          "2000-01-06"
+          "2000-01-05"
         ],
-        "excluded": [
-          "2000-01-07"
-        ]
+        "excluded": []
       },
-      "plan2": {
-        "role": "sensitivity",
+      "later": {
+        "role": "sensitivity: same training, tuning one day of the training week, evaluation months later",
         "train": [
           "2000-01-01",
-          "2000-01-02"
-        ],
-        "tune": [
+          "2000-01-02",
           "2000-01-03"
         ],
+        "tune": [
+          "2000-01-04"
+        ],
         "eval": [
-          "2000-01-04",
-          "2000-01-05",
-          "2000-01-06"
+          "2000-04-05",
+          "2000-04-06"
         ],
         "excluded": []
       }
@@ -47,6 +44,22 @@
     41,
     53
   ],
+  "targetKeys": {
+    "minExpectedArrivalsW": 5,
+    "rule": "a key is evaluated in a segment when the training reference has a median and expectedCountW >= minExpectedArrivalsW (= the server's minTraffic) AND the key has at least one row in the segment (tuning, evaluation); for the training segment: the reference keys",
+    "decides": [
+      "clean window units (tuning, evaluation)",
+      "keys events are placed on (every generator)",
+      "clean row units of tuning and evaluation (rows of these keys only)",
+      "window model training ticks (train_scope 'target')"
+    ],
+    "training": {
+      "window": "ready training ticks of the reference keys (default); trend_iforest_allkeys = every key, as the server trains (sensitivity, production setting only, not a candidate)",
+      "row": "every S training row, as the server trains"
+    },
+    "recorded": "left-out keys / ticks / rows per segment and reason in each result (cleanUnits)",
+    "differsFromServer": "evaluation rule only: the server scores a key with expectedCountW 0 whenever its window has >= minTraffic arrivals (server/worker/trend_aggregation.py tick_status, key_reference, normalize); non-injected alert counts here are therefore lower than in production"
+  },
   "rowFrame": {
     "inputSets": {
       "A": {
@@ -152,7 +165,28 @@
         "local",
         "global",
         "cluster"
-      ]
+      ],
+      "columnRule": {
+        "variant": "moving_only",
+        "movingShare": 0.01,
+        "rule": "a column is injected only when >= 1% of normal rows differ from its median; 0/1 indicator columns never",
+        "fixedValueVariant": "all non-constant columns (earlier behaviour): marked variant=fixed_value, not used for performance claims",
+        "placement": "anomaly vectors go to the S rows of one key that start in a 10-minute interval, at most maxRowsPerEvent rows per event (seeded choice; the event table records rows, rows_in_interval, rows_capped). Time-derived columns are turned into row times and the row inputs are recomputed from the rows: one processing time per row (from elapsed_ms, + adapter median), END = START + elapsed, so elapsed_key_centered always means the same time; a predecessor gap only moves START of a row that has a predecessor (no predecessor -> gap 0, injected gap ignored and counted); a vector with a negative elapsed, or a negative gap for a row with a predecessor, is discarded and the next one used (counted). Other injected columns (input A fixed_value variant) are written as values",
+        "dependencyWithInputA": "skipped (input A has fewer than two moving columns)"
+      },
+      "maxRowsPerEvent": 20,
+      "vectorMargin": 3,
+      "frames": "ADBench cells are row-frame cells only (an event changes at most maxRowsPerEvent rows, the window frame barely sees it): window configurations do not score them; a row configuration scores only the cells of its own input",
+      "retryFactors": [
+        8,
+        20,
+        50
+      ],
+      "vectorSeeds": "one draw per cell with seed (seed, cell) covering every PLANNED batch, each batch reads its own fixed slice (the same vectors after a resume); top-up and retry draws are seeded by (seed, cell, batch)",
+      "skippedCells": {
+        "adbench/adbench_dependency/single/A/fixed_value": "not built: the copula refuses input A's constant columns (every column is injected in fixed_value); a not-claimed reference cell"
+      },
+      "limitSlowSide": "vectors that cannot be a real row (negative elapsed, negative gap with a predecessor) are discarded and the next vector is used: the kept ADBench anomalies lean to slower rows. The discarded share per cell (discarded / consumed vectors) is in the manifest log and next to the cell table (aggregate.discarded_vectors); measured values stay out of this file"
     },
     "crossGenerators": {
       "window": [
@@ -184,7 +218,8 @@
       "options": [
         "rescaled",
         "native"
-      ]
+      ],
+      "nativeCell": "numalogic sudden_spike_count_elapsed medium with Numalogic's own size (variant native): a 'public generator as is' reference cell, claim = false"
     },
     "serverP02Variant": {
       "default": "relaxed_parent",
@@ -192,7 +227,23 @@
         "relaxed_parent",
         "server"
       ]
-    }
+    },
+    "batches": {
+      "rule": "cells are injected separately; one batch adds at most ratioOfScorableKeyMinutes x ready (key, minute) units / event length events of ONE cell; a cell gets ceil(minEventsPerCell / cap) batches with an even share each",
+      "builtOnce": "per (split plan, seed, segment) under cache/; every model reads the same batches",
+      "patch": "only touched window ticks and the rows of transactions holding a changed, cloned (and its original) or removed row are recomputed; keys whose events were all dropped add nothing; tests check equality with a full recompute",
+      "labels": {
+        "window": "injected when [t-W, t) overlaps the event interval; changed but not labelled -> excluded",
+        "row": "changed or cloned rows -> injected; rows changed only through their predecessor (input B) -> excluded"
+      },
+      "droppedEvents": "events that change nothing are dropped and counted",
+      "topUp": "when dropped events leave a cell short of minEventsPerCell, up to topUpBatches extra batches are added, each planning 1.2 x shortfall / (share of planned events kept so far), within the cap; the filled count is reported",
+      "failures": "a failed batch is tried again on the next run, at most maxBatchAttempts runs. A cell already holding minEventsPerCell events is 'filled': its failed batches (top-up or planned) are recorded but not tried again and change nothing. Per cell the manifest records filled / retry / missing / short; a configuration scoring a 'retry' cell is saved as 'incomplete' (missingCells) and scored again, a 'missing' cell (every attempt used) is final (missingCellsFinal) and the run ends"
+    },
+    "topUpBatches": 3,
+    "resume": "a cache folder or result made with other settings (protocol hash without rqRules, plan and split days, data file name and size, inputs, cell list, skipped cells, generators, key limit, target-key rule, generation env) is not reused: the run stops with an error",
+    "maxBatchAttempts": 3,
+    "eventVariant": "an event's variant is its cell's variant (original / custom / reference / fixed_value / native / moving_only / relaxed_parent); a Numalogic recipe's own label is kept in generator_variant"
   },
   "difficulty": {
     "madScale": 1.4826,
@@ -220,7 +271,29 @@
     },
     "countMultipleBase": "median arrivals over active training minutes (arrivals >= 1) of the key; adapter_type when the key has < 30 active training minutes",
     "partialDropMultiple": 0.5,
-    "sigmaReference": "training segment of the key (adapter_type fallback); elapsed and fail rate use sigma steps, count spikes use countMultiples"
+    "sigmaReference": "training segment of the key (adapter_type fallback); elapsed and fail rate use sigma steps, count spikes use countMultiples",
+    "elapsedDifficulty": {
+      "mode": "sigma_or_multiple",
+      "options": [
+        "sigma",
+        "sigma_or_multiple"
+      ],
+      "multiples": {
+        "hard": 2.0,
+        "medium": 3.0,
+        "easy": 5.0
+      },
+      "sigma": "+2 / +3 / +5 sigma (Hard / Medium / Easy); events below 2x the median are marked claim = false (D11)",
+      "sigma_or_multiple": "the larger of +k sigma and the distance reaching 2x / 3x / 5x the key median (Hard / Medium / Easy); every event is then at least 2x",
+      "appliesTo": [
+        "numalogic sudden_spike_count_elapsed (elapsed part)",
+        "numalogic gradual_drift",
+        "custom feature_mismatch_elapsed"
+      ],
+      "notAffected": "local_benchmark gradual_degradation (earlier benchmark increments) and server P02 (profile multipliers 1.5 / 2 / 3)",
+      "recorded": "every delay event keeps its sigma distance (target_sigma) and the multiple of the median it reaches (x_median_elapsed / x_median)",
+      "decision": "default 'sigma_or_multiple' (coordinator recommendation, the user confirms); 'sigma' stays selectable"
+    }
   },
   "scoring": {
     "units": [
@@ -235,24 +308,6 @@
     ],
     "groupingGapMinutes": 10,
     "eventWindow": "[start, end + W]",
-    "parallelSplits": [
-      [
-        25,
-        75
-      ],
-      [
-        50,
-        50
-      ],
-      [
-        75,
-        25
-      ]
-    ],
-    "rq1MinDifference": 0.2,
-    "rq4RhoYes": 0.6,
-    "rq4RhoNo": 0.3,
-    "rq5Ratio": 0.8,
     "budgetRule": {
       "episodesPerDay": 24,
       "maxAlertShare": 0.01,
@@ -266,7 +321,7 @@
         48
       ]
     },
-    "thresholdSegment": "tune (evaluate.fit_thresholds); evaluation scores are only scored with fixed thresholds (evaluate.score_eval)",
+    "thresholdSegment": "tune (main); evaluation scores are scored with the fixed tuning thresholds; the evaluation-budget thresholds are a reference only",
     "exclusion": {
       "realFailureWindows": "(key, tick) whose window [t-W, t) touches >= 1 non-S row (N/F/P/Z/H); a row spans START minute..END minute (START only when END is missing); all rows before injection are used, previous day included",
       "outOfScopeLabels": "external-data labels outside the target (e.g. pure security attacks) use the same mask",
@@ -280,10 +335,219 @@
         "excludedUnits",
         "excludedAlerts"
       ]
-    }
+    },
+    "thresholdBudgetsPerDay": [
+      6,
+      12,
+      18,
+      24,
+      36,
+      48
+    ],
+    "thresholdBudgetsNote": "thresholds are fitted on the tuning segment for each daily budget (24 = main, 48 = sensitivity; 6/12/18/36 = the row:window splits 25:75, 50:50, 75:25 of 24 and 48 for RQ2, see rqRules.rq2), all with the 1% non-injected share cap",
+    "cleanUnits": {
+      "window": "ready ticks of the target keys only (targetKeys); the left-out keys, ticks and rows are counted per segment and reason in each result (cleanUnits). The same keys carry the events (every generator) and give the row frame's tuning and evaluation rows",
+      "row": "S rows of the segment",
+      "savedScores": "every score is a float32 value (clean units, batch units, saved event ticks; thresholds are fitted on these values); each configuration saves its clean tuning and evaluation unit scores (`.clean_scores.npz`, unit order checked by `unitChecksum`) so thresholds can be re-fitted later"
+    },
+    "eventLabelledTicks": "window ticks whose window overlaps the event are batch units labelled injected even when their values did not change",
+    "noUsableThreshold": "equal scores are one level: when the highest level alone breaks the budget or the 1% cap, no threshold inside the budget exists; the result records noUsableThreshold, topTieShare and stoppedByCause (tie_at_top | episodes | share | none). A baseline without a usable threshold is 'no comparison target'",
+    "savedTicks": "per configuration the max score per tick inside [start + 1, end + W] of every TUNING and evaluation event (tune_ticks / eval_ticks parquet), so setting choice, the RQ2 split and RQ5 can be recomputed",
+    "hash": "the protocol hash in run settings leaves out rqRules (aggregation only)",
+    "evalBudgetReference": "reference thresholds re-fitted on the EVALUATION clean units with the same budget rule (thresholds.evalCalibrated, detected_evalBudget<n> columns): they use evaluation information and are never the main value (rqRules.evalBudget)"
   },
   "environments": {
     "main": "worktree .venv (Python 3.11, pandas 3, numpy 2, scikit-learn 1.9.1, torch CPU, pyod)",
     "generation": "separate venv (Python 3.11, pandas 2.2, numpy 1.26, scikit-learn 1.5, copulas, numalogic 0.13.2 --no-deps); files in/out only"
+  },
+  "claims": {
+    "notClaimed": [
+      "variant fixed_value or reference",
+      "ADBench local/global/cluster (robustness only)",
+      "delay cells with x_median < delayMinMultipleForClaims (D11)",
+      "numalogic native-size cell (public generator as is: reference)"
+    ],
+    "structural": {
+      "types": [
+        "zero_drop",
+        "sudden_spike_count",
+        "input_stop",
+        "time_burst"
+      ],
+      "use": "left out of RQ1/RQ2 (the row frame cannot see them by construction); kept inside one frame"
+    },
+    "frames": "ADBench cells are claimed in the row frame only; the window-frame RQ2 / generator cross use Numalogic vs the local benchmark"
+  },
+  "rqRules": {
+    "status": "proposed, needs user decision; fixed before the main run (aggregate.py reads these values and implements exactly these rules: aggregate.RULES)",
+    "settingChoice": {
+      "text": "setting and best model per frame are chosen on TUNING events only: event recall at budget24 over claim events, ties -> tuning PR-AUC mean -> first registered setting",
+      "threshold": "budget24"
+    },
+    "rowMainInput": {
+      "text": "RQ1, RQ2 and RQ4 use row input B (its new columns move); input A is reported separately as a sensitivity result",
+      "input": "B",
+      "sensitivity": "A"
+    },
+    "rq1": {
+      "text": "per non-structural design type at Medium (spike with elapsed, gradual drift, feature mismatch): a frame wins a type when the seed min-max ranges do not overlap and the mean difference is >= minDifference. Types with no data, easy tests or fewer than minEventsPerCell events per seed are not judged; the number of judged types is reported; yes = at least one judged type won by each frame, partial = one frame only, no = none, cannot_judge = no judged type. Done at the tuning threshold and the evaluation-budget reference (evalBudget): the answer stands only when both agree, else partial. Random baselines of both frames and evaluation-day alerts per day are shown next to it",
+      "level": "medium",
+      "minDifference": 0.2,
+      "types": [
+        "sudden_spike_count_elapsed",
+        "gradual_drift",
+        "feature_mismatch"
+      ]
+    },
+    "rq2": {
+      "text": "main generators' Medium claim cells (structural, fixed-value and easy-test cells left out; other generators such as P02 only in the generator cross): parallel (row OR window) vs each frame alone at the same daily budget; the row:window split is chosen on tuning events; yes when the parallel seed minimum is above both single-frame seed maximums; no data -> cannot_judge. Row, window and parallel use the same cells. Per design type values are shown; the same with the two random baselines; done at the tuning threshold and the evaluation-budget reference (evalBudget: yes / no only when both agree, else partial). Sensitivities: every cell (design 3.4: structural and fixed-value cells included; cells only one frame scores, such as ADBench, drop out) and the 48/day budget",
+      "level": "medium",
+      "totalBudget": 24,
+      "splits": [
+        [
+          25,
+          75
+        ],
+        [
+          50,
+          50
+        ],
+        [
+          75,
+          25
+        ]
+      ],
+      "generators": [
+        "numalogic",
+        "custom"
+      ],
+      "sensitivityBudget": 48
+    },
+    "rq3": {
+      "text": "per anomaly type, synthetic (Medium) vs real anomalies, each relative to its own normal median: four statistics (median multiple, share above the normal p95, KS and Wasserstein counted as one, single-value AUC); median multiple, share and AUC agree when their two-sided 95% bootstrap intervals (2.5th-97.5th percentile) overlap; KS+W agrees when both synthetic-vs-real distances are at or below the 95th percentile of real-vs-real bootstrap distances (one-sided); similar when >= minAgreeing of 4 agree; a type without real data is 'cannot judge'",
+      "level": "medium",
+      "minAgreeing": 3,
+      "bootstrap": 200,
+      "interval": 0.95
+    },
+    "rq4": {
+      "text": "per (frame, external dataset): points = model x setting candidates (baselines out), synthetic PR-AUC rank vs external PR-AUC rank; yes when Spearman rho >= rhoYes and the top model kind is the same, no when rho < rhoNo, partial otherwise; the median rho over (frame, dataset) is reported; no significance claim",
+      "rhoYes": 0.6,
+      "rhoNo": 0.3
+    },
+    "rq5": {
+      "ratio": 0.8,
+      "rowTypes": {
+        "adbench_local": [
+          [
+            "adbench",
+            "adbench_local"
+          ]
+        ],
+        "adbench_global": [
+          [
+            "adbench",
+            "adbench_global"
+          ]
+        ],
+        "adbench_cluster": [
+          [
+            "adbench",
+            "adbench_cluster"
+          ]
+        ],
+        "feature_mismatch": [
+          [
+            "adbench",
+            "feature_mismatch"
+          ]
+        ]
+      },
+      "windowTypes": {
+        "spike": [
+          [
+            "numalogic",
+            "sudden_spike_count"
+          ],
+          [
+            "numalogic",
+            "sudden_spike_count_elapsed"
+          ]
+        ],
+        "zero_drop": [
+          [
+            "numalogic",
+            "zero_drop"
+          ]
+        ],
+        "gradual_drift": [
+          [
+            "numalogic",
+            "gradual_drift"
+          ]
+        ],
+        "feature_mismatch": [
+          [
+            "custom",
+            "feature_mismatch"
+          ]
+        ]
+      },
+      "text": "leave one type out: the setting is chosen on tuning events of the other types and scored on the held-out type; yes when its recall >= ratio x the recall with the setting chosen on all types AND above the one-line rule's recall. Row = the ADBench types of the main row input (local, global, cluster, dependency = feature mismatch; not-claimed robustness cells included). Window = four types from claim cells: Spike, Zero-Drop, Gradual Drift (Numalogic) and Feature Mismatch (custom elapsed shift: another generator, shown in the result); reference, fixed-value and native cells and events below 2x the median are not claim cells. Done at the tuning threshold and the evaluation-budget reference (yes / no only when both agree, else partial). Models with one setting, baselines and sensitivity configurations: n/a"
+    },
+    "easyTest": {
+      "text": "a cell is an easy test when the frame's one-line rule baseline reaches seed-mean evaluation event recall >= ruleRecall at budget24; such cells are listed and left out of the RQ1/RQ2 verdicts",
+      "ruleRecall": 0.9,
+      "rules": {
+        "row": "row_rule",
+        "window": "window_rule"
+      }
+    },
+    "recommendation": {
+      "text": "per frame over the claim cells the frame can see (row: structural cells left out). Out: configurations whose evaluation-day non-injected grouped alerts exceed maxEvalAlertsFactor x the 24/day budget (seed mean), and cost over the limit (row: P95 decision time per unit <= rowMaxUsPerUnit and <= maxVsReference x the reference model; window: <= maxVsReference x the reference model); the reason is recorded. A candidate must beat the baselines: its lowest per-type recall (mean over the cells of a type, minimum over types) >= the highest lowest per-type recall of the live baselines (rules, robust z) + minMargin; a baseline is averaged over its seeds with a usable threshold only, and with fewer than minLiveSeeds such seeds it is 'no comparison target'; no live baseline -> no recommendation. Order: lowest per-type recall, PR-AUC, fewer non-injected alerts per day, simpler model (registry order). Values at the evaluation-budget reference are shown next to them",
+      "rowMaxUsPerUnit": 50.0,
+      "maxVsReference": 2.0,
+      "reference": {
+        "row": "iforest",
+        "window": "trend_iforest"
+      },
+      "minMargin": 0.05,
+      "minLiveSeeds": 3,
+      "maxEvalAlertsFactor": 2.0
+    },
+    "speed": {
+      "text": "decision speed = wall time of scoring one batch of batchSize clean evaluation units, batches seeded batches per configuration; P50 / P95 reported. Times move when other bundles run at the same time: measure again alone with run_eval --bundle speed-row / speed-window (the report uses those values when present)",
+      "batchSize": 1000,
+      "batches": 30
+    },
+    "emptyBins": {
+      "text": "an event whose realization changed nothing is dropped and counted; partial realization is reported (realize log)"
+    },
+    "evalBudget": {
+      "threshold": "evalBudget24",
+      "text": "alert volume differs between tuning and evaluation days: RQ1, RQ2, RQ5 and the recommendation give two recalls, (a) at the tuning threshold (main) and (b) at a threshold re-fitted on the evaluation clean units to the same daily budget (reference, marked 'budget fitted on the evaluation segment'); an RQ1 / RQ2 / RQ5 answer is yes / no only when (a) and (b) agree, otherwise partial; every table shows the evaluation-day non-injected grouped alerts per day of each configuration"
+    }
+  },
+  "models": {
+    "row": [
+      "iforest",
+      "autoencoder",
+      "ecod",
+      "lof"
+    ],
+    "window": [
+      "trend_iforest",
+      "window_autoencoder",
+      "lstm_ae",
+      "forecast_residual"
+    ],
+    "baselines": [
+      "row_rule",
+      "row_random",
+      "window_rule",
+      "robust_z",
+      "window_random"
+    ],
+    "device": "cpu"
   }
 }

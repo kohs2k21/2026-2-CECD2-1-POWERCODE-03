@@ -86,7 +86,7 @@ def prepare_rows(rows: pd.DataFrame) -> pd.DataFrame:
 
 def _mark(frame: pd.DataFrame, index, event_id: str, change: str) -> None:
     frame.loc[index, "event_id"] = event_id
-    frame.loc[index, "changed"] = frame.loc[index, "changed"].map(lambda text: ";".join(filter(None, {*text.split(";"), change})))
+    frame.loc[index, "changed"] = frame.loc[index, "changed"].map(lambda text: ";".join(sorted(filter(None, {*text.split(";"), change}))))
 
 
 def _refresh_bins(frame: pd.DataFrame, index) -> None:
@@ -98,18 +98,51 @@ def _refresh_bins(frame: pd.DataFrame, index) -> None:
 def realize(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame, *, seed: int) -> Realized:
     """rows: `prepare_rows` output. events: event_id, adapter, process, start_bin, end_bin (inclusive).
     targets: event_id, bin, and any of TARGET_COLUMNS (NaN = leave as is).
-    Channels are applied in passes over the event's bins: arrivals, elapsed, completions, failures."""
+    Channels are applied in passes over the event's bins: arrivals, elapsed, completions, failures.
+    An event only touches rows of its own key, so the events of each key run on that key's rows alone (same result,
+    much less work than filtering every row of every key per minute bin); clone uids keep one running counter."""
+    keys = list(dict.fromkeys(zip(events["adapter"], events["process"])))
+    if len(keys) <= 1:
+        frame, removed_parts, log, _ = _realize_events(rows, events, targets, seed=seed, next_uid=-1)
+    else:
+        by_key = rows.groupby(["adapter", "process"], sort=False).indices
+        event_keys = list(zip(events["adapter"], events["process"]))
+        parts, removed_parts, logs, next_uid = [], [], {}, -1
+        for key in keys:
+            sub = rows.iloc[by_key.get(key, np.zeros(0, dtype=np.int64))]
+            chosen = events[[k == key for k in event_keys]]
+            done, gone, log_part, next_uid = _realize_events(sub, chosen, targets, seed=seed, next_uid=next_uid)
+            parts.append(done)
+            removed_parts += gone
+            logs.update({entry["event_id"]: entry for entry in log_part})
+        touched = set(keys)
+        rest = rows[[k not in touched for k in zip(rows["adapter"], rows["process"])]].copy()
+        frame = pd.concat([*parts, rest], ignore_index=True)
+        log = [logs[e] for e in events["event_id"] if e in logs]
+    removed = pd.concat(removed_parts) if removed_parts else frame.iloc[0:0].copy()
+    frame["injected"] = frame["event_id"].notna()
+    frame = frame.reset_index(drop=True)
+    return Realized(frame, removed, log, indirect_rows(frame, removed))
+
+
+def _realize_events(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame, *, seed: int, next_uid: int):
     frame = rows.copy()
     removed_parts, log = [], []
-    next_uid = -1
     for event in events.itertuples(index=False):
         rng = _rng(seed, event.event_id)
         plan = targets[targets["event_id"] == event.event_id].set_index("bin").sort_index()
         entry = {"event_id": event.event_id, "cloned": 0, "removed": 0, "elapsedScaled": 0, "elapsedStartShifted": 0, "startOutsideBlock": 0,
                  "completionsDelayed": 0, "failuresSet": 0, "unrealized": []}
 
+        cached: dict = {}
+
         def key_mask():
-            return (frame["adapter"] == event.adapter) & (frame["process"] == event.process)
+            # the key's rows; recomputed only when `frame` is replaced (clones added, rows removed) — string
+            # comparisons over every row once per minute bin were the slow part
+            if cached.get("frame") is not frame:
+                cached["frame"] = frame
+                cached["mask"] = (frame["adapter"] == event.adapter) & (frame["process"] == event.process)
+            return cached["mask"]
 
         def wanted(channel):
             if channel not in plan:
@@ -143,7 +176,9 @@ def realize(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame, *, 
                 picks["changed"] = "cloned"
                 first_free = int(frame.index.max()) + 1 if len(frame) else 0  # labels stay unique after removals
                 picks.index = range(first_free, first_free + delta)
+                mask = key_mask()
                 frame = pd.concat([frame, picks])
+                cached.update(frame=frame, mask=pd.concat([mask, pd.Series(True, index=picks.index)]))  # clones: same key
                 _refresh_bins(frame, picks.index)
                 entry["cloned"] += delta
             elif delta < 0:
@@ -151,17 +186,26 @@ def realize(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame, *, 
                 gone = frame.loc[chosen].copy()
                 gone["event_id"] = event.event_id
                 removed_parts.append(gone)
+                mask = key_mask()
                 frame = frame.drop(index=chosen)
+                cached.update(frame=frame, mask=mask.drop(index=chosen))
                 entry["removed"] += -delta
         # 2. elapsed_p95 (rows by END minute, the bin the server puts elapsed in). Each row is stretched once to
         # elapsed x (target / current p95 of the rows completing in that minute): END = START + new elapsed while that
         # stays inside the same END minute; otherwise END is held at the last millisecond of that minute and START is
         # moved earlier by the rest (the row keeps the stretched elapsed and its END minute; its arrival minute may
         # move, which shows in the arrivals gap). Realized window values are reported by `realized_gap`.
-        stretched = set()
-        for index_bin, want in wanted("elapsed_p95"):
-            in_bin = key_mask() & (frame["end_bin"] == index_bin) & frame["elapsed_ms"].notna()
-            in_bin &= ~frame["uid"].isin(stretched)
+        elapsed_targets = wanted("elapsed_p95")
+        if elapsed_targets:
+            # positions are fixed during this pass (rows keep their END minute; `frame` is not replaced), so the masks
+            # are built once; a row stretched for one minute bin is not stretched again
+            labels = frame.index
+            base_mask = (key_mask() & frame["elapsed_ms"].notna()).to_numpy()
+            end_bins = frame["end_bin"].to_numpy(dtype=np.int64)
+            free = np.ones(len(frame), dtype=bool)
+        for index_bin, want in elapsed_targets:
+            positions = base_mask & (end_bins == index_bin) & free
+            in_bin = pd.Series(positions, index=labels)
             values = frame.loc[in_bin, "elapsed_ms"].to_numpy(dtype="float64")
             if not len(values):
                 entry["unrealized"].append({"bin": index_bin, "channel": "elapsed_p95", "reason": "no_rows"})
@@ -187,7 +231,7 @@ def realize(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame, *, 
             frame.loc[index, "endTime"] = new_end
             _refresh_bins(frame, index)
             _mark(frame, index, event.event_id, "endTime")
-            stretched.update(frame.loc[index, "uid"].tolist())
+            free &= ~positions
             entry["elapsedScaled"] += len(index)
         # 3. completions decrease (rows by END minute) -> END moved to just after the block (backlog)
         for index_bin, want in wanted("completions"):
@@ -217,12 +261,9 @@ def realize(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame, *, 
             elif need < 0:
                 entry["unrealized"].append({"bin": index_bin, "channel": "fail_rate", "reason": "decrease_not_supported"})
         log.append(entry)
-    removed = pd.concat(removed_parts) if removed_parts else frame.iloc[0:0].copy()
     if not frame.index.is_unique:
         raise AssertionError("realize_index_not_unique")
-    frame["injected"] = frame["event_id"].notna()
-    frame = frame.reset_index(drop=True)
-    return Realized(frame, removed, log, indirect_rows(frame, removed))
+    return frame, removed_parts, log, next_uid
 
 
 def apply_row_effects(rows: pd.DataFrame, effects: pd.DataFrame, *, seed: int) -> pd.DataFrame:
@@ -251,6 +292,28 @@ def apply_row_effects(rows: pd.DataFrame, effects: pd.DataFrame, *, seed: int) -
     return frame
 
 
+def shift_elapsed(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
+    """Feature Mismatch on rows (design 3.3): every S row of the event key that STARTS in [start_bin, end_bin] keeps its
+    START and counts, and its elapsed moves by `log_shift` (= k x sigma of the key's training log1p elapsed):
+    elapsed' = expm1(log1p(elapsed) + log_shift), END = START + elapsed'. Arrivals stay; completions move later, so the
+    window frame sees "arrivals unchanged, completions delayed, elapsed up" for the same interval."""
+    frame = rows.copy()
+    log = []
+    for event in events.itertuples(index=False):
+        mask = ((frame["adapter"] == event.adapter) & (frame["process"] == event.process)
+                & (frame["start_bin"] >= event.start_bin) & (frame["start_bin"] <= event.end_bin)
+                & (frame["status"] == "S") & (frame["elapsed_ms"] >= 0) & frame["event_id"].isna())
+        index = frame.index[mask.to_numpy()]
+        if len(index):
+            elapsed = np.expm1(np.log1p(frame.loc[index, "elapsed_ms"].to_numpy(dtype="float64")) + float(event.log_shift))
+            frame.loc[index, "endTime"] = frame.loc[index, "startTime"] + pd.to_timedelta(np.round(elapsed), unit="ms")
+            _refresh_bins(frame, index)
+            _mark(frame, index, event.event_id, "endTime")
+        log.append({"event_id": event.event_id, "elapsedShifted": int(len(index))})
+    frame["injected"] = frame["event_id"].notna()
+    return frame, log
+
+
 def realized_gap(frame: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame) -> pd.DataFrame:
     """Per event and channel: mean absolute difference and max relative difference between target and realized
     bin values (realized = server aggregation of the changed rows)."""
@@ -273,7 +336,7 @@ def realized_gap(frame: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFram
             with np.errstate(divide="ignore", invalid="ignore"):
                 relative = np.abs(got - want) / np.where(np.abs(want) > 0, np.abs(want), np.nan)
             records.append({"event_id": event.event_id, "channel": channel, "bins": len(want),
-                            "meanAbsDiff": float(np.nanmean(np.abs(got - want))) if len(want) else None,
+                            "meanAbsDiff": float(np.nanmean(np.abs(got - want))) if np.isfinite(got - want).any() else None,
                             "medianRelDiff": float(np.nanmedian(relative)) if np.isfinite(relative).any() else None,
                             "maxRelDiff": float(np.nanmax(relative)) if np.isfinite(relative).any() else None,
                             "missingRealized": int(np.isnan(got).sum())})

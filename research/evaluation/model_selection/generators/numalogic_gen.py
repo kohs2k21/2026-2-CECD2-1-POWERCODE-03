@@ -8,15 +8,18 @@ so this script must run with pandas 2.x (checked at start).
 Command line (files only, so the main environment never imports numalogic):
 
     python -m research.evaluation.model_selection.generators.numalogic_gen \
-        --bins <segment_bins.parquet> --reference-bins <train_bins.parquet> --plan <plan.parquet>         --out-target <target.parquet> --out-events <events.parquet>
+        --bins <segment_bins.parquet> --reference-bins <train_bins.parquet> --plan <plan.parquet> \n        --out-target <target.parquet> --out-events <events.parquet>
 
 - bins: adapter, process, bin (UTC epoch minute), arrivals, completions, fail_rate, elapsed_p95 (normal series of the
   segment the events are for; also the Numalogic scaler input)
 - reference-bins: same columns for the TRAINING segment; sigma and the active-minute median arrivals (count multiples)
   come from here (key, else adapter_type; `scale_basis` records which; without it the segment itself is used)
 - size: count spikes = x1.5 / x2 / x5 of the median arrivals of active training minutes, partial drop = half of it,
-  elapsed / fail rate = +2 / 3 / 5 sigma
-- plan: event_id, adapter, process, start_bin, type, level, seed  (from `events.plan_events`)
+  elapsed / fail rate = +2 / 3 / 5 sigma; with `--elapsed-difficulty sigma_or_multiple` the elapsed part is the larger of
+  +k sigma and the distance reaching 2x / 3x / 5x the key median (`target_sigma` holds the distance used,
+  `x_median_elapsed` the multiple reached, `elapsed_mode` the mode)
+- plan: event_id, adapter, process, start_bin, type, level, seed[, magnitude]  (from `events.plan_events`; a plan row's
+  `magnitude` overrides `--magnitude` for that event, used by the native reference cell)
 - target: event_id, bin, arrivals, completions, fail_rate, elapsed_p95 (NaN = channel not targeted)
 - events: event_id, adapter, process, start_bin, end_bin, type, level, generator, variant, kind, columns, sign,
   magnitude, target_multiple, realized_multiple (block sum after / before, count types), count_median, scale_basis, native_sigma, target_sigma, scaled, direction_forced, seed, note
@@ -77,10 +80,15 @@ def _inverse(channel: str, values: np.ndarray) -> np.ndarray:
     return out
 
 
-def dense_series(bins: pd.DataFrame, adapter: str, process: str) -> pd.DataFrame:
-    """Per-minute series of one key over its first..last bin (missing minutes = 0 counts, NaN rate/elapsed)."""
+def dense_series(bins: pd.DataFrame, adapter: str, process: str, span: tuple[int, int] | None = None) -> pd.DataFrame:
+    """Per-minute series of one key over its first..last bin, or over `span` = (first, last) bin when given (missing
+    minutes = 0 counts, NaN rate/elapsed). Pass the segment's span so that an event planned before the key's first
+    row of the segment still has a position in the series."""
     group = bins[(bins["adapter"] == adapter) & (bins["process"] == process)].set_index("bin").sort_index()
-    span = range(int(group.index.min()), int(group.index.max()) + 1)
+    if span is not None:
+        span = range(min(int(span[0]), int(group.index.min())), max(int(span[1]), int(group.index.max())) + 1)
+    else:
+        span = range(int(group.index.min()), int(group.index.max()) + 1)
     frame = group.reindex(span)[list(CHANNELS)]
     frame[["arrivals", "completions"]] = frame[["arrivals", "completions"]].fillna(0)
     frame.index = pd.date_range(pd.Timestamp(span[0] * 60, unit="s"), periods=len(span), freq="min")
@@ -203,8 +211,11 @@ def _count_factor(before: np.ndarray, step: np.ndarray, direction: int, target_m
 COUNT_SPIKE_TYPES = frozenset({"sudden_spike_count", "sudden_spike_count_elapsed"})
 
 
-def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", basis: dict | None = None) -> tuple[dict, pd.DataFrame]:
-    """basis: `reference_basis` of the key (training values); None -> the series' own values (marked 'segment')."""
+def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", basis: dict | None = None,
+               elapsed_mode: str = "sigma") -> tuple[dict, pd.DataFrame]:
+    """basis: `reference_basis` of the key (training values); None -> the series' own values (marked 'segment').
+    elapsed_mode: elapsed difficulty (`difficulty.elapsed_steps`): 'sigma' or 'sigma_or_multiple'."""
+    magnitude = plan.get("magnitude") or magnitude
     if magnitude not in MAGNITUDES:
         raise ValueError("invalid_magnitude")
     basis = basis if basis is not None else _segment_basis(series)
@@ -220,7 +231,9 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
              "variant": recipe["variant"], "kind": recipe["kind"], "columns": ",".join(recipe["columns"]),
              "sign": recipe.get("sign"), "magnitude": magnitude, "seed": int(plan["seed"]),
              "target_multiple": multiple, "count_median": basis["countMedian"], "scale_basis": basis["basis"], "native_sigma": np.nan, "target_sigma": target_sigma,
-             "scaled": False, "direction_forced": False, "note": ""}
+             "scaled": False, "direction_forced": False, "note": "", "elapsed_mode": elapsed_mode,
+             # always present (NaN when the type moves no count) so per-cell summaries never miss the column
+             "realized_multiple": np.nan, "x_median_elapsed": np.nan}
     target = pd.DataFrame(np.nan, index=series.index, columns=list(CHANNELS))
     if recipe["kind"] == "full_stop":
         length = difficulty.ZERO_DROP_MINUTES[level]
@@ -235,9 +248,13 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
         mask = np.zeros(len(series), dtype=bool)
         mask[start:start + length] = True
         sigma = scale.sigma if scale is not None else 0.0
+        steps = difficulty.elapsed_steps(scale, level, elapsed_mode)
+        event["target_sigma"] = steps
         if scale is None:
             event["note"] += "elapsed_p95:no_reference_scale;"
-        ramp = target_sigma * sigma * (np.arange(1, mask.sum() + 1) / length)
+        else:
+            event["x_median_elapsed"] = difficulty.multiple_of_median(scale, steps)
+        ramp = steps * sigma * (np.arange(1, mask.sum() + 1) / length)
         current = _transform("elapsed_p95", base["elapsed_p95"].to_numpy()[mask])
         target.loc[mask, "elapsed_p95"] = _inverse("elapsed_p95", current + ramp)
         event["scaled"] = True
@@ -274,7 +291,12 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
                 # Numalogic shape that moves some minutes far more than others does not overshoot the multiple)
                 factor = _count_factor(before[moved], np.abs(delta[moved]), direction, multiple * basis["countMedian"])
             else:
-                factor = target_sigma * scale.sigma / size
+                steps = difficulty.elapsed_steps(scale, level, elapsed_mode) if channel == "elapsed_p95" else target_sigma
+                factor = steps * scale.sigma / size
+            if channel == "elapsed_p95":  # D11: how many times the median this elapsed step is (delay claims need >= 2)
+                steps = difficulty.elapsed_steps(scale, level, elapsed_mode) if magnitude == "rescaled" else size / scale.sigma
+                event["x_median_elapsed"] = difficulty.multiple_of_median(scale, steps)
+                event["target_sigma"] = steps
             shifted = before + direction * np.abs(delta) * factor
             column = np.full(mask.sum(), np.nan)
             column[moved] = _inverse(channel, shifted[moved])
@@ -305,8 +327,8 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
 
 
 def generate(bins: pd.DataFrame, plan: pd.DataFrame, magnitude: str = "rescaled",
-             reference_bins: pd.DataFrame | None = None, *, allow_segment_reference: bool = False
-             ) -> tuple[pd.DataFrame, pd.DataFrame, list[dict]]:
+             reference_bins: pd.DataFrame | None = None, *, allow_segment_reference: bool = False,
+             elapsed_mode: str = "sigma") -> tuple[pd.DataFrame, pd.DataFrame, list[dict]]:
     """bins: segment the events go into; reference_bins: TRAINING bins for sigma and count medians (required; the
     segment itself is accepted only with allow_segment_reference=True, for wiring checks and tests).
     Returns (events, targets, skipped). Skipped (not generated): no training reference for the key or its adapter,
@@ -314,16 +336,22 @@ def generate(bins: pd.DataFrame, plan: pd.DataFrame, magnitude: str = "rescaled"
     if reference_bins is None and not allow_segment_reference:
         raise ValueError("reference_bins_required")
     events, targets, skipped, cache, bases = [], [], [], {}, {}
+    segment_span = (int(bins["bin"].min()), int(bins["bin"].max())) if len(bins) else None
     for item in plan.to_dict("records"):
         key = (item["adapter"], item["process"])
         if key not in cache:
-            cache[key] = dense_series(bins, *key)
+            present = bool(((bins["adapter"] == key[0]) & (bins["process"] == key[1])).any())
+            cache[key] = dense_series(bins, *key, span=segment_span) if present else None
             bases[key] = reference_basis(reference_bins, *key) if reference_bins is not None else None
+        if cache[key] is None:  # the key has no rows in the segment (its ready ticks lean on the previous day)
+            skipped.append({"event_id": item["event_id"], "type": item["type"], "level": item["level"],
+                            "reason": "no_rows_in_segment"})
+            continue
         if bases[key] is not None and bases[key]["basis"] == "none":
             skipped.append({"event_id": item["event_id"], "type": item["type"], "level": item["level"],
                             "reason": "no_training_reference"})
             continue
-        event, rows = make_event(cache[key], item, magnitude, bases[key])
+        event, rows = make_event(cache[key], item, magnitude, bases[key], elapsed_mode)
         if not event["changed"]:
             skipped.append({"event_id": event["event_id"], "type": event["type"], "level": event["level"],
                             "reason": "no_change"})
@@ -352,7 +380,9 @@ def main() -> None:
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--out-target", type=Path, required=True)
     parser.add_argument("--out-events", type=Path, required=True)
-    parser.add_argument("--magnitude", choices=MAGNITUDES, default="rescaled")
+    parser.add_argument("--magnitude", choices=MAGNITUDES, default="rescaled",
+                        help="default for plan rows without a 'magnitude' column value")
+    parser.add_argument("--elapsed-difficulty", choices=difficulty.ELAPSED_MODES, default="sigma")
     parser.add_argument("--reference-bins", type=Path, help="training bins (sigma and count medians come from here)")
     parser.add_argument("--allow-segment-reference", action="store_true",
                         help="wiring checks only: without --reference-bins use the segment itself as the reference")
@@ -362,11 +392,13 @@ def main() -> None:
     if reference is None and not args.allow_segment_reference:
         parser.error("--reference-bins is required (the evaluation segment must not be the reference)")
     events, targets, skipped = generate(pd.read_parquet(args.bins), pd.read_parquet(args.plan), args.magnitude, reference,
-                                        allow_segment_reference=args.allow_segment_reference)
+                                        allow_segment_reference=args.allow_segment_reference,
+                                        elapsed_mode=args.elapsed_difficulty)
     args.out_target.parent.mkdir(parents=True, exist_ok=True)
     targets.to_parquet(args.out_target, index=False)
     events.to_parquet(args.out_events, index=False)
-    print(json.dumps({"environment": environment, "magnitude": args.magnitude, "events": len(events),
+    print(json.dumps({"environment": environment, "magnitude": args.magnitude, "elapsedDifficulty": args.elapsed_difficulty,
+                      "events": len(events),
                       "targetRows": len(targets), "skipped": len(skipped),
                       "skippedByCell": pd.DataFrame(skipped).groupby(["type", "level", "reason"]).size().rename("n").reset_index()
                       .to_dict("records") if skipped else [],

@@ -151,12 +151,73 @@ def apply_group_centering(raw: pd.DataFrame, groups: pd.Series, medians: Mapping
 
 def input_a(frame: pd.DataFrame, train_mask: pd.Series, centered: Sequence[str] = ROW_FEATURES_A) -> tuple[pd.DataFrame, dict]:
     """Input A matrix (rows with any missing value dropped, as the server skips them) and the fit state."""
-    raw = raw_features_a(frame)
-    groups = frame["adapterType"]
-    medians = fit_group_medians(raw[train_mask], groups[train_mask], centered)
-    matrix = apply_group_centering(raw, groups, medians)[list(ROW_FEATURES_A)]
+    return row_inputs(frame, fit_row_inputs(frame, train_mask, centered), "A")
+
+
+def fit_row_inputs(frame: pd.DataFrame, train_mask: pd.Series, centered: Sequence[str] = ROW_FEATURES_A) -> dict:
+    """Training-only state for inputs A and B: adapter medians per A column, (adapter, process) and adapter medians of
+    elapsed. Fit once on the training segment and apply unchanged to tuning/evaluation frames (`row_inputs`)."""
+    raw = raw_features_a(frame[train_mask])
+    groups = frame.loc[train_mask, "adapterType"]
+    elapsed = frame.loc[train_mask, "elapsed_ms"]
+    valid = elapsed.notna()
+    adapters = frame.loc[train_mask, "adapterType"].astype("object")[valid]
+    processes = frame.loc[train_mask, "processId"].astype("object")[valid]
+    key_median = elapsed[valid].groupby([adapters, processes]).median()
+    return {"centered": list(centered), "groupMedians": fit_group_medians(raw, groups, centered),
+            "keyElapsedMedian": {(a, p): float(v) for (a, p), v in key_median.items()},
+            "adapterElapsedMedian": elapsed[valid].groupby(adapters).median().astype("float64").to_dict()}
+
+
+def _key_centered(frame: pd.DataFrame, state: Mapping) -> tuple[pd.Series, dict]:
+    keys = list(zip(frame["adapterType"].astype("object"), frame["processId"].astype("object")))
+    table = state["keyElapsedMedian"]
+    reference = pd.Series([table.get(k, np.nan) for k in keys], index=frame.index, dtype="float64")
+    fallback = frame["adapterType"].astype("object").map(state["adapterElapsedMedian"]).astype("float64")
+    used_fallback = reference.isna() & fallback.notna()
+    reference = reference.fillna(fallback)
+    return frame["elapsed_ms"] - reference, {"keys": int(len(table)), "fallbackRows": int(used_fallback.sum())}
+
+
+def _predecessor_values(frame: pd.DataFrame, removed: pd.DataFrame | None) -> tuple[pd.Series, pd.Series, int]:
+    gap, found = predecessor_gap(frame)
+    inherited = 0
+    if "clone_of" in frame and frame["clone_of"].notna().any():
+        clones = frame["clone_of"].notna()
+        sources = frame[~clones]
+        if removed is not None and len(removed):
+            sources = pd.concat([sources, removed[~removed["uid"].isin(sources["uid"])]], ignore_index=True)
+        source_gap, source_found = predecessor_gap(sources)
+        by_uid_gap = pd.Series(source_gap.to_numpy(), index=sources["uid"].to_numpy())
+        by_uid_found = pd.Series(source_found.to_numpy(), index=sources["uid"].to_numpy())
+        wanted = frame.loc[clones, "clone_of"].astype("int64").to_numpy()
+        gap.loc[clones] = by_uid_gap.reindex(wanted).to_numpy()
+        found.loc[clones] = by_uid_found.reindex(wanted).fillna(False).astype(bool).to_numpy()
+        inherited = int(clones.sum())
+    return gap, found, inherited
+
+
+def row_inputs(frame: pd.DataFrame, state: Mapping, kind: str = "A", *, removed: pd.DataFrame | None = None
+               ) -> tuple[pd.DataFrame, dict]:
+    """Input A or B of `frame` with a fixed training state (`fit_row_inputs`). Rows with a missing value are dropped
+    (server skips them); index = frame index. For B see `input_b`."""
+    if kind not in ("A", "B"):
+        raise ValueError("invalid_input_kind")
+    matrix = apply_group_centering(raw_features_a(frame), frame["adapterType"], state["groupMedians"])[list(ROW_FEATURES_A)]
     complete = matrix.notna().all(axis=1) & np.isfinite(matrix.to_numpy(dtype="float64")).all(axis=1)
-    return matrix[complete], {"centered": list(centered), "groupMedians": medians, "droppedIncomplete": int((~complete).sum())}
+    info = {"centered": state["centered"], "groupMedians": state["groupMedians"], "droppedIncomplete": int((~complete).sum())}
+    matrix = matrix[complete]
+    if kind == "A":
+        return matrix, info
+    key_centered, key_state = _key_centered(frame, state)
+    gap, found, inherited = _predecessor_values(frame, removed)
+    extra = pd.DataFrame({"elapsed_key_centered": key_centered, "predecessor_gap_ms": gap.where(found, 0.0),
+                          "no_predecessor": (~found).astype("float64")}, index=frame.index)
+    matrix = matrix.join(extra.loc[matrix.index])
+    complete_b = matrix.notna().all(axis=1)
+    info.update(keyCentered=key_state, droppedIncompleteB=int((~complete_b).sum()), clonesInherited=inherited,
+                noPredecessorShare=float(extra.loc[matrix.index, "no_predecessor"].mean()) if len(matrix) else None)
+    return matrix[complete_b], info
 
 
 # ---------- row input B helpers (calculation only; see split-and-inputs measurement for which are kept) ----------
@@ -216,30 +277,7 @@ def input_b(frame: pd.DataFrame, train_mask: pd.Series, centered: Sequence[str] 
     `no_predecessor` (their own transaction id is synthetic, so they have no predecessor of their own); `removed` = rows
     taken out by the injection, so a clone of a removed row still finds its source. Their elapsed equals the source's
     (same key median) unless the event stretched it, so (1) needs no copying."""
-    matrix_a, state = input_a(frame, train_mask, centered)
-    key_centered, key_state = key_centered_elapsed(frame, train_mask)
-    gap, found = predecessor_gap(frame)
-    inherited = 0
-    if "clone_of" in frame and frame["clone_of"].notna().any():
-        clones = frame["clone_of"].notna()
-        sources = frame[~clones]
-        if removed is not None and len(removed):
-            sources = pd.concat([sources, removed[~removed["uid"].isin(sources["uid"])]], ignore_index=True)
-        source_gap, source_found = predecessor_gap(sources)
-        by_uid_gap = pd.Series(source_gap.to_numpy(), index=sources["uid"].to_numpy())
-        by_uid_found = pd.Series(source_found.to_numpy(), index=sources["uid"].to_numpy())
-        wanted = frame.loc[clones, "clone_of"].astype("int64").to_numpy()
-        gap.loc[clones] = by_uid_gap.reindex(wanted).to_numpy()
-        found.loc[clones] = by_uid_found.reindex(wanted).fillna(False).astype(bool).to_numpy()
-        inherited = int(clones.sum())
-    extra = pd.DataFrame({"elapsed_key_centered": key_centered,
-                          "predecessor_gap_ms": gap.where(found, 0.0),
-                          "no_predecessor": (~found).astype("float64")}, index=frame.index)
-    matrix = matrix_a.join(extra.loc[matrix_a.index])
-    complete = matrix.notna().all(axis=1)
-    state = {**state, "keyCentered": key_state, "droppedIncompleteB": int((~complete).sum()), "clonesInherited": inherited,
-             "noPredecessorShare": float(extra.loc[matrix_a.index, "no_predecessor"].mean()) if len(matrix_a) else None}
-    return matrix[complete], state
+    return row_inputs(frame, fit_row_inputs(frame, train_mask, centered), "B", removed=removed)
 
 
 def transaction_total_ms(frame: pd.DataFrame, transactions: pd.DataFrame | None) -> tuple[pd.Series, pd.Series]:

@@ -122,6 +122,11 @@ def main() -> None:
                         "directionForced": int(event_table["direction_forced"].fillna(False).sum()),
                         "notes": event_table["note"].replace("", np.nan).dropna().value_counts().to_dict(),
                         "nativeSigma": metrics.seed_range(event_table["native_sigma"])}
+    # count cells: the planned multiple is the target, the realized multiple can be smaller in busy minutes (review 3/4)
+    multiple = event_table.dropna(subset=["realized_multiple"])
+    report["events"]["realizedMultipleByCell"] = (
+        multiple.groupby(["type", "level"])["realized_multiple"].describe(percentiles=[.1, .5, .9]).round(3)
+        .reset_index().to_dict("records") if len(multiple) else [])
     # ---- realize on evaluation rows ----
     rows = realize.prepare_rows(frame[eval_mask])
     realized = realize.realize(rows, event_table, targets, seed=args.seed)

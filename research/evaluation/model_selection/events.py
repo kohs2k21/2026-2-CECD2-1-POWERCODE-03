@@ -23,6 +23,9 @@ def event_length(event_type: str, level: str) -> int:
 
     if event_type == "zero_drop":
         return difficulty.ZERO_DROP_MINUTES[level]
+    local = {"time_burst": (5, 8, 12), "input_stop": (5, 10, 20), "gradual_degradation": (20, 30, 40)}
+    if event_type in local:  # generators/local_benchmark lengths by level (earlier benchmark's constants)
+        return local[event_type][("hard", "medium", "easy").index(level)]
     recipe = numalogic_gen.TYPES.get(event_type, {})
     if recipe.get("kind") == "causal":
         columns = len(recipe["columns"])

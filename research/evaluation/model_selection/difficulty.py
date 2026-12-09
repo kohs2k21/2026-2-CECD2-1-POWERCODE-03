@@ -91,6 +91,33 @@ def multiple_of_median(scale: Scale, steps: float) -> float | None:
     return None if base <= 0 else float(np.expm1(scale.center + steps * scale.sigma) / base)
 
 
+ELAPSED_MODES = ("sigma", "sigma_or_multiple")
+ELAPSED_MULTIPLES = {"hard": 2.0, "medium": 3.0, "easy": 5.0}
+
+
+def steps_for_multiple(scale: Scale, multiple: float) -> float | None:
+    """sigma distance (log1p) at which the value is `multiple` x the median: inverse of `multiple_of_median`."""
+    base = float(np.expm1(scale.center))
+    if base <= 0:
+        return None
+    # the tiny upward nudge keeps the round trip `multiple_of_median(steps)` at or above `multiple` despite float error
+    return float((np.log1p(multiple * base) - scale.center) / scale.sigma) * (1 + 1e-12)
+
+
+def elapsed_steps(scale: Scale | None, level: str, mode: str = "sigma") -> float:
+    """Elapsed difficulty of a level as a sigma distance (protocol `difficulty.elapsedDifficulty.mode`):
+    - 'sigma': +2 / +3 / +5 sigma (Hard / Medium / Easy); events below 2x the median are marked not claimable (D11)
+    - 'sigma_or_multiple': the larger of +k sigma and the distance that reaches 2x / 3x / 5x the median
+    The multiple reached is `multiple_of_median(scale, steps)` either way (recorded per event)."""
+    if mode not in ELAPSED_MODES:
+        raise ValueError("invalid_elapsed_mode")
+    steps = SIGMA_STEPS[level]
+    if mode == "sigma" or scale is None:
+        return steps
+    needed = steps_for_multiple(scale, ELAPSED_MULTIPLES[level])
+    return steps if needed is None else max(steps, needed)
+
+
 def target_factor(scale: Scale, steps: float, current: float) -> float:
     """Multiplier that moves `current` (original units) to center + steps sigma; at least 1."""
     target = shifted_value(scale, steps)

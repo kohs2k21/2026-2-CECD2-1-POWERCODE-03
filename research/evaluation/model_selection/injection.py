@@ -251,6 +251,11 @@ def realize_window_targets(rows: pd.DataFrame, event_table: pd.DataFrame, target
     log = {"realize": done.log, "unrealizedEvents": sorted(set(event_table["event_id"]) - changed),
            "gap": gap.to_dict("records") if len(gap) else []}
     kept = event_table[event_table["event_id"].isin(changed)].reset_index(drop=True)
+    if "fail_rate" in targets and targets["fail_rate"].notna().any() and len(kept):
+        # fail-rate events: failed rows made (carried rounding) next to the expected count (realize note 4)
+        by_event = {e["event_id"]: e for e in done.log}
+        kept = kept.assign(failures_set=[int(by_event[e]["failuresSet"]) for e in kept["event_id"]],
+                           failures_expected=[float(by_event[e]["failuresExpected"]) for e in kept["event_id"]])
     return Realization(kept, done.rows, done.removed, log=log, bins=event_bins(done.rows, kept, targets, clean=subset))
 
 
@@ -712,7 +717,8 @@ def local_rows(base: dataset.Base, segment: str, realized: Realization) -> tuple
     if not columns or not len(touched):
         local = segment_rows[segment_rows["uid"].isin(touched["uid"]).to_numpy()] if len(touched) else segment_rows.iloc[0:0]
     else:
-        originals = segment_rows[segment_rows["uid"].isin(changed["clone_of"].dropna().astype("int64")).to_numpy()]             if "clone_of" in changed else segment_rows.iloc[0:0]
+        originals = (segment_rows[segment_rows["uid"].isin(changed["clone_of"].dropna().astype("int64")).to_numpy()]
+                     if "clone_of" in changed else segment_rows.iloc[0:0])
         sources = pd.concat([touched[columns], originals[columns]], ignore_index=True).astype("object")
         wanted = pd.MultiIndex.from_frame(sources).unique()
         if ("txIndex", segment) not in base._cache:  # built once per segment
@@ -1028,15 +1034,25 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
     return manifest
 
 
-def fail_row_keys(base: dataset.Base, segment: str, protocol: Mapping, level: str) -> tuple[set, dict]:
-    """protocol injection.failRowPlacement: keys where the fail-rate step of the strength point can make >= the minimum
-    failed rows per minute (step = sigma steps x the key's fail-rate sigma of the size reference bins; times the key's
-    median completions per active minute of the placing segment; both before injection). Returns (keys, counts)."""
+def fail_row_keys(base: dataset.Base, segment: str, protocol: Mapping, level: str, *, cell_type: str,
+                  keys_in: Iterable[tuple[str, str]] | None = None) -> tuple[set, dict]:
+    """protocol injection.failRowPlacement: keys where the fail-rate step of the strength point can make at least the
+    minimum failed rows over a whole event (step = sigma steps x the key's fail-rate sigma of the size reference
+    bins; x the key's median completions per active minute of the placing segment; x the event's minutes; all before
+    injection). `keys_in` (the cell's ready keys) narrows the keys looked at first: same answer for those keys, time
+    in proportion to their number. Returns (keys, counts)."""
     rule = protocol["injection"].get("failRowPlacement") or {}
-    minimum = float(rule.get("minExpectedFailRowsPerMinute", 0.0))
+    minimum = float(rule.get("minExpectedFailRowsPerEvent", 0.0))
     steps = difficulty.SIGMA_STEPS.get(level)
+    minutes = numalogic_gen.recipe_length(numalogic_gen.TYPES[cell_type], level)
     sized = base.bins["train"] if size_reference(protocol) == "training" else base.bins[segment]
     placing = base.bins[segment]
+    wanted = set(keys_in) if keys_in is not None else None
+    if wanted is not None:
+        placing = placing[np.fromiter(((a, p) in wanted for a, p in zip(placing["adapter"], placing["process"])),
+                                      bool, len(placing))]
+        sized = sized[np.fromiter(((a, p) in wanted for a, p in zip(sized["adapter"], sized["process"])),
+                                  bool, len(sized))]
     active = placing[placing["completions"] > 0]
     completions = active.groupby(["adapter", "process"])["completions"].median().to_dict()
     keys, expected = set(), {}
@@ -1044,23 +1060,26 @@ def fail_row_keys(base: dataset.Base, segment: str, protocol: Mapping, level: st
         scale = numalogic_gen.reference_basis(sized, *key)["scales"].get("fail_rate")
         if scale is None or steps is None:
             continue
-        value = float(steps * scale.sigma * median)
+        value = float(steps * scale.sigma * median * minutes)
         expected[key] = value
         if value >= minimum:
             keys.add(key)
-    return keys, {"rule": "sigma steps x fail-rate sigma x median completions per active minute >= minimum",
-                  "minimum": minimum, "sigmaSteps": steps, "keysWithCompletions": len(completions),
-                  "keysQualifying": len(keys),
-                  "expectedFailRowsMedian": float(np.median(list(expected.values()))) if expected else None}
+    return keys, {"rule": "sigma steps x fail-rate sigma x median completions per active minute x event minutes "
+                          ">= minimum (expected failed rows per event)",
+                  "minimum": minimum, "sigmaSteps": steps, "eventMinutes": minutes,
+                  "keysLookedAt": len(wanted) if wanted is not None else None,
+                  "keysWithCompletions": len(completions), "keysQualifying": len(keys),
+                  "expectedFailRowsPerEventMedian": float(np.median(list(expected.values()))) if expected else None}
 
 
 def _ready_for(cell: Cell, ready: pd.DataFrame, rows: pd.DataFrame, base: dataset.Base, segment: str,
                protocol: Mapping, placement: dict | None = None) -> pd.DataFrame:
     """Ticks an event of the cell may be placed at: offset-space cells only on keys that have later rows of
     multi-row transactions (`offset_eligible`) in the segment; fail-rate cells (protocol
-    injection.failRowPlacement) only on keys whose fail-rate step can make a failed row per minute."""
+    injection.failRowPlacement) only on keys whose fail-rate step can make a failed row over the event."""
     if cell.type in (protocol["injection"].get("failRowPlacement") or {}).get("types", []):
-        keys, info = fail_row_keys(base, segment, protocol, cell.level)
+        ready_keys = set(zip(ready["adapter"], ready["process"]))
+        keys, info = fail_row_keys(base, segment, protocol, cell.level, cell_type=cell.type, keys_in=ready_keys)
         kept = ready[np.fromiter(((a, p) in keys for a, p in zip(ready["adapter"], ready["process"])), bool, len(ready))]
         if placement is not None:
             placement[cell.id] = {**info, "readyKeys": int(ready[["adapter", "process"]].drop_duplicates().shape[0]),

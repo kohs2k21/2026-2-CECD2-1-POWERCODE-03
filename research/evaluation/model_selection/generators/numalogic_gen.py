@@ -191,18 +191,33 @@ def run_numalogic(reference: pd.DataFrame, target: pd.DataFrame, kind: str, colu
 MAGNITUDES = ("rescaled", "native")
 
 
-def added_failures(series: pd.DataFrame, target: pd.DataFrame, mask: np.ndarray) -> int:
-    """Failures the fail-rate target adds over the block, in whole rows (completions after the event's own change)."""
+def round_half_up(value: float) -> int:
+    """Whole rows from an expected count: halves go up (fixed, unlike numpy's round-half-to-even)."""
+    return int(np.floor(float(value) + 0.5))
+
+
+def expected_added_failures(series: pd.DataFrame, target: pd.DataFrame, mask: np.ndarray) -> float | None:
+    """Expected failed rows the fail-rate target adds over the block: sum over the minutes of (fail-rate increase x
+    completions after the event's own change); minutes where the rate does not rise add nothing. None when the
+    target leaves the fail rate alone."""
     if target["fail_rate"].iloc[np.flatnonzero(mask)].isna().all():
-        return -1
+        return None
     rows = np.flatnonzero(mask)
     completions = target["completions"].to_numpy()[rows]
     completions = np.where(np.isnan(completions), series["completions"].to_numpy()[rows], completions)
     wanted = target["fail_rate"].to_numpy()[rows]
     before = np.nan_to_num(series["fail_rate"].to_numpy()[rows])
     has = ~np.isnan(wanted)
-    added = np.round(wanted[has] * completions[has]) - np.round(before[has] * completions[has])
-    return int(np.clip(added, 0, None).sum())
+    return float(np.clip((wanted[has] - before[has]) * completions[has], 0, None).sum())
+
+
+def added_failures(series: pd.DataFrame, target: pd.DataFrame, mask: np.ndarray) -> int:
+    """Failures the fail-rate target adds over the block, in whole rows: the event total is rounded once
+    (round_half_up of `expected_added_failures`) — the rows are carried minute to minute when the window value is
+    moved to rows (`realize`, carried rounding), so a key with few completions per minute still gets its failed rows.
+    -1: the target leaves the fail rate alone."""
+    expected = expected_added_failures(series, target, mask)
+    return -1 if expected is None else round_half_up(expected)
 
 
 def _count_factor(before: np.ndarray, step: np.ndarray, direction: int, target_mean: float) -> float:
@@ -365,6 +380,7 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
             event["target_sigma"] = np.nan  # no planned distance: Numalogic's own size
         if "fail_rate" in recipe["columns"]:
             event["added_failures"] = added_failures(series, target, mask)
+            event["expected_added_failures"] = expected_added_failures(series, target, mask)
     if "arrivals" in recipe["columns"] and mask.any():
         planned = target["arrivals"].to_numpy()[mask]
         before_counts = series["arrivals"].to_numpy(dtype="float64")[mask]

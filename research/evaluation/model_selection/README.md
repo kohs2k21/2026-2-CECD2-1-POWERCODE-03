@@ -92,7 +92,8 @@
 - copulas는 BUSL-1.1이라 연구용 생성에만 쓰고 배포물(`server/`, 이미지)에 넣지 않음
 - 사건 표의 `variant`는 칸의 변형(참고·고정값·원래 크기 칸은 사건에도 그대로 남음, Numalogic 조리법의 자체 표시는 `generator_variant`): `original` = 공개 생성기의 유형, `fixed_value` = 실패율 변형(실패율 σ가 하한에 걸려 고정 크기), `structure_change` = 공개 계산을 원형에 없는 방식으로 씀(구간 안 추세), `custom` = 원형에 없는 것(완전 중단)과 이전 벤치마크 방식, ADBench는 공간 이름(`log_space`·`ratio_space`)
 - 사건 표의 `magnitude`: `rescaled`(기본, 난이도 σ로 다시 조정) | `native`(Numalogic 원래 크기) | `custom`
-- 실패율 목표가 행 단위로 반올림해 실패 0건이 되거나 Numalogic이 실패율을 움직이지 않은 사건은 만들지 않고 건너뛴 수를 이유별로 보고
+- 원문과 다른 점(창 FM 칸, `numalogic/feature_mismatch_window`): 창의 실패율 목표를 행으로 옮길 때 **누적 반올림** — 분마다 (목표 실패율 × 그 분 완료 수 − 이미 있는 실패 행)을 더해 가며 "누적 합의 반올림(0.5는 올림) − 지금까지 만든 실패 행"만큼 F로 바꿈. 사건 전체 실패 행 = 반올림(Σ 분별 증가분), 분 순서·시드가 정해져 있어 같은 시드면 같은 행. 분마다 따로 반올림하면 분당 완료가 적은 키에서 늘 0건이 됐기 때문(구조 변경, `modificationParts.rows`). σ 걸음 크기·사건 길이는 그대로. 사건마다 만든 실패 행 수와 기대값을 사건 표 `failures_set`·`failures_expected`에. 이 칸의 완료 감소 쪽(행 END를 뒤로 미룸)은 Numalogic 완료 목표가 이미 분마다 정수라 같은 반올림 문제가 없어 그대로 둠. 다른 칸의 생성은 바뀌지 않음(실패율 목표를 쓰는 칸이 이것뿐)
+- 누적 반올림한 사건 합도 0건이거나 Numalogic이 실패율을 움직이지 않은 사건은 만들지 않고 건너뛴 수를 이유별로 보고
 
 ## 난이도(강도 점)
 
@@ -150,7 +151,7 @@
 - ADBench 벡터 시드: 칸마다 (시드, 칸)으로 계획된 모든 묶음 몫을 한 번에 뽑고 묶음마다 자기 몫(고정 구간)을 읽음 — 이어 하기로 한 묶음만 다시 만들어도 같은 벡터. 보충 묶음·재시도(벡터 8·20·50배)는 (시드, 칸, 묶음)으로 뽑음
 - 건너뛴 칸: v9에는 없음(`skippedCells` 빈 표)
 - 사건 창 라벨: 사건과 겹치는 창은 값이 그대로여도 묶음 단위로 넣고 주입 라벨을 붙임
-- 창 FM 칸 배치(`injection.failRowPlacement`): 실패율 칸(`numalogic/feature_mismatch_window`)은 "한 걸음(σ 걸음 × 실패율 σ) × 그 키의 분당 완료 수 중앙값(놓는 구간, 주입 전)"이 0.5 이상인 키에만 놓음 — 완료가 적은 키에서는 실패율 변화가 실패 행 0건으로 반올림돼 사건이 모두 빠졌기 때문. 자격 있는 키 수는 manifest `placement`에. 그래도 30건이 안 되면 G3에서 실패로 남기고 크기를 키우거나 올림하지 않음. 실패율이 늘 0인 키: 실패율 σ가 바닥값(0.01)이라 분당 완료 수가 충분하면(예: 분당 60건) Numalogic이 실패율을 올려 실패 행이 생김(생성 환경 확인) — 완료가 적으면 위 규칙으로 놓이지 않음
+- 창 FM 칸 배치(`injection.failRowPlacement`): 실패율 칸(`numalogic/feature_mismatch_window`)은 "한 걸음(σ 걸음 × 실패율 σ) × 그 키의 분당 완료 수 중앙값 × 사건 분 수"(놓는 구간, 주입 전)가 1 이상인 키, 곧 사건 전체에서 기대 실패 행이 1건 이상인 키에만 놓음. 칸의 준비된 키만 봄. 자격 있는 키 수는 manifest `placement`에. 그래도 30건이 안 되면 G3에서 실패로 남기고 크기를 키우지 않음. 실패율이 늘 0인 키는 실패율 σ가 바닥값(0.01)
 - 주장 표시(`claim`, `claim_reason`): 참고(`fixed_value_or_reference`·`public_generator_native`), 교차(`cross_check_custom`), 대체(`fallback_custom_pending`), 강도 참고 점(`strength_reference_point`), 지연형 중 중앙값 2배 미만(D11, `d11_below_2x`)은 주장에서 뺌. 결론에는 주장 칸 중 타당성 상태가 통과인 칸만 씀(아래 "합성 타당성 검사"). 구조상 행 틀이 못 보는 칸(0건 중단, 건수만 Spike)은 `structural`로 표시하고 RQ1·RQ2에서 뺌
 
 ## 합성 타당성 검사(`validity.py`, protocol `validity`)
@@ -211,7 +212,8 @@
 - 창 틀 구성·예산마다 결과 `midnight`에 세 값: ① 지금 판정선 그대로, ② 같은 판정선에서 자정 뒤 `midnightGuardMinutes`(30분) 안 tick의 경보를 뺌(`guardDrop`), ③ **튜닝 구간** 깨끗한 단위에서 그 tick을 빼고 판정선을 다시 맞춘 뒤 그 tick을 빼고 채점(`guardRefit`, 창 틀 주 값). `episodes`는 평가 구간 수 그대로이고 튜닝 수는 `tuneEpisodes`에 따로. 평가 구간 값은 어느 판정선에도 쓰지 않음(시험: 평가 점수를 바꿔도 ③의 판정선이 같음)
 - 사건의 라벨 tick [시작+1, 끝+W] 중 보호 구간에 드는 tick(자정 전 W분 안에 끝나는 사건)은 ②·③에서 채점하지 않고 나머지 라벨 tick으로 판정. 사건은 보호 구간에 놓지 않으므로 늘 라벨 tick이 남음
 - 사건 표 열 `detected_guardDrop<예산>`·`detected_guardRefit<예산>`
-- **틀마다 주 판정선**(`rqRules.models.mainThreshold`): 행 틀 = `budget24`, 창 틀 = ③ `guardRefit24`. RQ1·RQ2·RQ5·추천·쉬운 시험·설정 고르기가 모두 이 판정선을 씀(모으기에서 `main<예산>` 열로 합침; ③ 값이 없는 옛 결과만 `budget`으로 대신하고 `final.json` `thresholds.sources`에 몇 개인지 적음). ①·②는 참고 열
+- ③ 다시 맞춤의 예산과 ②·③의 날당 경보 수는 보호 구간 30분을 뺀 시간이 아니라 그 구간 전체 채점 시간(채점 날 수)으로 나눔 — 하루 경보 허용량이 보호 구간만큼 조금 넉넉해짐
+- **틀마다 주 판정선**(`rqRules.models.mainThreshold`): 행 틀 = `budget24`, 창 틀 = ③ `guardRefit24`. RQ1·RQ2·RQ5·추천·쉬운 시험·설정 고르기가 모두 이 판정선을 씀(모으기에서 `main<예산>` 열로 합침). ③ 값이 없는 옛 창 결과(→ `budget`)나 채점 날당 경보 수가 없는 옛 결과(→ 달력 날당)는 모으기를 오류로 멈춤(`old_results_need_fallback`). 옛 결과를 꼭 읽어야 할 때만 `--allow-old-results`로 풀고, 그때 떨어진 구성 수를 `final.json` `fallbacks`와 터미널 요약에 적음. ①·②는 참고 열
 
 ### 결론 칸 고르기(`aggregate.conclusion_cells`, `rqRules.conclusionCells`)
 
@@ -223,10 +225,13 @@
 
 ### 강도 곡선 표와 판정 점(`aggregate.strength_table`, `rqRules.strengthPoints`)
 
+- 강도 곡선 표의 열(ML·한 줄 규칙·robust z)은 결론 칸이 아닌 칸(참고 점·교차·참고 칸·타당성 실패 칸)에서는 그 칸의 모든 사건으로, 결론 칸에서는 주장 사건으로 셈(표 `eventsRead`). RQ 옆 값과 판정은 늘 주장 사건·결론 칸만
+- 쉬운 시험은 한 함수(`aggregate.easy_cells`)로만 셈: 칸의 주장 사건에서 틀마다 한 줄 규칙(행은 칸의 입력)의 주 판정선 재현율 ≥ 0.9인 틀이 있으면 쉬운 시험. 강도 곡선 표·RQ1·RQ2·추천이 같은 결과를 씀
+- M-운영의 PR-AUC 평균(`tunePrAuc`)과 칸별 PR-AUC 표에는 "입력 A로 다시 계산" 칸을 넣지 않음(자기 입력 칸만)
 - (생성기, 유형, 변형, 입력)마다 강도 점별 한 줄: 한 줄 규칙, 키별 robust z, 하드 규칙(예산 밖), p95 규칙(예산 밖), M-운영(행 = 입력 A의 IF 나무 128·표본 512, 창 = trend-IF 같은 설정; ADBench 칸은 바뀐 행에서 입력 A를 다시 계산해 채점 — `injection.adbench.recomputeInputA`, 표기 "입력 A로 다시 계산", 값이 없으면 "값 없음(입력이 다름)". 다른 후보·M-대표는 자기 입력 칸만), M-대표(튜닝 사건으로 고른 모델·설정, 행 = 입력 B)의 사건 재현율과 `easyTest`(한 줄 규칙 재현율 0.9 이상)
 - RQ1은 유형마다 **쉬운 시험이 아닌 가장 낮은 강도 점**(결론 칸 중)에서 판정. 그런 점이 없으면 "판정 불가"(`no_non_easy_point`). 이 규칙은 결과를 보기 전에 protocol `rqRules.strengthPoints.multiPointRule`에 적어 둠
 - RQ2도 RQ1과 같은 판정 점(유형마다 결론 칸 중 쉬운 시험이 아닌 가장 낮은 점)에서. `sensitivityAllCells`는 결론 칸으로 좁히지 않은 민감도. 창 추천의 기준선 비교 규칙(`rqRules.recommendation.highBaseline`)도 결과 전에 고정
-- M-운영 열은 강도 곡선 표뿐 아니라 RQ1(유형마다)·RQ2·RQ5·추천 옆에도 실음(`operational`: 재현율·채점 날당 경보 수)
+- M-운영 열은 강도 곡선 표뿐 아니라 RQ1(유형마다)·RQ2·RQ5·추천 옆에도 실음(`operational`: 틀별 단독 재현율·채점 날당 경보 수). RQ2 옆에는 운영 행 모델과 운영 창 모델을 병렬(OR)로 합친 값도 함께(`rq2.operationalParallel`, 주 비교와 같은 칸·같은 나눔 규칙)
 - RQ1 Feature Mismatch 줄은 둘을 나란히: (가) 주 칸 ADBench Dependency(입력 Bx)의 행 틀 값과 "시계열 틀 채점 안 함(행 최대 20개만 바뀌는 칸)", (나) 보조 칸(Numalogic 창 칸)의 두 틀 비교, 표시 "보조 칸 기준". 이 칸은 STATUS F 행을 만들므로 하드 규칙(처리 상태)이 원리상 잡음. RQ1 FM 판정 문장은 보조 칸 기준이라고 적음
 - 주 칸 수정 표기: 생성은 공개 원형, 행에 옮기는 법(처리시간만 행에 옮김)은 구조 변경(`modificationParts`에 부분별로)
 

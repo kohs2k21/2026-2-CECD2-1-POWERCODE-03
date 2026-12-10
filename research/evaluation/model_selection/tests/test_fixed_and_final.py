@@ -445,13 +445,20 @@ def test_operational_configuration_scores_adbench_cells_on_recomputed_input_a(tm
 def test_fail_rate_cells_are_placed_only_where_a_failed_row_can_appear():
     base = _fixture3()
     protocol = _paths.load_protocol()
-    keys, info = injection.fail_row_keys(base, "eval", protocol, "medium")
-    # fixture: one completion per minute, fail-rate sigma at its floor -> 3 x 0.01 x 1 < 0.5: no key qualifies
+    cell_type = "feature_mismatch_window"
+    keys, info = injection.fail_row_keys(base, "eval", protocol, "medium", cell_type=cell_type)
+    # fixture: one completion per minute, fail-rate sigma at its floor -> 3 x 0.01 x 1 x 10 minutes < 1 failed row
+    # expected over the event: no key qualifies
     assert keys == set() and info["keysQualifying"] == 0 and info["keysWithCompletions"] == 2
+    assert info["eventMinutes"] == 10
     lowered = json.loads(json.dumps(protocol))
-    lowered["injection"]["failRowPlacement"]["minExpectedFailRowsPerMinute"] = 0.01
-    keys, _ = injection.fail_row_keys(base, "eval", lowered, "medium")
+    lowered["injection"]["failRowPlacement"]["minExpectedFailRowsPerEvent"] = 0.1
+    keys, _ = injection.fail_row_keys(base, "eval", lowered, "medium", cell_type=cell_type)
     assert keys == {("DB.READER", "P_A"), ("DB.WRITER", "P_B")}
+    # narrowing to the ready keys first gives the same answer for those keys
+    one, narrowed = injection.fail_row_keys(base, "eval", lowered, "medium", cell_type=cell_type,
+                                            keys_in={("DB.READER", "P_A")})
+    assert one == {("DB.READER", "P_A")} and narrowed["keysLookedAt"] == 1
     placement = {}
     ready = injection.placeable_ticks(base, "eval")
     kept = injection._ready_for(injection.Cell("numalogic", "feature_mismatch_window", "medium", variant="fixed_value"),
@@ -595,3 +602,101 @@ def test_final_report_uses_the_frame_main_thresholds_and_shows_m_operational(tmp
     window = results["configs"][results["configs"]["frame"] == "window"].iloc[0]
     assert window["threshold_main24"] == window["threshold_guardRefit24"]
     assert window["evalEpisodesPerScoredDay_main24"] == window["evalEpisodesPerScoredDay_guardRefit24"]
+
+
+def test_budget_follows_the_tuning_scored_days_when_they_differ_from_calendar_days(tmp_path):
+    """The tuning day has rows in its first half only: its scored days are about half a calendar day, and the
+    threshold budget (allowed grouped alerts) is budget x scored days, not x 1 day."""
+    frame = process_frame(minutes=3 * 1440, per_minute=1, extras=False, start="2000-01-03 00:00:00", seed=6)
+    tune_day = pd.Timestamp("2000-01-04")
+    afternoon = (frame["startTime"] >= tune_day + pd.Timedelta(hours=12)) & (frame["startTime"] < tune_day + pd.Timedelta(days=1))
+    base = dataset.load(None, SPLIT, "fx", frame=frame[~afternoon].reset_index(drop=True))
+    scored, calendar = base.scored_days("tune"), base.days("tune")
+    assert 0.4 < scored < 0.75 * calendar
+    protocol = _paths.load_protocol()
+    adapter = models.REGISTRY["robust_z"]
+    config = run_eval.Config("window", "fx", "window", "W", "robust_z", models.setting_id(adapter.settings[0]), 11)
+    result = run_eval.run_config(config, adapter, adapter.settings[0], run_eval.UnitSource(base), {}, protocol,
+                                 tmp_path, threads=1, prov={})
+    assert result["thresholds"]["budgetDays"] == pytest.approx(scored)
+    entry = result["thresholds"]["budgets"]["budget24"]
+    assert entry["budget"] == pytest.approx(24 * scored)  # in proportion to the scored days
+    units = run_eval.UnitSource(base).window("tune", False)
+    scores = np.load(tmp_path / f"{config.id}.clean_scores.npz")["tune"]
+    fit = lambda days: metrics.thresholds_for_budgets(
+        units.table.assign(score=scores), [24], days, max_alert_share=protocol["scoring"]["budgetRule"]["maxAlertShare"],
+        gap_minutes=protocol["scoring"]["groupingGapMinutes"])[24]
+    assert entry["threshold"] == fit(scored)["threshold"]
+    assert fit(scored)["budget"] < fit(calendar)["budget"]
+
+
+
+def _two_frame_results(cells_claim: dict, *, guard_refit: bool = True, scored_alerts: bool = True):
+    """Invented results: row iforest / row_rule (input B), window trend_iforest / window_rule / robust_z; every
+    configuration catches every event; `cells_claim` = {cell: claim}."""
+    from research.evaluation.model_selection.tests.test_harness import _event, _results
+
+    specs = [("row", "B", "iforest"), ("row", "B", "row_rule"), ("window", "W", "trend_iforest"),
+             ("window", "W", "window_rule"), ("window", "W", "robust_z")]
+    configs, records = [], []
+    for frame, kind, model in specs:
+        cid = f"{frame}-{model}"
+        configs.append({"id": cid, "frame": frame, "input": kind, "model": model,
+                        "setting": models.setting_id(models.REGISTRY[model].settings[0]), "seed": 11,
+                        "baseline": model in ("row_rule", "window_rule", "robust_z"), "sensitivity": False})
+        for cell, claim in cells_claim.items():
+            parts = cell.split("/")
+            records += [{**_event(seg, cid, cell, parts[0], parts[1], parts[2], True, i, claim=claim),
+                         **({"detected_guardRefit24": True} if frame == "window" and guard_refit else {})}
+                        for seg in ("tune", "eval") for i in range(5)]
+    results = _results(records, configs)
+    configs_table = results["configs"]
+    if guard_refit:
+        configs_table.loc[configs_table["frame"] == "window", "threshold_guardRefit24"] = 0.5
+    for b in (6, 12, 18, 24, 36, 48):
+        configs_table[f"threshold_evalBudget{b}"] = 0.5
+    configs_table["evalEpisodesPerDay_budget24"] = 2.0
+    configs_table["evalEpisodesPerDay_guardRefit24"] = 2.0
+    if scored_alerts:
+        configs_table["evalEpisodesPerScoredDay_budget24"] = 3.0
+        configs_table["evalEpisodesPerScoredDay_guardRefit24"] = 3.0
+    return results
+
+
+def test_strength_curve_rows_of_reference_points_read_every_event():
+    rules = _paths.load_protocol()["rqRules"]
+    conclusion, reference = "numalogic/gradual_drift/medium", "numalogic/gradual_drift/x1_5"
+    results = _two_frame_results({conclusion: True, reference: False})
+    cells = pd.DataFrame([{"cell": c, "group": "g", "conclusion": c == conclusion, "role": "main",
+                           "userType": "gradual_drift", "point": c.split("/")[2], "causeFit": "ok"}
+                          for c in (conclusion, reference)])
+    table = aggregate.strength_table(results, cells, pd.DataFrame(), rules).set_index("cell")
+    for column in ("oneLineRule_window", "robustZ_window", "Mrep_window"):
+        assert table.loc[reference, column] == 1.0 and table.loc[conclusion, column] == 1.0, column
+    assert table.loc[reference, "eventsRead"].startswith("all events")
+    # RQ values keep claim events only: the reference point has none
+    assert pd.isna(aggregate.family_recall(results, "window", "trend_iforest", None, "W", [reference])[reference])
+    # the easy test is one computation over claim events: the conclusion cell is easy (rule catches all), not the
+    # reference point (no claim events)
+    assert set(table.index[table["easy"]]) == {conclusion} == aggregate._easy_set(results, rules)
+
+
+def test_old_results_stop_the_report_unless_allowed():
+    rules = _paths.load_protocol()["rqRules"]
+    old = _two_frame_results({"numalogic/gradual_drift/medium": True}, guard_refit=False, scored_alerts=False)
+    counts = aggregate.fallback_counts(old, rules)
+    assert counts == {"mainThresholdFellBack": 3, "scoredDayAlertsMissing": 5}
+    new = _two_frame_results({"numalogic/gradual_drift/medium": True})
+    assert aggregate.fallback_counts(new, rules) == {"mainThresholdFellBack": 0, "scoredDayAlertsMissing": 0}
+
+
+def test_final_report_stops_on_old_results(tmp_path, monkeypatch):
+    results = _two_frame_results({"numalogic/gradual_drift/medium": True}, guard_refit=False)
+    results["dir"] = tmp_path  # no tick files: the parallel comparison has nothing to read
+    monkeypatch.setattr(aggregate, "load_plan", lambda runs, plan: results)
+    monkeypatch.setattr(aggregate, "_latest_validity", lambda *a: (None, "missing"))
+    with pytest.raises(aggregate.AggregateError, match="old_results_need_fallback"):
+        aggregate.final_report(tmp_path, "fx", allow_unverified=True)
+    report = aggregate.final_report(tmp_path, "fx", allow_unverified=True, allow_old_results=True)
+    assert report["fallbacks"]["mainThresholdFellBack"] == 3 and report["fallbacks"]["allowed"]
+    assert aggregate.final_summary(report)["fallbacks"]["mainThresholdFellBack"] == 3

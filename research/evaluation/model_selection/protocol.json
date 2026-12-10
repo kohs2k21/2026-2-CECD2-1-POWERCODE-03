@@ -136,8 +136,8 @@
     "midnightGuardMinutes": 30,
     "failRowPlacement": {
       "types": ["feature_mismatch_window"],
-      "minExpectedFailRowsPerMinute": 0.5,
-      "text": "Numalogic window Feature Mismatch (fail-rate step): an event is placed only on keys where the strength point's fail-rate step can make a failed row per minute (expected value at least minExpectedFailRowsPerMinute): step (sigma steps of the point x the key's fail-rate sigma of the size reference bins, before injection) x the key's median completions per active minute of the placing segment (before injection) >= minExpectedFailRowsPerMinute. The size rule is unchanged (no larger step, no rounding up); the number of keys that qualify is recorded (manifest placement); a cell still short of minEventsPerCell is left to G3. A key whose fail rate is always 0 has the sigma floor (0.01): with enough completions per minute Numalogic still raises its fail rate and failed rows appear; with few completions it does not qualify here"
+      "minExpectedFailRowsPerEvent": 1,
+      "text": "Numalogic window Feature Mismatch (fail-rate step): an event is placed only on keys where the strength point's fail-rate step is expected to make at least minExpectedFailRowsPerEvent failed row over the whole event: step (sigma steps of the point x the key's fail-rate sigma of the size reference bins) x the key's median completions per active minute of the placing segment x the event's minutes, all before injection. Only the cell's ready keys are looked at. The failed rows are carried minute to minute when the window value is moved to rows (carried rounding, realize note 4: event total = round half up of the sum of the per-minute increases), so the size (sigma step) and the event length are unchanged. The number of keys that qualify is recorded (manifest placement) and each event records the failed rows made and the expected value (event columns failures_set, failures_expected); a cell still short of minEventsPerCell is left to G3. A key whose fail rate is always 0 has the sigma floor (0.01). The completions part of this cell needs no carry: Numalogic's completions target is already a whole count per minute"
     },
     "midnightGuardNote": "no event minute may fall in the first midnightGuardMinutes minutes after midnight (KST): arrivals dip there every day",
     "balance": "cell",
@@ -419,7 +419,7 @@
         "modificationParts": {
           "generation": "original: Numalogic causal on completions and fail_rate",
           "size": "parameters_only: direction fixed (completions down, fail rate up); fail-rate step is a fixed size (sigma floor)",
-          "rows": "structure_change: delayed completions, STATUS F"
+          "rows": "structure_change: delayed completions, STATUS F; the window fail rate is moved to rows with carried rounding (failed rows carried minute to minute over the event)"
         },
         "causeCard": "fm_window_causal",
         "publicSource": "numalogic 0.13.2 AnomalyGenerator causal"
@@ -657,7 +657,7 @@
         "value": "completions and fail rate per minute",
         "direction": "completions down, then fail rate up",
         "duration": "about 10 minutes per column, staggered",
-        "size": "fixed fail-rate step (sigma floor); placed only on keys where that step x the key's median completions per minute >= 0.5 (injection.failRowPlacement), so quiet keys never carry this cell",
+        "size": "fixed fail-rate step (sigma floor); failed rows carried minute to minute (carried rounding) and placed only on keys where that step x the key's median completions per minute x event minutes >= 1 (injection.failRowPlacement), so quiet keys never carry this cell",
         "causeFit": "ok"
       },
       "cross_elapsed_shift": {
@@ -1211,7 +1211,7 @@
       "sentenceNotes": {"causeFitWeak": "원인과 모양의 어울림 약함", "unverified": "타당성 미확인"}
     },
     "models": {
-      "text": "every table shows two ML columns per frame: M-운영 = the operating configuration (row: iforest on input A; window: trend_iforest; 128 trees / 512 samples) and M-대표 = the candidate picked on tuning events (rqRules.settingChoice; row input B, its chosen setting; the Feature Mismatch main cell lives in input Bx: M-대표's model and setting on Bx, M-운영 scores the ADBench cells (inputs B and Bx) on input A recomputed from the changed rows, injection.adbench.recomputeInputA, marked '입력 A로 다시 계산'). Main threshold per frame: row budget24, window guardRefit24 (scoring.midnight ③) — RQ1, RQ2, RQ5, the recommendation and the easy test all use it; ① current and ② guardDrop are reference columns. M-운영 is shown next to every table (strength curve, RQ1, RQ2, RQ5, recommendation). RQ1 Feature Mismatch: (a) the main cell (ADBench Dependency, input Bx) with row-frame values only (the window frame does not score it: at most 20 rows change), (b) the aux cell (Numalogic window cell) compared on both frames — the verdict is the aux cell's ('보조 칸 기준'); that cell makes STATUS F rows, which the process-status hard rule catches by construction",
+      "text": "every table shows two ML columns per frame: M-운영 = the operating configuration (row: iforest on input A; window: trend_iforest; 128 trees / 512 samples) and M-대표 = the candidate picked on tuning events (rqRules.settingChoice; row input B, its chosen setting; the Feature Mismatch main cell lives in input Bx: M-대표's model and setting on Bx, M-운영 scores the ADBench cells (inputs B and Bx) on input A recomputed from the changed rows, injection.adbench.recomputeInputA, marked '입력 A로 다시 계산'). Main threshold per frame: row budget24, window guardRefit24 (scoring.midnight ③) — RQ1, RQ2, RQ5, the recommendation and the easy test all use it; ① current and ② guardDrop are reference columns. M-운영 is shown next to every table (strength curve, RQ1, RQ2, RQ5, recommendation) as each frame alone; next to RQ2 also the operating row and window configurations OR-ed together (rq2.operationalParallel). RQ1 Feature Mismatch: (a) the main cell (ADBench Dependency, input Bx) with row-frame values only (the window frame does not score it: at most 20 rows change), (b) the aux cell (Numalogic window cell) compared on both frames — the verdict is the aux cell's ('보조 칸 기준'); that cell makes STATUS F rows, which the process-status hard rule catches by construction",
       "operational": {
         "row": {"model": "iforest", "input": "A", "setting": "max_samples=512,n_estimators=128"},
         "window": {"model": "trend_iforest", "input": "W", "setting": "max_samples=512,n_estimators=128"}
@@ -1220,6 +1220,7 @@
     },
     "strengthPoints": {
       "text": "strength-curve table: per cell (one strength point) the seed-mean evaluation event recall of the one-line rules, robust z, the hard rules, the rule-recommendation p95 rule, M-운영 and M-대표; easyTest is applied per point",
+      "eventsRead": "strength-curve rows of cells that are not conclusion cells (reference points, cross-check / reference cells, failed validity) read every event of the cell; conclusion cells and every RQ value read claim events only",
       "multiPointRule": "per design type the values of every non-easy conclusion point are shown point by point; RQ1 and RQ2 judge at the lowest non-easy strength point of the type among the conclusion cells (no such point -> the type is not judged: no_non_easy_point; RQ2 uses those judged cells of every type); the recommendation uses the conclusion cells that are not easy tests"
     },
     "settingChoice": {
@@ -1316,7 +1317,7 @@
       "text": "leave one type out: the setting is chosen on tuning events of the other types and scored on the held-out type; yes when its recall >= ratio x the recall with the setting chosen on all types AND above the one-line rule's recall; the rule counts over its seeds with a usable threshold only, and with fewer than recommendation.minLiveSeeds such seeds (or no rule result) there is nothing to beat: cannot_judge, with the ratio condition alone shown as ratioOnly. Row = the ADBench types of the main row input B (global / local elapsed = spike, cluster = gradual drift, local = feature mismatch; the Dependency main cell lives in Bx and is not in RQ5). Window = four types: Spike, Zero-Drop, Gradual Drift and Feature Mismatch (the Numalogic window cell). In the final report only conclusion cells are used (conclusionCells). Done at the tuning threshold and the evaluation-budget reference (the answer stands only when both agree, else partial_budget_disagreement). Models with one setting, baselines and sensitivity configurations: n/a"
     },
     "easyTest": {
-      "text": "a cell is an easy test when the frame's one-line rule baseline reaches seed-mean evaluation event recall >= ruleRecall at the frame's main threshold (models.mainThreshold: row budget24, window guardRefit24); such cells are listed and left out of the RQ1/RQ2 verdicts",
+      "text": "a cell is an easy test when the frame's one-line rule baseline (row: on the cell's own input) reaches seed-mean evaluation event recall over the cell's claim events >= ruleRecall at the frame's main threshold (models.mainThreshold: row budget24, window guardRefit24); such cells are listed and left out of the RQ1/RQ2 verdicts",
       "ruleRecall": 0.9,
       "rules": {
         "row": "row_rule",

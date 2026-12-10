@@ -8,7 +8,11 @@ the server bins them):
    when END would leave minute m it stays at the end of m and START moves earlier instead; each row stretched once.
    The target is thus "elapsed of the rows completing in m x factor"; the window value reached is reported
 3. completions (arrivals unchanged): fewer -> move END of rows completing in m to after the event end (backlog)
-4. fail_rate: more -> set STATUS='F' on rows completing in m
+4. fail_rate: more -> set STATUS='F' on rows completing in m. The failed rows are carried over the event's minutes
+   (carried rounding): each minute adds (target rate x completions - failed rows already there) to a running sum and
+   sets round_half_up(sum) - rows set so far, so the event total = round_half_up(sum of the per-minute increases) and
+   a key with few completions per minute still gets its failed rows (a per-minute round would give 0 every minute).
+   Fixed order (minute order, seeded row choice): the same seed gives the same rows
 Row-level effects (`apply_row_effects`) change chosen rows only: elapsed x factor or success_count x (1 - loss).
 
 Every changed or cloned row carries `event_id`, `origin` ('original'|'clone') and `changed` (fields). Removed rows are
@@ -132,7 +136,7 @@ def _realize_events(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFr
         rng = _rng(seed, event.event_id)
         plan = targets[targets["event_id"] == event.event_id].set_index("bin").sort_index()
         entry = {"event_id": event.event_id, "cloned": 0, "removed": 0, "elapsedScaled": 0, "elapsedStartShifted": 0, "startOutsideBlock": 0,
-                 "completionsDelayed": 0, "failuresSet": 0, "unrealized": []}
+                 "completionsDelayed": 0, "failuresSet": 0, "failuresExpected": 0.0, "unrealized": []}
 
         cached: dict = {}
 
@@ -247,19 +251,27 @@ def _realize_events(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFr
             elif delta < 0:
                 entry["unrealized"].append({"bin": index_bin, "channel": "completions", "reason": "increase_not_supported",
                                             "missing": -delta})
-        # 4. fail_rate increase (rows by END minute) -> STATUS F
+        # 4. fail_rate increase (rows by END minute) -> STATUS F, carried rounding over the event (module note 4)
+        carried = 0.0
         for index_bin, want in wanted("fail_rate"):
             done = key_mask() & (frame["end_bin"] == index_bin)
             completions = int(done.sum())
-            need = int(round(want * completions)) - int((frame.loc[done, "status"] == "F").sum())
+            increase = want * completions - int((frame.loc[done, "status"] == "F").sum())
+            if increase < 0:
+                entry["unrealized"].append({"bin": index_bin, "channel": "fail_rate", "reason": "decrease_not_supported"})
+                continue
+            carried += increase
+            need = int(np.floor(carried + 0.5)) - entry["failuresSet"]
             candidates = frame.index[done & (frame["status"] != "F")]
             if need > 0 and len(candidates):
                 chosen = rng.choice(candidates, size=min(need, len(candidates)), replace=False)
                 frame.loc[chosen, "status"] = "F"
                 _mark(frame, chosen, event.event_id, "status")
                 entry["failuresSet"] += len(chosen)
-            elif need < 0:
-                entry["unrealized"].append({"bin": index_bin, "channel": "fail_rate", "reason": "decrease_not_supported"})
+            elif need > 0:
+                entry["unrealized"].append({"bin": index_bin, "channel": "fail_rate", "reason": "no_rows_to_fail",
+                                            "carried": need})
+        entry["failuresExpected"] = float(carried)
         log.append(entry)
     if not frame.index.is_unique:
         raise AssertionError("realize_index_not_unique")

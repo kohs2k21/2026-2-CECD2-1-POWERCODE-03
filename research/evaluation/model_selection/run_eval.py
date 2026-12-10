@@ -477,6 +477,8 @@ def score_batches(adapter, model, kind: str, clean: Units, clean_scores: np.ndar
         events = pd.concat(entry["events"], ignore_index=True)
         ticks = pd.concat(entry["ticks"], ignore_index=True)
         cells[cell] = _cell_metrics(events, ticks, np.concatenate(entry["positives"]), negatives, thresholds)
+        if "recomputed_input" in events and events["recomputed_input"].notna().any():
+            cells[cell]["recomputedInput"] = kind  # M-운영 on recomputed input A: kept out of PR-AUC means (aggregate)
         detections = {name: detect(events, ticks, value)["detected"].to_numpy() for name, value in thresholds.items()}
         table = event_table(events)
         for name, values in detections.items():
@@ -826,6 +828,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--validity", type=Path, help="aggregate: runs folder holding validity/<plan>/... (default --runs)")
     parser.add_argument("--allow-unverified-validity", action="store_true",
                         help="aggregate: no validity results -> use every claim cell, marked 'unverified' (타당성 미확인)")
+    parser.add_argument("--allow-old-results", action="store_true",
+                        help="aggregate: read results without ③ (window main threshold -> budget24) or without "
+                             "scored-day alerts (-> calendar days); the fallen-back counts go to final.json and the "
+                             "summary. Without it such results stop the report")
     parser.add_argument("--external-dirs", type=Path, nargs="*",
                         help="rq34: saved external result folders to read together (default <runs>/external)")
     parser.add_argument("--generators", nargs="*", help="injection generators to build (default: all)")
@@ -890,7 +896,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         try:
             report = aggregate.final_report(args.runs, args.plan, validity_runs=args.validity or args.runs,
-                                            allow_unverified=args.allow_unverified_validity)
+                                            allow_unverified=args.allow_unverified_validity,
+                                            allow_old_results=args.allow_old_results)
         except aggregate.AggregateError as error:
             parser.exit(2, f"{error}\n")
         target = args.runs / "report" / args.plan / "final.json"

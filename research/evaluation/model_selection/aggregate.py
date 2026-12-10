@@ -26,7 +26,6 @@ from . import _paths, injection, metrics, models
 # (`detected_main<b>`, `threshold_main<b>`, `noUsable_main<b>`, `evalEpisodesPerDay_main<b>`,
 # `evalEpisodesPerScoredDay_main<b>`); a window result without ③ falls back to budget<b> and says so (`mainSource`)
 MAIN = "main24"
-SENSITIVITY = "main48"
 MAIN_PREFIX = "main"
 ALERTS_MAIN = f"evalEpisodesPerScoredDay_{MAIN}"  # scoring.alertsPerDay: per real scored day (main)
 ALERTS_CALENDAR = f"evalEpisodesPerDay_{MAIN}"  # per calendar day (reference, the earlier value)
@@ -118,7 +117,8 @@ def ensure_main(results: dict, rules: Mapping | None = None) -> dict:
         events = events.copy()
         family = events["config"].map(source).fillna("budget").to_numpy()
         for b in sizes:
-            budget = events[f"detected_budget{b}"].to_numpy() if f"detected_budget{b}" in events else                 np.zeros(len(events), dtype=bool)
+            budget = (events[f"detected_budget{b}"].to_numpy() if f"detected_budget{b}" in events
+                      else np.zeros(len(events), dtype=bool))
             values = budget.astype(bool)
             for label in set(family) - {"budget"}:
                 column = f"detected_{label}{b}"
@@ -141,6 +141,21 @@ def frame_main_note(results: dict) -> dict:
         counts = group["mainSource"].value_counts().to_dict()
         out[frame] = {"sources": {str(k): int(v) for k, v in counts.items()}}
     return out
+
+
+def fallback_counts(results: dict, rules: Mapping | None = None) -> dict:
+    """Configurations whose main value had to fall back (old results): the frame's family threshold missing (window
+    without ③ -> budget, `mainSource`), the scored-day alerts missing (-> calendar days, `_alerts_of`)."""
+    ensure_main(results, rules)
+    configs = results.get("configs")
+    if configs is None or not len(configs):
+        return {"mainThresholdFellBack": 0, "scoredDayAlertsMissing": 0}
+    labels = main_labels(rules)
+    wanted = configs["frame"].map(labels).fillna("budget")
+    fell = int((configs["mainSource"].fillna("budget") != wanted).sum()) if "mainSource" in configs else 0
+    scored = (pd.to_numeric(configs[ALERTS_MAIN], errors="coerce") if ALERTS_MAIN in configs
+              else pd.Series(np.nan, index=configs.index))
+    return {"mainThresholdFellBack": fell, "scoredDayAlertsMissing": int(scored.isna().sum())}
 
 
 # ---------------------------------------------------------------- loading
@@ -190,9 +205,14 @@ def load(run_dir: Path) -> dict:
         row.update({"fitSec": result["timing"].get("fitSec"), "totalSec": result["timing"].get("totalSec"),
                     "peakMiB": result["memory"].get("peakMiB"), "p50Ms": speed.get("p50Ms"), "p95Ms": speed.get("p95Ms"),
                     "p95UsPerUnit": speed.get("p95UsPerUnit")})
-        row["tunePrAuc"] = np.nanmean([c["prAuc"] for c in result["tune"].values() if c.get("prAuc") is not None] or [np.nan])
+        # recomputed input A cells (M-운영 on ADBench, "입력 A로 다시 계산") stay out of the PR-AUC values: the
+        # configuration is compared on its own input's cells only
+        row["tunePrAuc"] = np.nanmean([c["prAuc"] for c in result["tune"].values()
+                                       if c.get("prAuc") is not None and not c.get("recomputedInput")] or [np.nan])
         configs.append(row)
         for cell, entry in result["eval"].items():
+            if entry.get("recomputedInput"):
+                continue
             cell_auc.append({"config": config["id"], "cell": cell, "prAuc": entry.get("prAuc"), "events": entry.get("events")})
         for segment, bucket in (("tune", tune), ("eval", evaluation)):
             file = path.with_suffix(f".{segment}_events.parquet")
@@ -211,13 +231,12 @@ def _select(events: pd.DataFrame, *, claim_only: bool = True, generators: Sequen
             types: Sequence[str] | None = None, exclude_types: Sequence[str] = (), levels: Sequence[str] | None = None,
             non_structural: bool = False, cells_out: Sequence[str] = (), variants_out: Sequence[str] = (),
             reasons_out: Sequence[str] = (), cell_inputs: Sequence[str] | None = None,
-            pairs: Sequence[tuple[str, str]] | None = None, cells_in: Sequence[str] | None = None,
-            include_recomputed: bool = False) -> pd.DataFrame:
+            pairs: Sequence[tuple[str, str]] | None = None, cells_in: Sequence[str] | None = None) -> pd.DataFrame:
     if not len(events):
         return events
-    if not include_recomputed and "recomputed_input" in events:
-        # M-운영's ADBench events on recomputed input A: only the M-운영 columns read them (every other comparison
-        # keeps "a configuration scores the cells of its own input")
+    if "recomputed_input" in events:
+        # M-운영's ADBench events on recomputed input A: only the M-운영 columns (`_model_recall`) read them; every
+        # other comparison keeps "a configuration scores the cells of its own input"
         events = events[events["recomputed_input"].isna()]
     if claim_only:
         events = _claim(events)
@@ -366,24 +385,31 @@ def realized_multiple_by_cell(events: pd.DataFrame) -> pd.DataFrame:
 
 # ---------------------------------------------------------------- easy tests — rqRules.easyTest
 
-def easy_cells(results: dict, rules: Mapping) -> pd.DataFrame:
-    """Cells where the frame's one-line rule reaches seed-mean evaluation recall >= ruleRecall at the frame's main
-    threshold (row budget24, window ③ guardRefit24)."""
+def easy_cells(results: dict, rules: Mapping, *, cells_in: Sequence[str] | None = None) -> pd.DataFrame:
+    """The one easy-test computation (final report, strength-curve table and every RQ): a cell is an easy test when a
+    frame's one-line rule reaches seed-mean evaluation event recall >= ruleRecall over the cell's CLAIM events at the
+    frame's main threshold (row budget24 on the cell's own input, window ③ guardRefit24). `cells_in`: the cells
+    looked at (default: every evaluated cell)."""
+    ensure_main(results, rules)
     rule = rules["easyTest"]
-    chosen = choose_settings(results)
-    table = cell_table(results, chosen, claim_only=False)
+    events = results.get("eval")
+    cells = list(cells_in) if cells_in is not None else (
+        sorted(events["cell"].unique()) if events is not None and len(events) else [])
+    kinds = main_inputs(rules)
     records = []
     for frame, model in rule["rules"].items():
-        kind = main_inputs(rules)[frame]
-        hit = table[(table["frame"] == frame) & (table["model"] == model) & (table["input"] == kind)] if len(table) else table
-        for row in hit.to_dict("records"):
-            records.append({"frame": frame, "cell": row["cell"], "ruleRecall": row["recall_mean"],
-                            "easy": row["recall_mean"] is not None and row["recall_mean"] >= rule["ruleRecall"]})
+        recall = family_recall(results, frame, model, None, kinds[frame], cells)
+        for cell in cells:
+            value = recall.get(cell, np.nan)
+            if pd.isna(value):
+                continue
+            records.append({"frame": frame, "cell": cell, "ruleRecall": float(value),
+                            "easy": bool(value >= rule["ruleRecall"])})
     return pd.DataFrame(records, columns=["frame", "cell", "ruleRecall", "easy"])
 
 
-def _easy_set(results: dict, rules: Mapping) -> set:
-    table = easy_cells(results, rules)
+def _easy_set(results: dict, rules: Mapping, *, cells_in: Sequence[str] | None = None) -> set:
+    table = easy_cells(results, rules, cells_in=cells_in)
     return set(table.loc[table["easy"].astype(bool), "cell"]) if len(table) else set()
 
 
@@ -539,9 +565,10 @@ def _guard_dropped(ticks: pd.DataFrame) -> pd.DataFrame:
 def _parallel(results: dict, pair: Mapping[str, Mapping], rule: Mapping, selection: Mapping, *,
               total: int | None = None, prefix: str = MAIN_PREFIX) -> dict:
     """Split chosen on tuning events, then parallel vs alone on evaluation events for one (row, window) model pair.
-    Also per design type (seed means). `total` = daily budget (default rule totalBudget). `prefix` = 'budget' (tuning
-    thresholds, main) or 'evalBudget' (thresholds re-fitted on evaluation clean units, reference); the split is chosen
-    on tuning events either way. Row, window and parallel use the SAME cells: the cells both configurations scored
+    Also per design type (seed means). `total` = daily budget (default rule totalBudget). `prefix` = 'main' (the
+    frame's main threshold: row budget<b>, window ③ guardRefit<b> — `ensure_main`; the window's midnight guard ticks
+    are then not scored) or 'evalBudget' (thresholds re-fitted on evaluation clean units, reference); the split is
+    chosen on tuning events either way. Row, window and parallel use the SAME cells: the cells both configurations scored
     (a cell only one frame scores, e.g. ADBench, drops out)."""
     ensure_main(results)
     total, splits = total or rule["totalBudget"], rule["splits"]
@@ -623,8 +650,11 @@ def _parallel_both(results: dict, pair: Mapping[str, Mapping], rule: Mapping, se
 def rq2(results: dict, rules: Mapping, protocol: Mapping | None = None, *,
         input_by_frame: Mapping[str, str] | None = None, cells_in: Sequence[str] | None = None,
         easy: set | None = None, judged_cells: Sequence[str] | None = None) -> dict:
-    """Parallel (row OR window) vs each frame alone at the same daily budget, main generators' Medium claim cells
-    without structural and easy-test cells; the same for the two random baselines. Sensitivities: every cell (design
+    """Parallel (row OR window) vs each frame alone at the same daily budget, on the main generators' claim cells at
+    the judged points (`judged_cells`: the same points as RQ1, rqRules.strengthPoints.multiPointRule; without them the
+    older single-level rule rq2.level) without structural and easy-test cells; the same for the two random baselines
+    and for the operating pair M-운영 (`operationalParallel`: the operating row and window configurations OR-ed
+    together). Sensitivities: every cell (design
     3.4: structural and fixed-value cells included, same cells for row, window and parallel) and 48/day. Each at the
     tuning thresholds and the evaluation-budget reference; no data -> cannot_judge."""
     rule = rules["rq2"]
@@ -649,6 +679,15 @@ def rq2(results: dict, rules: Mapping, protocol: Mapping | None = None, *,
     random = {"row": _chosen_entry(chosen, "row", "row_random", inputs["row"]),
               "window": _chosen_entry(chosen, "window", "window_random", "W")}
     out["random"] = _parallel_both(results, random, rule, main) if random["row"] and random["window"] else None
+    operational = (rules.get("models") or {}).get("operational") or {}
+    if {"row", "window"} <= set(operational):
+        pair = {f: {"model": operational[f]["model"], "setting": operational[f]["setting"],
+                    "input": operational[f]["input"]} for f in ("row", "window")}
+        found = {f: _configs_of(results, f, pair[f]["model"], pair[f]["setting"], pair[f]["input"]) for f in pair}
+        out["operationalParallel"] = ({**_parallel_both(results, pair, rule, main), "pair": pair,
+                                       "note": "M-운영: the operating row and window configurations OR-ed together, "
+                                               "same cells and split rule as the main comparison"}
+                                      if all(len(v) for v in found.values()) else None)
     out["sensitivityAllCells"] = {**_parallel_both(results, best, rule, {"claim_only": False}),
                                   "note": "sensitivity NOT narrowed to the conclusion cells: every cell both frames "
                                           "scored (claim or not, failed validity included)"}
@@ -752,8 +791,8 @@ def rq5(results: dict, rules: Mapping, *, frame: str, kind: str, groups: Mapping
 
 def rq5_tables(results: dict, rules: Mapping, *, cells_in: Sequence[str] | None = None) -> dict:
     """RQ5 for both frames as the protocol says (rqRules.rq5): row = ADBench types of the main row input (not-claimed
-    robustness cells included), window = Spike / Zero-Drop / Gradual Drift (Numalogic claim cells) and Feature
-    Mismatch (custom elapsed-shift claim cells)."""
+    robustness cells included), window = Spike / Zero-Drop / Gradual Drift / Feature Mismatch (Numalogic claim cells;
+    Feature Mismatch = the Numalogic window cell, rq5.windowTypes)."""
     rule = rules["rq5"]
     kind = main_inputs(rules)["row"]
     extra = {"cells_in": list(cells_in)} if cells_in is not None else {}
@@ -1487,16 +1526,18 @@ def fixed_alerts(runs: Path, plan: str) -> dict:
 
 
 def _model_recall(results: dict, frame: str, model: str, setting: str | None, kind: str, threshold: str = MAIN, *,
-                  cells_in: Sequence[str] | None = None) -> pd.Series:
-    """Per cell: seed-mean evaluation event recall (claim events) of one configuration family at the frame's main
-    threshold. Recomputed input A events (M-운영 on ADBench cells) are read here."""
+                  cells_in: Sequence[str] | None = None, claim_only: bool = True) -> pd.Series:
+    """Per cell: seed-mean evaluation event recall of one configuration family at the frame's main threshold, over the
+    claim events (`claim_only`, every RQ value) or every event of the cell (the strength-curve rows of cells that are
+    not conclusion cells: reference points, cross-check and reference cells have no claim events). Recomputed input A
+    events (M-운영 on ADBench cells) are read here."""
     ensure_main(results)
     configs = results["configs"]
     mask = (configs["frame"] == frame) & (configs["model"] == model) & (configs["input"] == kind)
     if setting is not None:
         mask &= configs["setting"] == setting
     ids = set(configs.loc[mask, "id"])
-    events = _claim(results["eval"])
+    events = _claim(results["eval"]) if claim_only else results["eval"]
     events = events[events["config"].isin(ids)] if len(events) else events
     if cells_in is not None and len(events):
         events = events[events["cell"].isin(list(cells_in))]
@@ -1506,6 +1547,29 @@ def _model_recall(results: dict, frame: str, model: str, setting: str | None, ki
     seeds = configs.set_index("id")["seed"]
     events = events.assign(seed=events["config"].map(seeds))
     return events.groupby(["cell", "seed"])[column].mean().groupby("cell").mean()
+
+
+def _cell_kind(cell: str, frame: str, default: str) -> str:
+    """The row input a cell id names (generator/type/point/input/variant), else `default`."""
+    parts = cell.split("/")
+    return parts[3] if frame == "row" and len(parts) > 4 else default
+
+
+def family_recall(results: dict, frame: str, model: str, setting: str | None, kind_default: str,
+                  cells: Sequence[str], *, own_input: bool = True, all_events_cells: Sequence[str] = ()) -> dict:
+    """{cell: seed-mean evaluation event recall} of one configuration family at the main threshold: on the cell's own
+    input (`own_input`, row cells name it) or always `kind_default`; claim events, except the cells in
+    `all_events_cells` (every event)."""
+    everything = set(all_events_cells)
+    cache: dict = {}
+    out = {}
+    for cell in cells:
+        kind = _cell_kind(cell, frame, kind_default) if own_input else kind_default
+        claim = cell not in everything
+        if (kind, claim) not in cache:
+            cache[(kind, claim)] = _model_recall(results, frame, model, setting, kind, MAIN, claim_only=claim)
+        out[cell] = cache[(kind, claim)].get(cell, np.nan)
+    return out
 
 
 def strength_table(results: dict, cells: pd.DataFrame, fixed: pd.DataFrame, rules: Mapping,
@@ -1519,18 +1583,13 @@ def strength_table(results: dict, cells: pd.DataFrame, fixed: pd.DataFrame, rule
     best = best_models(results, input_by_frame=kinds)
     chosen = choose_settings(results)
     columns = {}
-
-    def cell_input(cell: str, frame: str, default: str) -> str:
-        parts = cell.split("/")
-        return parts[3] if frame == "row" and len(parts) > 4 else default
+    # the rows of cells that are not conclusion cells (reference points, cross-check / reference cells, failed
+    # validity) show every event of the cell; conclusion cells and every RQ value use claim events only
+    not_conclusion = list(cells.loc[~cells["conclusion"].astype(bool), "cell"]) if len(cells) else []
 
     def add(name, frame, model, setting, kind_default, *, own_input=True):
-        values = {}
-        for cell in cells["cell"]:
-            kind = cell_input(cell, frame, kind_default) if own_input else kind_default
-            series = _model_recall(results, frame, model, setting, kind, MAIN)
-            values[cell] = series.get(cell, np.nan)
-        columns[name] = values
+        columns[name] = family_recall(results, frame, model, setting, kind_default, list(cells["cell"]),
+                                      own_input=own_input, all_events_cells=not_conclusion)
 
     for frame, model in rules["easyTest"]["rules"].items():
         add(f"oneLineRule_{frame}", frame, model, None, kinds[frame])
@@ -1564,9 +1623,10 @@ def strength_table(results: dict, cells: pd.DataFrame, fixed: pd.DataFrame, rule
         table[f"{name}_alertsPerCalendarDay"] = alerts.get("episodesPerDay")
     table["fixedRuleNote"] = ("fixed rules: outside the budget; p95Rule alerts on about 5% of normal rows by "
                               "construction, so its 'detected' share is inflated — read *_byInjectedRow next to it")
-    limit = rules["easyTest"]["ruleRecall"]
-    easy_columns = [f"oneLineRule_{frame}" for frame in rules["easyTest"]["rules"]]
-    table["easy"] = (table[easy_columns].fillna(-1) >= limit).any(axis=1)
+    table["eventsRead"] = np.where(table["cell"].isin(not_conclusion), "all events (not a conclusion cell)",
+                                   "claim events")
+    easy = _easy_set(results, rules, cells_in=list(table["cell"]))  # the one easy-test computation
+    table["easy"] = table["cell"].isin(easy)
     parts = table["cell"].str.split("/")
     table["generator"], table["type"] = parts.str[0], parts.str[1]
     table["variantInput"] = parts.str[3:].str.join("/")
@@ -1640,7 +1700,8 @@ def _rq1_with_operational(rq: dict, results: dict, rules: Mapping, points: Mappi
     return rq
 
 
-def final_report(runs: Path, plan: str, *, validity_runs: Path | None = None, allow_unverified: bool = False) -> dict:
+def final_report(runs: Path, plan: str, *, validity_runs: Path | None = None, allow_unverified: bool = False,
+                 allow_old_results: bool = False) -> dict:
     protocol = _paths.load_protocol()
     rules = protocol["rqRules"]
     results = load_plan(runs, plan)
@@ -1654,6 +1715,10 @@ def final_report(runs: Path, plan: str, *, validity_runs: Path | None = None, al
     cells = conclusion_cells(results, tune, evaluation, allow_unverified=allow_unverified)
     results = with_fallback_claims(results, cells)
     ensure_main(results, rules)
+    fallbacks = fallback_counts(results, rules)
+    if any(fallbacks.values()) and not allow_old_results:
+        # a window result without ③ or a result without scored-day alerts would silently change the verdict basis
+        raise AggregateError(f"old_results_need_fallback:{json.dumps(fallbacks)} (rerun, or --allow-old-results)")
     fixed = load_fixed(runs, plan)
     fixed_clean = fixed_alerts(runs, plan)
     table = strength_table(results, cells, fixed, rules, fixed_clean)
@@ -1671,6 +1736,9 @@ def final_report(runs: Path, plan: str, *, validity_runs: Path | None = None, al
                      "adbenchEquivalence": (tune or {}).get("adbenchEquivalence"),
                      "warnings": settings_warnings,
                      "note": "impossible-row counts (G2) are counted on the injected rows"},
+        "fallbacks": {**fallbacks, "allowed": allow_old_results,
+                      "note": "configurations read with a fallback (old results, --allow-old-results): main threshold "
+                              "-> budget24, alerts per scored day -> per calendar day"},
         "thresholds": {"rule": "row frame: budget24; window frame: ③ guardRefit24 (rqRules.models.mainThreshold); "
                                "① current and ② guardDrop are reference columns",
                        "sources": frame_main_note(results),
@@ -1712,6 +1780,7 @@ def conclusion_sentences(cells: pd.DataFrame) -> list[str]:
 
 def final_summary(report: Mapping) -> dict:
     return {"conclusionCells": len(report.get("conclusionCells", [])),
+            "fallbacks": {k: v for k, v in (report.get("fallbacks") or {}).items() if k != "note"},
             "validity": {k: report["validity"].get(k) for k in ("tune", "eval", "unverified")},
             "rq1": report.get("rq1", {}).get("answer"), "rq2": report.get("rq2", {}).get("answer"),
             "recommendation": {f: (v or {}).get("recommended") for f, v in report.get("recommendation", {}).items()},

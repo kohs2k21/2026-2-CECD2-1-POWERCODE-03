@@ -161,8 +161,8 @@ def rq4_report(results: Mapping | None, root: Path, rules: Mapping) -> dict:
 
 
 def detection_pattern(results: Mapping | None, root: Path, rules: Mapping) -> list[dict]:
-    """RQ3 'detection pattern' (no verdict): per (frame, dataset, model) the synthetic evaluation event recall at budget24
-    on the type-matched cells (chosen setting) next to the external unit recall at the external main threshold (same
+    """RQ3 'detection pattern' (no verdict): per (frame, dataset, model) the synthetic evaluation event recall at the
+    frame's main threshold (row budget24, window ③ guardRefit24; `aggregate.cell_table`) on the type-matched cells (chosen setting) next to the external unit recall at the external main threshold (same
     setting, seed mean)."""
     if not results:
         return []

@@ -129,8 +129,11 @@ def test_numalogic_generator_injects_and_scales():
     planned = plan.set_index("event_id")["start_bin"]
     for event_id in ("E0", "E1", "E3", "E4", "E5"):
         assert starts[event_id] == planned[event_id], event_id
-    # 6 completions a minute x a fail-rate step of 3 x 0.01 rounds to no failure: that event is not generated
-    assert [item["event_id"] for item in skipped] == ["E2"] and "E2" not in set(events["event_id"])
+    # 6 completions a minute x a fail-rate step of 3 x 0.01: a per-minute round gave no failure; the event total is
+    # rounded once (carried rounding), so the causal event is generated with round(expected) failed rows
+    assert skipped == [] and "E2" in set(events["event_id"])
+    causal_event = events.set_index("event_id").loc["E2"]
+    assert causal_event["added_failures"] == numalogic_gen.round_half_up(causal_event["expected_added_failures"]) >= 1
     assert (events["note"].fillna("") == "").all(), events["note"].tolist()
     assert (events["end_bin"] >= events["start_bin"]).all()
     assert set(events["magnitude"]) == {"rescaled", "custom"} and "direction_forced" in events
@@ -148,7 +151,7 @@ def test_numalogic_generator_injects_and_scales():
     assert abs(np.nanmean(drop_shift) - difficulty.count_shift(median, 0.5)) < 0.15  # partial drop: half of the median
     zero = targets[targets["event_id"] == "E4"]
     assert len(zero) == difficulty.ZERO_DROP_MINUTES["medium"] and (zero["arrivals"] == 0).all()
-    assert set(events["variant"]) == {"original", "custom", "structure_change"}  # drift: trend inside the interval
+    assert set(events["variant"]) == {"original", "custom", "structure_change", "fixed_value"}  # drift: trend inside
     # busier key: the same fail-rate step adds failures, so the causal event is generated
     busy = bins.assign(arrivals=bins["arrivals"] * 100, completions=bins["completions"] * 100)
     events_busy, targets_busy, skipped_busy = numalogic_gen.generate(busy, plan[plan["event_id"] == "E2"],
@@ -340,3 +343,36 @@ def test_reference_points_and_training_record():
     assert events.loc["R1", "count_median_train"] == 12.0 and events.loc["R1", "target_multiple_train"] == pytest.approx(0.6)
     assert abs(events.loc["R2", "x_median_elapsed"] - 1.5) < 1e-6 and events.loc["R2", "target_multiple"] == 1.5
     assert "reference point" in events.loc["R1", "strength_rule"]
+
+
+@pytest.mark.generation_env
+def test_fail_rate_rows_are_carried_over_the_event_on_a_quiet_key():
+    """Numalogic window FM cell on a key with 2 completions a minute: a per-minute round of the fail-rate increase
+    gives 0 failed rows every minute; the carried rounding makes round(sum of the per-minute increases) failed rows
+    over the event, and the same seed gives the same rows."""
+    from research.evaluation.model_selection.generators import numalogic_gen
+
+    frame = process_frame(minutes=400, per_minute=2, extras=False, keys=(("DB.READER", "P_A"),), seed=5)
+    frame["endTime"] = frame["startTime"] + pd.to_timedelta(frame["elapsed_ms"], unit="ms")
+    rows = realize.prepare_rows(frame)
+    agg = windows.bin_table(windows.aggregate_fast(rows))
+    bins = agg[["adapter", "process", "bin", "arrivals", "completions", "fail_rate", "elapsed_p95"]].copy()
+    first = int(bins["bin"].min())
+    plan = pd.DataFrame([{"event_id": "F0", "adapter": "DB.READER", "process": "P_A", "start_bin": first + 200,
+                          "type": "feature_mismatch_window", "level": "medium", "seed": 21}])
+    events, targets, skipped = numalogic_gen.generate(bins, plan, allow_segment_reference=True)
+    assert not skipped and len(events) == 1
+    event = events.iloc[0]
+    block = targets[targets["event_id"] == "F0"]
+    per_minute = (block["fail_rate"].fillna(0) * block["completions"].fillna(2)).to_numpy()
+    assert (np.round(per_minute[per_minute > 0]) == 0).all()  # quiet key: every minute alone rounds to no failure
+    assert event["added_failures"] == numalogic_gen.round_half_up(event["expected_added_failures"]) >= 1
+    table = events[["event_id", "adapter", "process", "start_bin", "end_bin"]]
+    first_run = realize.realize(rows, table, targets, seed=11)
+    again = realize.realize(rows, table, targets, seed=11)
+    log = first_run.log[0]
+    assert log["failuresSet"] >= 1 and log["failuresSet"] == numalogic_gen.round_half_up(log["failuresExpected"])
+    made = first_run.rows[(first_run.rows["event_id"] == "F0") & (first_run.rows["status"] == "F")]
+    assert len(made) == log["failuresSet"]
+    assert set(made["uid"]) == set(again.rows.loc[(again.rows["event_id"] == "F0") & (again.rows["status"] == "F"), "uid"])
+

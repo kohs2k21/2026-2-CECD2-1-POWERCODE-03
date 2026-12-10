@@ -248,7 +248,8 @@ def check_g2(data: CellData, base: dataset.Base, segment: str, rules: Mapping) -
     return {"pass": impossible <= rules["maxImpossibleRows"] and discard_ok, "impossible": counts,
             "impossibleTotal": int(impossible), "reportOnly": report,
             "scope": "injected rows (predecessor gap only for rows whose START moved); reportOnly counts the rows that "
-                     "follow an injected row and whose own predecessor gap left the key's observed range (not blocking)", "vectorsConsumed": consumed, "vectorsDiscarded": discarded,
+                     "follow an injected row and whose own predecessor gap left the key's observed range (not blocking)",
+            "vectorsConsumed": consumed, "vectorsDiscarded": discarded,
             "discardShare": share, "discardByReason": reasons, "discardApplies": consumed > 0}
 
 

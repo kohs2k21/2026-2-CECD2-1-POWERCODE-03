@@ -377,3 +377,42 @@ def test_fail_rate_rows_are_carried_over_the_event_on_a_quiet_key():
     made = first_run.rows[(first_run.rows["event_id"] == "F0") & (first_run.rows["status"] == "F")]
     assert len(made) == log["failuresSet"]
     assert set(made["uid"]) == set(again.rows.loc[(again.rows["event_id"] == "F0") & (again.rows["status"] == "F"), "uid"])
+
+
+@pytest.mark.generation_env
+def test_adbench_transcription_equals_upstream_file():
+    """The upstream ADBench file (kept outside Git; path in ADBENCH_UPSTREAM_FILE) has the pinned hash, and its
+    `generate_realistic_synthetic` — read as text, only that method executed, the adbench.* imports left out (used by
+    __init__ only) — gives bit-identical output to `_upstream` in all four modes on made-up data."""
+    import ast
+    import hashlib
+    import os
+    import types
+    from pathlib import Path
+
+    path = os.environ.get("ADBENCH_UPSTREAM_FILE")
+    if not path or not Path(path).is_file():
+        pytest.skip("ADBENCH_UPSTREAM_FILE not set (upstream file not present)")
+    raw = Path(path).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == adbench.SOURCE_SHA256
+    tree = ast.parse(raw.decode("utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DataGenerator")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "generate_realistic_synthetic")
+    imports = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))
+               and not (isinstance(n, ast.ImportFrom) and (n.module or "").startswith("adbench"))]
+    namespace: dict = {}
+    exec(compile(ast.Module(body=imports + [method], type_ignores=[]), path, "exec"), namespace)
+    upstream = namespace["generate_realistic_synthetic"]
+    for mode in adbench.MODES:
+        for case, (n, d, a) in enumerate([(400, 2, 40), (300, 3, 25), (500, 4, 60)]):
+            rng = np.random.default_rng(100 + case)
+            X = np.column_stack([rng.normal(size=n), rng.normal(size=n) * 0.5 + rng.normal(size=n)]
+                                + [rng.gamma(2.0, size=n) for _ in range(d - 2)])
+            y = np.r_[np.zeros(n - a, int), np.ones(a, int)]
+            seed = 7 + case
+            np.random.seed(seed)
+            x_up, y_up = upstream(types.SimpleNamespace(seed=seed), X.copy(), y.copy(), mode, adbench.ALPHA,
+                                  adbench.PERCENTAGE)
+            np.random.seed(seed)
+            x_port, y_port = adbench._upstream(X.copy(), y.copy(), mode, adbench.ALPHA, adbench.PERCENTAGE, seed)
+            assert x_up.shape == x_port.shape and np.array_equal(x_up, x_port) and np.array_equal(y_up, y_port), (mode, case)

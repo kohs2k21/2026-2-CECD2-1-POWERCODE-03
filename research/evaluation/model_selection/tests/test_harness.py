@@ -558,7 +558,8 @@ def test_adbench_b_cell_rows_are_possible_and_match_a_full_recompute(tmp_path):
     plan = injection.plan_batches(base.ready_ticks("eval"), cell, seed=11, ratio=0.01, per_cell=30, guard=40)[0]
     rows = base.segment_rows("eval")
     realized = injection._realize(context, cell, plan, rows, None, None, tmp_path / "w")
-    assert realized.log["spaceColumns"] == ["log_elapsed", "gap"] and realized.log["adbench"]["equivalence"] == "unverified"
+    assert realized.log["spaceColumns"] == ["log_elapsed", "gap"] and realized.log["adbench"]["equivalence"] == \
+        _paths.load_protocol()["injection"]["adbench"]["equivalence"]["status"]
     realized.events = injection._event_frame(cell, 0, realized.events)
     assert {"rows", "rows_in_interval", "rows_capped", "max_rows_per_event", "role", "user_type", "modification",
             "cause_card"} <= set(realized.events.columns)

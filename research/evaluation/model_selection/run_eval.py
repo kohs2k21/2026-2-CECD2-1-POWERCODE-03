@@ -857,6 +857,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--train-scopes", nargs="*", default=["normal_only", "unlabeled_all"],
                         help="external: training scopes (normal_only = main, unlabeled_all = sensitivity)")
     parser.add_argument("--burst", type=Path, help="rq34 / validity: customer burst sample (.npz from `external.rq34 customer-burst`)")
+    parser.add_argument("--observed-case", type=Path, action="append", default=[],
+                        help="validity: an extra observed customer case for G6 (.npz from `external.rq34 customer-burst` "
+                             "with --label / --cause / --shape / --compare-type), repeatable; report only")
     parser.add_argument("--segment", choices=("tune", "eval"), default="tune",
                         help="validity: tune = every check; eval = re-check G2 / G3 / G7 only")
     parser.add_argument("--attempt", type=int, default=1, help="validity: 1 = first run, at most 3 (recorded)")
@@ -1156,8 +1159,15 @@ def run_validity(args, protocol: Mapping, *, log=print) -> dict:
             raise SettingsMismatch(str(error)) from error
         raise
     built = round(time.perf_counter() - started, 1)
+    interfaces = None
+    if args.transactions is not None and protocol["validity"].get("protocolSideEffect"):
+        # protocol side effect (report only): interfaces of the training days (rules) and of this segment (judging)
+        from . import protocol_effect
+
+        interfaces = protocol_effect.read_interfaces(args.transactions, list(split["train"]) + list(split[args.segment]))
     result = validity.evaluate(base, protocol, cache, cells, segment=args.segment, seed=seed, attempt=args.attempt,
-                               burst=rq34.load_burst(args.burst), plan=args.plan, log=log)
+                               burst=rq34.load_burst(args.burst), plan=args.plan, log=log,
+                               extra_cases=rq34.load_cases(args.observed_case), interfaces=interfaces)
     result["build"] = {"seconds": built, "cells": manifest.get("cells", {}), "keysLimit": args.keys_limit,
                        # protocol injection.failRowPlacement: keys a fail-rate cell may be placed on
                        "placement": manifest.get("placement", {})}

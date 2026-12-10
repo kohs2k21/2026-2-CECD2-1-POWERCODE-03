@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -73,6 +74,7 @@ class CellData:
     planned: int = 0
     dropped: dict = field(default_factory=dict)  # reason -> planned events that did not survive (ok batches)
     failed_logs: list[dict] = field(default_factory=list)  # logs of failed batches (ADBench discards)
+    removed_batch: np.ndarray = field(default_factory=lambda: np.zeros(0, object))  # batch of each removed uid
 
 
 def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mapping) -> dict[str, CellData]:
@@ -81,7 +83,7 @@ def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mappi
     manifest = json.loads((Path(directory) / "manifest.json").read_text(encoding="utf-8"))
     out = {}
     for cell in cells:
-        parts = {"events": [], "rows_changed": [], "removed": [], "bins": [], "window": [], "rows": {}}
+        parts = {"events": [], "rows_changed": [], "removed": [], "removed_batch": [], "bins": [], "window": [], "rows": {}}
         logs, ok, failed, planned, dropped, failed_logs = [], 0, 0, 0, {}, []
         for batch_id, entry in sorted(manifest["batches"].items()):
             if entry["cell"] != cell.id:
@@ -112,6 +114,7 @@ def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mappi
                     parts[target].append(table)
             if (folder / "removed_uids.npy").exists():
                 parts["removed"].append(np.load(folder / "removed_uids.npy"))
+                parts["removed_batch"].append(np.full(len(parts["removed"][-1]), batch_id, dtype=object))
             for path in folder.glob("rows_*.parquet"):
                 if path.name == "changed_rows.parquet":
                     continue
@@ -127,7 +130,8 @@ def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mappi
                                 np.concatenate(parts["removed"]) if parts["removed"] else np.zeros(0, np.int64),
                                 joined(parts["bins"]), joined(parts["window"]),
                                 {k: joined(v) for k, v in parts["rows"].items()}, logs, ok, failed, planned, dropped,
-                                failed_logs)
+                                failed_logs,
+                                np.concatenate(parts["removed_batch"]) if parts["removed_batch"] else np.zeros(0, object))
     return out
 
 
@@ -593,11 +597,38 @@ def customer_cases(base: dataset.Base, burst: Mapping | None, protocol: Mapping)
     return out
 
 
-def check_g6(data: CellData, normal: Normal, cases: Mapping, rules: Mapping, segment: str) -> dict:
-    from . import aggregate
-
+def check_g6(data: CellData, normal: Normal, cases: Mapping, rules: Mapping, segment: str,
+             extra_cases: Sequence[Mapping] = ()) -> dict:
+    """G6 against the primary customer case of the cell's user type (decides `observation`), plus every extra observed
+    case (`extraCases`, report only: never changes `observation` or the status)."""
     _refuse_eval(segment, "G6")
     user_type = (data.entry or {}).get("userType")
+    out = _g6_primary(data, normal, cases, rules, user_type)
+    if extra_cases:
+        out["extraCases"] = [extra_case_result(data, normal, case, rules, user_type) for case in extra_cases]
+    return out
+
+
+NOT_COMPARED_SHAPE = "not compared: shape differs (견주지 않음, 모양 다름)"
+
+
+def extra_case_result(data: CellData, normal: Normal, case: Mapping, rules: Mapping, user_type: str | None) -> dict:
+    """One extra observed case against one cell (report only). A case is compared only with the user type it names
+    (`compareType`); a case naming no type (a level shift has no matching type) is listed as not compared."""
+    head = {"label": case.get("label"), "cause": case.get("cause"), "inSplit": case.get("inSplit"),
+            "shape": case.get("shape"), "compareType": case.get("compareType")}
+    if not case.get("compareType"):
+        return {**head, "comparedWith": None, "text": NOT_COMPARED_SHAPE}
+    if case["compareType"] != user_type:
+        return {**head, "comparedWith": None, "text": "another user type than this cell"}
+    result = _g6_primary(data, normal, {user_type: case}, rules, user_type)
+    return {**head, "comparedWith": user_type, "observation": result.get("observation"),
+            "overlap": result.get("overlap"), "unit": result.get("unit"), "text": result.get("text")}
+
+
+def _g6_primary(data: CellData, normal: Normal, cases: Mapping, rules: Mapping, user_type: str | None) -> dict:
+    from . import aggregate
+
     case = cases.get(user_type)
     if case is None:
         return {"case": None, "observation": False, "text": "no customer case (관측 근거 없음)"}
@@ -893,8 +924,11 @@ def decide_eval_status(checks: Mapping, role: str | None = "main") -> tuple[str,
 
 
 def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequence[injection.Cell], *, segment: str,
-             seed: int, attempt: int = 1, burst: Mapping | None = None, plan: str = "", log=print) -> dict:
-    """Every check of every cell of a built injection cache. Returns the validity.json body."""
+             seed: int, attempt: int = 1, burst: Mapping | None = None, plan: str = "", log=print,
+             extra_cases: Sequence[Mapping] = (), interfaces: Mapping | None = None) -> dict:
+    """Every check of every cell of a built injection cache. Returns the validity.json body.
+    `extra_cases`: more observed customer cases for G6 (report only, `external.rq34.load_cases`). `interfaces`:
+    transaction ID -> interface ID for the protocol side effect (None: precedes and time order only)."""
     rules = protocol["validity"]
     if segment not in ("tune", "eval"):
         raise ValueError("segment_must_be_tune_or_eval")
@@ -906,18 +940,35 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
     normal = normal_of(base, segment)
     by_id = {c.id: c for c in cells}
     results: dict[str, dict] = {}
+    effects: dict[str, dict] = {}
     tune = segment == "tune"
     fitted = fit_rules(base) if tune else None
     cases = customer_cases(base, burst, protocol) if tune else {}
+    extra = [dict(case) for case in extra_cases] if tune else []
+    side = rules.get("protocolSideEffect", {})
+    side_on = bool(side) and segment in side.get("segments", ()) and base is not None
+    if side_on:
+        from . import protocol_effect
+
+        started = time.perf_counter()
+        effect_rules = protocol_effect.mine_rules(protocol_effect.tx_rows(base.segment_rows("train")), interfaces)
+        clean = protocol_effect.segment_clean(base.segment_rows(segment))
+        tx_index = protocol_effect.transaction_index(clean)
+        log(f"[validity] protocol side effect rules {effect_rules.info} ({time.perf_counter() - started:.1f}s)")
     for cell_id, item in data.items():
         checks = {"G1": check_g1(item.entry, cards, rules["G1"]), "G2": check_g2(item, base, segment, rules["G2"]),
                   "G3": check_g3(item, rules["G3"]), "G7": check_g7(item, rules["G7"], midnight)}
         if tune:
             checks["G4"] = check_g4(item, normal, fitted, segment)
             checks["G5"] = check_g5_values(item, normal, rules["G5"], segment)
-            checks["G6"] = check_g6(item, normal, cases, rules["G6"], segment)
+            checks["G6"] = check_g6(item, normal, cases, rules["G6"], segment, extra)
             if (item.cell.generator, item.cell.type) == FM_MAIN:
                 checks["FM"] = check_fm(item, base, normal, rules["FM"], segment)
+        if side_on:  # report value: not in `blocking`, so it never decides a status
+            removed = pd.DataFrame({"uid": item.removed, "batch": item.removed_batch}) if len(item.removed) \
+                else pd.DataFrame(columns=["uid", "batch"])
+            effects[cell_id] = protocol_effect.cell_effect(
+                item.rows_changed, removed, clean, tx_index, effect_rules, max_units=int(side["maxUnitsPerCell"]))
         results[cell_id] = checks
         log(f"[validity] {segment} {cell_id}: events {checks['G3']['events']}")
     if tune:
@@ -938,6 +989,8 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
                               "causeFit": cards.get(entry.get("causeCard"), {}).get("causeFit"),
                               "attempt": int(attempt), "retriesLeft": int(rules["maxAttempts"] - attempt),
                               "events": checks["G3"]["events"], "checks": checks}
+        if cell_id in effects:  # beside the checks: a report value, never read by a status
+            cells_out[cell_id]["protocolSideEffect"] = effects[cell_id]
         failed_rows = failed_rows_report(item.events)
         if failed_rows is not None:  # Numalogic window FM cell: weak events shown, not blocking
             cells_out[cell_id]["failedRows"] = failed_rows
@@ -957,8 +1010,29 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
             "strengthCurve": strength_curve(cells_out) if tune else [],
             "causeCards": cause_card_table(cells, protocol),
             "nonNormalRows": non_normal_rows(base),
+            "observedCases": observed_case_list(burst, extra) if tune else [],
+            "protocolSideEffect": ({**protocol_effect.definition(effect_rules), "segment": segment,
+                                    "maxUnitsPerCell": int(side["maxUnitsPerCell"])} if side_on else None),
             "note": "aggregate values only; a pass means 'plausible within the customer data constraints', not that a "
                     "real fault looks the same"}
+
+
+def observed_case_list(burst: Mapping | None, extra: Sequence[Mapping]) -> list[dict]:
+    """The observed customer cases of this run (numbers and labels only): the primary burst case (decides G6
+    `observation`) and the extra ones (report only)."""
+    out = []
+    if burst and burst.get("sudden_spike_count"):
+        info = burst["sudden_spike_count"].get("info") or {}
+        out.append({"role": "primary (G6 observation)", "label": info.get("label"), "cause": info.get("cause"),
+                    "inSplit": info.get("inSplit"), "shape": info.get("shape"), "compareType": "sudden_spike",
+                    "keysKept": info.get("keysKept"), "anomalyValues": int(len(burst["sudden_spike_count"]["anomaly"]))})
+    for case in extra:
+        out.append({"role": "extra (report only)", "label": case.get("label"), "cause": case.get("cause"),
+                    "inSplit": case.get("inSplit"), "shape": case.get("shape"), "compareType": case.get("compareType"),
+                    "keysKept": (case.get("info") or {}).get("keysKept"), "anomalyValues": int(len(case["anomaly"])),
+                    "comparison": "compared with cells of user type " + case["compareType"] if case.get("compareType")
+                    else NOT_COMPARED_SHAPE})
+    return out
 
 
 FALLBACK_SWITCH = {"zero_drop": ("zero_drop_global", "zero_drop")}  # protocol validity.fallbackSwitch
@@ -1050,7 +1124,8 @@ CELL_COLUMNS = ("cell", "status", "role", "userType", "generator", "type", "poin
                 "causeFit", "statusIfUsed", "fallbackActive", "events", "attempt", "retriesLeft", "blockingFailed", "G1",
                 "G2_impossible", "G2_discardShare", "G2", "G3", "G3_nothingInjected", "G4_preview", "G4_floor", "G5_auc",
                 "G5_outside", "G5", "G6_overlap", "G7", "G7_value", "FM", "FM_relationOut", "FM_elapsedChanged",
-                "batchesFailed", "failRows_min", "failRows_median", "failRows_weakShare")
+                "batchesFailed", "failRows_min", "failRows_median", "failRows_weakShare", "PE_unitsJudged",
+                "PE_newShare", "PE_newServerShare")
 
 
 def cell_rows(result: Mapping) -> list[dict]:
@@ -1080,7 +1155,123 @@ def cell_rows(result: Mapping) -> list[dict]:
                      "batchesFailed": checks["G3"].get("batchesFailed"),
                      "failRows_min": (item.get("failedRows") or {}).get("min"),
                      "failRows_median": (item.get("failedRows") or {}).get("median"),
-                     "failRows_weakShare": (item.get("failedRows") or {}).get("weakShare")})
+                     "failRows_weakShare": (item.get("failedRows") or {}).get("weakShare"),
+                     "PE_unitsJudged": (item.get("protocolSideEffect") or {}).get("unitsJudged"),
+                     "PE_newShare": (item.get("protocolSideEffect") or {}).get("newViolationShare"),
+                     "PE_newServerShare": (item.get("protocolSideEffect") or {}).get("newServerViolationShare")})
+    return rows
+
+
+# ---------------------------------------------------------------- summary.csv (one readable line per cell)
+
+SUMMARY_COLUMNS = ("cell", "userType", "type", "generator", "role", "point", "status", "statusCode", "blockingFailed",
+                   "G1", "G2", "G3", "G5", "G7", "FM", "G4_strength", "G6_case", "G6_extraCases", "FM_relationOut",
+                   "failedRows", "protocolSideEffect", "causeFit")
+STATUS_WORDS = {"pass": "통과", "pass_no_observation": "통과(관측 근거 없음)", "validity_failed": "미통과",
+                "reference_cell": "참고", "recheck_pass": "재확인 통과"}
+
+
+def _num(value, digits: int = 3) -> str:
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        return "-"
+    return f"{value:.{digits}g}" if isinstance(value, float) else str(value)
+
+
+def _verdict(passed) -> str:
+    return "해당 없음" if passed is None else ("통과" if passed else "미통과")
+
+
+def summary_checks(checks: Mapping, rules: Mapping) -> dict[str, str]:
+    """'measured / criterion / verdict' per blocking check (protocol validity.summaryColumns)."""
+    out = {}
+    g1 = checks.get("G1")
+    if g1 is not None:
+        missing = list(g1.get("missingCellFields") or []) + list(g1.get("missingCardFields") or [])
+        out["G1"] = (f"빠진 칸 {len(missing)}{' (' + ','.join(missing) + ')' if missing else ''} / 원인 카드·칸 항목 모두 채움"
+                     f" / {_verdict(g1.get('pass'))}")
+    g2 = checks.get("G2")
+    if g2 is not None:
+        r = rules["G2"]
+        out["G2"] = (f"불가능 행 {_num(g2.get('impossibleTotal'))}, 버림 비율 {_num(g2.get('discardShare'))} / "
+                     f"불가능 행 <= {r['maxImpossibleRows']}, 버림 비율 <= {r['maxDiscardShare']} / {_verdict(g2.get('pass'))}")
+    g3 = checks.get("G3")
+    if g3 is not None:
+        r = rules["G3"]
+        out["G3"] = (f"사건 {_num(g3.get('events'))}, 안 들어간 사건 {_num(g3.get('nothingInjected'))} / "
+                     f"사건 >= {r['minEventsPerCellSeed']}, 안 들어간 사건 <= {r['maxNothingInjected']} / "
+                     f"{_verdict(g3.get('pass'))}")
+    g5 = checks.get("G5")
+    if g5 is not None:
+        drops = g5.get("drops") or []
+        worst = max((d["drop"] for d in drops), default=None)
+        out["G5"] = (f"AUC {_num(g5.get('singleValueAuc'))}, 최대 하락 {_num(worst)} / 강도 순서에서 AUC 하락 <= "
+                     f"{rules['G5']['maxAucDrop']} / {_verdict(g5.get('pass'))}")
+    g7 = checks.get("G7")
+    if g7 is not None:
+        r = rules["G7"]
+        if "realizedOverTargetMedian" in g7:
+            low, high = r["sudden_spike"]["medianRatio"]
+            measured = (f"실현 배수 중앙 {_num(g7['realizedOverTargetMedian'])}, {r['sudden_spike']['atLeast']} 이상 비율 "
+                        f"{_num(g7.get('shareAtLeast'))}")
+            criterion = f"{low}~{high}, 비율 >= {r['sudden_spike']['minShareAtLeast']}"
+        elif "zeroMinuteShare" in g7:
+            measured = f"0이 된 분 비율 {_num(g7['zeroMinuteShare'])}, 자정 겹침 {_num(g7.get('midnightOverlapEvents'))}"
+            criterion = (f"비율 >= {r['zero_drop']['minZeroMinuteShare']}, 자정 겹침 <= "
+                         f"{r['zero_drop']['maxMidnightOverlap']}")
+        elif "spearmanEventMedian" in g7:
+            low, high = r["gradual_drift"]["endRatio"]
+            measured = (f"순위 상관 {_num(g7['spearmanEventMedian'])}, 끝 배수 {_num(g7.get('endRatioEventMedian'))}")
+            criterion = f"상관 >= {r['gradual_drift']['minSpearman']}, 끝 배수 {low}~{high}"
+        else:
+            measured, criterion = (g7.get("reason") or "-"), "-"
+        out["G7"] = f"{measured} / {criterion} / {_verdict(g7.get('pass'))}"
+    fm = checks.get("FM")
+    if fm is not None:
+        main = next(iter((fm.get("pairs") or {}).values()), {})
+        out["FM"] = (f"관계 밖 비율 {_num(main.get('relationOutShare'))}, 순위 상관 주입 {_num(main.get('spearmanInjected'))}"
+                     f" / 정상 {_num(main.get('spearmanNormal'))} / 비율 >= {rules['FM']['minRelationOutShare']}, "
+                     f"|주입 상관| < |정상 상관| / {_verdict(fm.get('pass'))}")
+    return out
+
+
+def summary_rows(result: Mapping) -> list[dict]:
+    rules = result["thresholds"]
+    rows = []
+    for cell_id, item in result["cells"].items():
+        checks = item["checks"]
+        g4 = checks.get("G4", {})
+        strength = g4.get("strength", {}) or {}
+        multiple = (strength.get("elapsedMultiple") or strength.get("multiple") or strength.get("countMultiple") or {})
+        g6 = checks.get("G6", {})
+        extra = g6.get("extraCases") or []
+        fm = checks.get("FM", {})
+        main_pair = next(iter((fm.get("pairs") or {}).values()), {}) if fm else {}
+        failed = item.get("failedRows") or {}
+        effect = item.get("protocolSideEffect") or {}
+        new_kinds = {}
+        for slot in (effect.get("bySource") or {}).values():
+            for kind, n in slot.get("new", {}).items():
+                new_kinds[kind] = new_kinds.get(kind, 0) + n
+        top = ", ".join(f"{k} {v}" for k, v in sorted(new_kinds.items(), key=lambda kv: -kv[1]) if v)
+        rows.append({"cell": cell_id, "userType": item.get("userType"), "type": item.get("type"),
+                     "generator": item.get("generator"), "role": item.get("role"), "point": item.get("point"),
+                     "status": STATUS_WORDS.get(item["status"], item["status"]), "statusCode": item["status"],
+                     "blockingFailed": ";".join(item.get("blockingFailed") or []),
+                     **{name: "" for name in ("G1", "G2", "G3", "G5", "G7", "FM")}, **summary_checks(checks, rules),
+                     "G4_strength": (f"시그마 중앙 {_num(strength.get('sigmaDistance', {}).get('median'))}, 배수 중앙 "
+                                     f"{_num(multiple.get('median'))}, 미리보기 {_num(g4.get('preview'))} / 바닥 "
+                                     f"{_num(g4.get('floor'))}") if g4 else "",
+                     "G6_case": (f"겹침 {g6.get('overlap')}" if g6.get("observation") else (g6.get("text") or "")) if g6 else "",
+                     "G6_extraCases": "; ".join(f"{c.get('label')}: " + (f"겹침 {c.get('overlap')}" if c.get("observation")
+                                                                         else (c.get("text") or "")) for c in extra),
+                     "FM_relationOut": _num(main_pair.get("relationOutShare")) if fm else "",
+                     "failedRows": (f"최소 {_num(failed.get('min'))}, 중앙 {_num(failed.get('median'))}, 약한 사건 비율 "
+                                    f"{_num(failed.get('weakShare'))}") if failed else "",
+                     "protocolSideEffect": (f"판정 거래 {effect.get('unitsJudged')}, 새 위반 비율 "
+                                            f"{_num(effect.get('newViolationShare'))} (서버 규칙 "
+                                            f"{_num(effect.get('newServerViolationShare'))}){'; ' + top if top else ''}")
+                     if effect else "",
+                     "causeFit": item.get("causeFit")})
     return rows
 
 
@@ -1090,6 +1281,8 @@ def write(result: Mapping, out: Path) -> dict:
     (out / "validity.json").write_text(json.dumps(result, ensure_ascii=False, indent=1, default=_json_default),
                                        encoding="utf-8")
     pd.DataFrame(cell_rows(result), columns=list(CELL_COLUMNS)).to_csv(out / "cells.csv", index=False, encoding="utf-8")
+    pd.DataFrame(summary_rows(result), columns=list(SUMMARY_COLUMNS)).to_csv(out / "summary.csv", index=False,
+                                                                                encoding="utf-8-sig")
     pd.DataFrame(result["strengthCurve"]).to_csv(out / "strength_curve.csv", index=False, encoding="utf-8")
     pd.DataFrame(result["causeCards"]).to_csv(out / "cause_cards.csv", index=False, encoding="utf-8")
     counts = pd.Series([c["status"] for c in result["cells"].values()]).value_counts().to_dict()

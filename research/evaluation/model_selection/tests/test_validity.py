@@ -407,7 +407,17 @@ def test_validity_run_writes_cell_statuses_on_row_cells(tmp_path):
         assert (tmp_path / "out" / name).exists()
     stored = json.loads((tmp_path / "out" / "validity.json").read_text(encoding="utf-8"))
     assert stored["attempt"] == 2 and stored["thresholds"]["G2"]["maxDiscardShare"] == 0.10
-    assert stored["adbenchEquivalence"]["status"] == "unverified" and "zero_drop" in stored["fallbackSwitches"]
+    assert stored["adbenchEquivalence"] == protocol["injection"]["adbench"]["equivalence"]
+    assert "zero_drop" in stored["fallbackSwitches"]
+    # report values beside the checks: protocol side effect on every cell, the readable summary file
+    assert stored["protocolSideEffect"]["rules"]["precedesRules"] >= 1
+    for item in stored["cells"].values():
+        effect = item["protocolSideEffect"]
+        assert effect["unitsJudged"] > 0 and "protocolSideEffect" not in item["checks"]
+        # a row whose times move keeps DEPEND_PROCESS_ID and every step: no new server-rule violation from it
+        assert all(effect["bySource"]["changed"]["new"][k] == 0 for k in ("precedes", "requiredStep"))
+    summary_table = pd.read_csv(tmp_path / "out" / "summary.csv", encoding="utf-8-sig")
+    assert list(summary_table.columns) == list(validity.SUMMARY_COLUMNS) and len(summary_table) == len(stored["cells"])
     assert stored["cells"]["adbench/adbench_global_elapsed/single/B/log_space"]["causeFit"] == "weak"
     statuses = {c: v["status"] for c, v in stored["cells"].items()}
     assert set(statuses.values()) <= set(validity.STATUSES)

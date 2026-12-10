@@ -336,15 +336,22 @@ def burst_bins(day: str, window: str) -> tuple[int, int]:
 
 
 def customer_burst_sample(frame: pd.DataFrame, normal_days: Sequence[str], day: str, window: str,
-                          min_multiple: float = 2.0) -> dict:
+                          min_multiple: float = 2.0, normal_window: str | None = None) -> dict:
     """Count sample of the customer burst (RQ3, plan 0.3 — cause unconfirmed). `frame` = PROCESS rows of the normal days
     and the burst day (any status: N rows have a START and count as arrivals, as on the server). Per key: arrivals_5 at
     ticks whose 5-minute span lies inside the burst window and at every tick of the normal days, both / the key's normal
     median arrivals_5. Keys kept: >= 1 arrival in the window and a median burst multiple (median of the inside values)
     >= `min_multiple` (rqRules.rq3.customerBurstKeyMinMultiple); keys with a normal median of 0 are left out. Every
-    count is reported. Only numbers leave this function (no key names)."""
+    count is reported. Only numbers leave this function (no key names).
+    `normal_window` (optional 'HH:MM-HH:MM'): the normal is only that window of each normal day (a level shift: the
+    baseline days before the change, so the value is the multiple after the change over before it)."""
     bins = windows.bin_table(windows.aggregate_fast(frame))
     normal_ranges = windows.day_bin_range(normal_days)
+    if normal_window:
+        normal_ranges = []
+        for normal_day in normal_days:
+            low, high = burst_bins(normal_day, normal_window)
+            normal_ranges.append((low - 1 + ta.SHORT_WINDOW_BINS, high))  # ticks whose 5-minute span lies inside
     first, until = burst_bins(day, window)
     anomaly, normal = [], []
     keys_active = dropped = below = 0
@@ -514,6 +521,39 @@ def external_check(results: Mapping | None, root, rules: Mapping) -> dict:
     return out
 
 
+def case_info(split: Mapping, day: str, normal_days: Sequence[str], *, label: str | None, cause: str | None,
+              shape: str, compare_type: str | None) -> dict:
+    """Labels of one observed case and where its days are in the split (`inSplit`). An evaluation day is refused (no
+    evaluation value may reach a check); a day outside training and tuning (a day the split leaves out included) is
+    accepted and marked `outside` (protocol validity.G6.observedCases)."""
+    segment_of = {d: name for name in ("train", "tune", "eval") for d in split.get(name, [])}
+    used = [day, *normal_days]
+    if any(segment_of.get(d) == "eval" for d in used):
+        raise ValueError("observed_case_uses_evaluation_day")
+    places = sorted({segment_of.get(d, "outside") for d in used})
+    return {"label": label, "cause": cause, "shape": shape, "compareType": compare_type,
+            "inSplit": "+".join(places) if places != ["outside"] else "outside",
+            "caseDayIn": segment_of.get(day, "outside")}
+
+
+def load_cases(paths: Sequence[Path] | None) -> list[dict]:
+    """Extra observed cases for G6 (report only): one .npz + .json pair per path (`customer-burst`). The normal values
+    get the same seeded cap as the primary case (`validity._sample`)."""
+    from ..validity import _sample
+
+    out = []
+    for path in paths or ():
+        data = np.load(path)
+        info_file = Path(path).with_suffix(".json")
+        info = json.loads(info_file.read_text(encoding="utf-8")) if info_file.exists() else {}
+        compare = info.get("compareType")
+        out.append({"label": info.get("label") or Path(path).stem, "cause": info.get("cause"),
+                    "inSplit": info.get("inSplit"), "shape": info.get("shape"), "compareType": compare,
+                    "anomaly": np.asarray(data["anomaly"], float), "normal": _sample(data["normal"]),
+                    "value": f"arrivals_5 / key normal median ({info.get('label') or Path(path).stem})", "info": info})
+    return out
+
+
 def load_burst(path: Path | None) -> dict | None:
     if path is None or not Path(path).exists():
         return None
@@ -532,14 +572,33 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--day", required=True, help="burst day (KST, YYYY-MM-DD) — kept outside Git")
     parser.add_argument("--window", required=True, help="HH:MM-HH:MM (KST)")
     parser.add_argument("--out", type=Path, required=True, help="output .npz (numbers only; a .json with counts beside it)")
+    parser.add_argument("--label", help="case name written beside the numbers (G6 observed cases)")
+    parser.add_argument("--cause", help="cause text, e.g. a known non-fault cause (kept with the case)")
+    parser.add_argument("--shape", choices=("spike", "level_shift"), default="spike",
+                        help="spike = short burst; level_shift = arrivals stay at a new level")
+    parser.add_argument("--compare-type", default="sudden_spike", choices=("sudden_spike", "none"),
+                        help="user type the case is compared with in G6; 'none' = not compared (shape differs)")
+    parser.add_argument("--baseline-days", nargs="+",
+                        help="normal days of the comparison (default: the plan's training days); training / tuning only")
+    parser.add_argument("--baseline-window", help="HH:MM-HH:MM (KST): only this window of each baseline day")
+    parser.add_argument("--min-multiple", type=float,
+                        help="key kept when its median multiple >= this (default protocol customerBurstKeyMinMultiple)")
     args = parser.parse_args(argv)
     from .. import data
 
     split = json.loads(args.splits.read_text(encoding="utf-8"))["plans"][args.plan]
-    normal_days = list(split["train"])
-    frame = data.read_process(args.process, days=normal_days + [args.day])  # never reads RESPONSE_MESSAGE
-    multiple = float(_paths.load_protocol()["rqRules"]["rq3"]["customerBurstKeyMinMultiple"])
-    sample = customer_burst_sample(frame, normal_days, args.day, args.window, multiple)
+    normal_days = list(args.baseline_days or split["train"])
+    compare = None if args.compare_type in (None, "", "none") else args.compare_type
+    info = case_info(split, args.day, normal_days, label=args.label, cause=args.cause, shape=args.shape,
+                     compare_type=compare)
+    frame = data.read_process(args.process, days=sorted(set(normal_days + [args.day])))  # never reads RESPONSE_MESSAGE
+    multiple = float(args.min_multiple if args.min_multiple is not None
+                     else _paths.load_protocol()["rqRules"]["rq3"]["customerBurstKeyMinMultiple"])
+    sample = customer_burst_sample(frame, normal_days, args.day, args.window, multiple, args.baseline_window)
+    if info["cause"] is None:  # keep the sample's own "unconfirmed"
+        info.pop("cause")
+    sample["info"].update(info, minMultiple=multiple, baseline="window of the baseline days" if args.baseline_window
+                          else "whole baseline days", baselineDays=len(normal_days))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(args.out, anomaly=sample["anomaly"].astype(np.float32), normal=sample["normal"].astype(np.float32))
     args.out.with_suffix(".json").write_text(json.dumps(sample["info"], indent=1), encoding="utf-8")

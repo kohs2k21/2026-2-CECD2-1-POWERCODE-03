@@ -784,9 +784,9 @@
       "frames": "ADBench cells are row-frame cells (an event changes at most maxRowsPerEvent rows): a row configuration scores the cells of its own input only, window configurations none",
       "skippedCells": {},
       "equivalence": {
-        "status": "unverified",
-        "note": "the transcription in generators/adbench.py was not compared with the upstream file (not downloaded). local / cluster / global equal the server port by test; dependency is checked by its own tests only",
-        "upstreamFile": "adbench/datasets/data_generator.py at commit f7fed68dea6901fe9a81ed51b251b1d2456790cd of github.com/Minqi824/ADBench (size not checked)"
+        "status": "verified",
+        "note": "upstream file hash equal to generators/adbench.py SOURCE_SHA256, and on made-up data the upstream generate_realistic_synthetic (read as text, only that method executed; the adbench.myutils import left out, used by __init__ only) and the transcription _upstream give bit-identical output in all 4 modes (local, cluster, global, dependency) x 3 cases with the same seed. Out of scope: the step that moves the vectors into rows (not in the upstream file). Repeatable test: tests/test_generators.py test_adbench_transcription_equals_upstream_file (generation env, ADBENCH_UPSTREAM_FILE)",
+        "upstreamFile": "adbench/datasets/data_generator.py at commit f7fed68dea6901fe9a81ed51b251b1d2456790cd of github.com/Minqi824/ADBench, 16846 bytes (kept outside Git)"
       }
     },
     "delayMinMultipleForClaims": 2.0,
@@ -1025,7 +1025,8 @@
         "feature_mismatch": "non-S PROCESS rows (F / P / Z) of training + tuning days: elapsed / key S median",
         "gradual_drift": null
       },
-      "cannotJudge": "a comparison that cannot be judged (too few values) counts as no observation"
+      "cannotJudge": "a comparison that cannot be judged (too few values) counts as no observation",
+      "observedCases": "extra observed customer cases (--observed-case, repeatable; .npz + .json from external.rq34 customer-burst with --label / --cause / --shape / --compare-type and optionally --baseline-days / --baseline-window for a before/after multiple). REPORT ONLY: listed under checks.G6.extraCases of every cell and in observedCases; they never change G6 observation, a status or a cell choice. A case is compared only with the cells of the user type it names; a case naming none (a level shift: arrivals stay at a new level, not a short burst) is listed as 'not compared: shape differs'. Each case keeps its cause text and inSplit (which split segments its days are in); an evaluation day is refused; a day outside training and tuning (a day the split leaves out included) is accepted and marked inSplit 'outside'. Days and windows are command-line arguments only"
     },
     "G7": {
       "sudden_spike": {
@@ -1078,11 +1079,49 @@
       "maxNormalRowsPerKey": 2000,
       "text": "FM main cell only. Per key a Gaussian KDE on half of the key's normal (pair) values of the segment (standardized); the normal and the key reference are the injected row set (later rows of transactions of two or more rows). A point is 'outside the relation' when its density is below the densityQuantile of that half's densities. Pass = relation-out share over every injected row (a row that could not be judged counts as not broken) >= minRelationOutShare AND |Spearman| of the pair on injected rows < |Spearman| on the same keys' normal rows (both key-centred). Recorded: per event relation-out share, per column single-value AUC, the normal floor on the other half, the share of injected rows whose elapsed changed by 1 ms or more"
     },
+    "protocolSideEffect": {
+      "role": "REPORT VALUE: not in blocking; never a pass condition, a status or a cell choice",
+      "segments": [
+        "tune",
+        "eval"
+      ],
+      "maxUnitsPerCell": 2000,
+      "text": "Does a generator, when it moves a row's processing time or gap or removes / clones rows, break the relations of the transaction the row belongs to? Rules are mined from the TRAINING segment with the server Trainer's thresholds (trainer.relation_candidates.candidate_status): precedes (successor step -> predecessor step, per adapter type), required_step (steps of an interface's transactions, interface from the TRANSACTION file given by --transactions) and the observed protocol paths per interface (detector.protocol_rules.build_routes, the most frequent 64). Judging calls the server detector functions unchanged (detector.relation_rules.judge_relations, detector.protocol_rules.judge_protocol) on RelationInputs built from the rows in the final state (transaction row arrived). Time order is counted beside them because the server precedes rule reads DEPEND_PROCESS_ID and the predecessor row's presence, not the times: successor START before predecessor END, successor END before predecessor END, successor START before predecessor START. A unit is one transaction in one batch: before = its clean rows, after = that batch's changed rows replaced and removed rows dropped; a clone is a new one-row transaction (source clone, nothing before). Per cell at most maxUnitsPerCell units (seeded sample), the touched total recorded. Without --transactions only precedes and time order are judged. Message handoff is not judged (MESSAGE rows unchanged, not read). Output: validity.json cells.<id>.protocolSideEffect (counts before / after / new per kind and source, shares) and cells.csv PE_unitsJudged, PE_newShare, PE_newServerShare"
+    },
+    "summaryColumns": {
+      "file": "summary.csv (UTF-8 with BOM, one line per cell; fixed before any result)",
+      "columns": [
+        "cell",
+        "userType",
+        "type",
+        "generator",
+        "role",
+        "point",
+        "status",
+        "statusCode",
+        "blockingFailed",
+        "G1",
+        "G2",
+        "G3",
+        "G5",
+        "G7",
+        "FM",
+        "G4_strength",
+        "G6_case",
+        "G6_extraCases",
+        "FM_relationOut",
+        "failedRows",
+        "protocolSideEffect",
+        "causeFit"
+      ],
+      "text": "status in words (통과 / 통과(관측 근거 없음) / 미통과 / 참고 / 재확인 통과); each blocking check as 'measured / criterion / verdict' (verdict 통과 / 미통과 / 해당 없음; empty when the check is not run for the cell); report values: G4 strength (sigma and multiple medians, preview / floor), G6 primary case overlap or reason, extra observed cases, FM relation-out share, failed rows of the fail-rate cell, protocol side effect (units judged, new violation share, server-rule share, new counts by kind), causeFit"
+    },
     "outputs": {
       "validity.json": "version, plan, segment, seed, attempt, protocol version and hash, thresholds (this block), per cell: status, role, user type, generator, type, point, input, modification, cause card, checks {G1..G7, FM: values + pass}, blockingFailed, events; strengthCurve; causeCards; nonNormalRows (aggregate counts only)",
       "cells.csv": "one row per cell: status and the main value of each check",
       "strength_curve.csv": "per (generator, type, variant) and strength point: rule, sizes, G4 preview and floor, G5 AUC",
-      "cause_cards.csv": "per cell: the cause card and mapping fields (G1, for the reviewer)"
+      "cause_cards.csv": "per cell: the cause card and mapping fields (G1, for the reviewer)",
+      "summary.csv": "one readable line per cell (summaryColumns)"
     },
     "fallbackSwitch": {
       "zero_drop": {

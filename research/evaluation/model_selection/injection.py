@@ -1290,7 +1290,9 @@ def _realize_adbench(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows
         realized.log[reason] = int(realized.log.get(reason, 0)) + reasons[reason]
     realized.overrides = {cell.input: pd.DataFrame()}  # the patch is built for the cell's own input only
     realized.log["adbench"] = {"space": space, "mode": mode, "fitRows": generated.get("fitRows"),
-                               "variant": generated.get("variant"), "equivalence": "unverified"}
+                               "variant": generated.get("variant"),
+                               "equivalence": (context.protocol["injection"]["adbench"].get("equivalence") or {}).get(
+                                   "status", "unverified")}
     return realized
 
 

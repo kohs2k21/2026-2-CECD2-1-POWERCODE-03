@@ -52,6 +52,7 @@ class Base:
     row_state: dict
     row_units: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = field(default_factory=dict)
     elapsed_scales: dict = field(default_factory=dict)
+    key_ranges: dict = field(default_factory=dict)  # per concatenated segment: `windows.key_tick_ranges` (others: absent)
     timing: dict = field(default_factory=dict)
     info: dict = field(default_factory=dict)
     _cache: dict = field(default_factory=dict, repr=False)
@@ -286,11 +287,16 @@ def load(process_csv, split: Mapping[str, Sequence[str]], plan: str, *, lookback
     coverage = ta.training_coverage(agg)
     timing["aggregate"] = round(time.perf_counter() - started, 1)
     ranges = {name: windows.day_bin_range(split[name]) for name in SCORED_SEGMENTS}
-    reference = windows.fit_reference(agg, coverage, ranges["train"], lookback)
+    # date concatenation: a segment whose days are not one run of consecutive days gets per-key tick ranges (a key's
+    # switched-off days and the minutes before / after its activity in each run are not scored); other segments unchanged
+    loaded = frame["day"].dropna().unique().tolist()  # days with rows actually read (= segments + context days)
+    key_ranges = {name: windows.key_tick_ranges(agg, split[name], loaded, lookback)
+                  for name in SCORED_SEGMENTS if windows.is_concatenated(split[name])}
+    reference = windows.fit_reference(agg, coverage, ranges["train"], lookback, key_ranges=key_ranges.get("train"))
     ticks = {}
     exclusion = {}
     for name in SCORED_SEGMENTS:
-        table = windows.segment_ticks(agg, coverage, reference, ranges[name])
+        table = windows.segment_ticks(agg, coverage, reference, ranges[name], key_ranges=key_ranges.get(name))
         table["excluded"] = windows.failure_window_flag(frame, table, lookback) if name != "train" else False
         if name != "train":
             by_status = windows.failure_window_flag(frame, table, lookback, reasons=("status",))
@@ -305,7 +311,7 @@ def load(process_csv, split: Mapping[str, Sequence[str]], plan: str, *, lookback
     train_s = prepared[is_train & (prepared["status"] == "S").to_numpy()]
     row_state = data.fit_row_inputs(train_s, pd.Series(True, index=train_s.index))
     base = Base(plan, split, lookback, prepared, agg, coverage, reference, sequence_reference, ranges, ticks, bins, row_state,
-                elapsed_scales=elapsed_scales(train_s))
+                elapsed_scales=elapsed_scales(train_s), key_ranges=key_ranges)
     for name in SCORED_SEGMENTS:
         rows = prepared[(prepared["segment"] == name).to_numpy()]
         for kind in inputs:
@@ -325,4 +331,7 @@ def load(process_csv, split: Mapping[str, Sequence[str]], plan: str, *, lookback
                                         if "tx_failed" in prepared else 0,
                                         "windowTicks": exclusion},
                  "evaluable": {n: base.evaluable_info(n) for n in ("tune", "eval")}}
+    if key_ranges:  # recorded only for concatenated plans (other plans' info is unchanged)
+        base.info["concatenated"] = {n: {"runs": len(windows.day_runs(split[n])), "keysWithTicks": len(key_ranges[n])}
+                                     for n in key_ranges}
     return base

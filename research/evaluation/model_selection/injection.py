@@ -678,7 +678,8 @@ def window_patch(base: dataset.Base, segment: str, realized: Realization) -> tup
     if "firstActive" not in base._cache:
         base._cache["firstActive"] = {(k[1], k[2]): s.first_active for k, s in windows.series_by_key(base.aggregation).items()}
     first = base._cache["firstActive"]
-    table = windows.ticks_after_change(after, first, base.coverage, base.reference, base.ranges[segment], wanted)
+    table = windows.ticks_after_change(after, first, base.coverage, base.reference, base.ranges[segment], wanted,
+                                       key_ranges=base.key_ranges.get(segment))
     removed = pd.DataFrame([(a, p, t) for (a, p), ts in wanted.items() for t in ts], columns=["adapter", "process", "tick"])
     if not len(table):
         return table.assign(injected=False, excluded=False), np.zeros((0, lookback, 4), np.float32), removed

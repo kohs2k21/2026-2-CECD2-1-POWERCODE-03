@@ -253,7 +253,11 @@ def _assert_patch_matches_full_recompute(base, realized, patch, segment):
     columns = [c for c in base.frame.columns if c in realized.rows.columns]
     whole = pd.concat([base.frame.loc[keep.to_numpy(), columns], realized.rows[columns]], ignore_index=True)
     after = windows.aggregate_fast(injection._as_source(whole))
-    full_all = windows.segment_ticks(after, base.coverage, base.reference, base.ranges[segment])
+    full_all = windows.segment_ticks(after, base.coverage, base.reference, base.ranges[segment],
+                                     key_ranges=base.key_ranges.get(segment))  # clean key ranges, as the patch uses
+    if segment in base.key_ranges:  # a concatenated segment: its key ranges drop no tick the day ranges keep here
+        plain = windows.segment_ticks(after, base.coverage, base.reference, base.ranges[segment])
+        assert len(plain) == len(full_all)
     clean_all = base.ticks[segment].set_index(["adapter", "process", "tick"])
     clean = clean_all[clean_all["not_ready"].isna()]
     full_ticks = full_all[full_all["not_ready"].isna()].set_index(["adapter", "process", "tick"])
@@ -453,6 +457,60 @@ def _fixture_base(days=3, seed=4):
     frame = process_frame(minutes=days * 1440, per_minute=1, extras=False, start="2000-01-03 00:00:00", seed=seed)
     split = {"train": ["2000-01-03"], "tune": ["2000-01-04"], "eval": ["2000-01-05"]}
     return dataset.load(None, split, "fx", frame=frame)
+
+
+def _joined(*parts):
+    frame = pd.concat([p.astype({c: "object" for c in p.select_dtypes("category")}) for p in parts], ignore_index=True)
+    for column in ("adapterType", "status", "processId", "dependProcessId", "processHubId", "channelId"):
+        frame[column] = frame[column].astype("category")
+    return frame
+
+
+def test_split_with_days_far_apart_scores_no_window_across_the_gap():
+    """Date concatenation: a segment may list days that are not next to each other. Real times are kept (nothing is
+    shifted); the minutes between the parts have no loaded row, so `training_coverage` marks them unknown and no tick
+    window, scored unit or event reaches into them. In a concatenated segment a key's ticks follow its own activity in
+    each run of loaded days (`windows.key_tick_ranges`): a key switched off for a whole run has no 0-arrival ticks
+    there, which the global coverage alone would give it (another key keeps those minutes covered)."""
+    first = process_frame(minutes=3 * 1440, per_minute=1, extras=False, start="2000-01-03 00:00:00", seed=6)
+    only_a = process_frame(minutes=1440, per_minute=1, extras=False, start="2000-01-10 00:00:00", seed=7,
+                           keys=(("DB.READER", "P_A"),))
+    both = process_frame(minutes=1440, per_minute=1, extras=False, start="2000-01-11 00:00:00", seed=8)
+    only_a["transactionId"] = "L" + only_a["transactionId"].astype(str)
+    both["transactionId"] = "M" + both["transactionId"].astype(str)
+    frame = _joined(first, only_a, both)
+    split = {"train": ["2000-01-03", "2000-01-10"], "tune": ["2000-01-04"], "eval": ["2000-01-05", "2000-01-11"]}
+    assert dataset.context_days(split) == [] and windows.day_runs(split["train"]) == [["2000-01-03"], ["2000-01-10"]]
+    base = dataset.load(None, split, "fx", frame=frame)
+    assert set(base.key_ranges) == {"train", "eval"} and base.info["concatenated"]["train"]["runs"] == 2
+    (gap_first, _), = windows.day_bin_range(["2000-01-06"])
+    (resume, resume_until), = windows.day_bin_range(["2000-01-10"])
+    (second_day, second_until), = windows.day_bin_range(["2000-01-11"])
+    gap = (gap_first + 1, resume)  # the last rows of the first part may complete in the first minute after midnight
+    for segment in ("train", "tune", "eval"):
+        ticks = base.ready_ticks(segment)["tick"].to_numpy(dtype=np.int64)
+        assert len(ticks) and not ((ticks - W < gap[1]) & (ticks > gap[0])).any()
+    train = base.ready_ticks("train")
+    after = train[(train["tick"] > resume) & (train["tick"] <= resume_until)]
+    assert set(after["process"]) == {"P_A"} and after["tick"].min() == resume + W  # P_B: off that run, no tick
+    plain = windows.segment_ticks(base.aggregation, base.coverage, base.reference, base.ranges["train"])
+    plain_b = plain[(plain["process"] == "P_B") & (plain["tick"] > resume) & (plain["tick"] <= resume_until)]
+    assert len(plain_b) and (plain_b["arrivals_w"] == 0).all()  # what the day ranges alone would have scored
+    reference = base.reference.table[ta.key_id("DB.WRITER", "P_B")]
+    assert reference["expectedCountW"] == 30 and reference["trainingTicks"] == 1440 - W
+    evaluation = base.evaluable_ticks("eval")
+    late_b = evaluation[(evaluation["process"] == "P_B") & (evaluation["tick"] > second_day)]
+    late_a = evaluation[(evaluation["process"] == "P_A") & (evaluation["tick"] > second_day)]
+    assert late_b["tick"].min() == second_day + W and late_a["tick"].min() == second_day + 1  # P_A ran the day before
+    assert (evaluation["tick"] <= gap_first).any() and (evaluation["arrivals_w"] > 0).all()
+    cell = injection.Cell("custom", "feature_mismatch_elapsed", "easy", variant="custom")
+    for plan in injection.plan_batches(evaluation, cell, seed=11, ratio=0.01, per_cell=30, guard=40):
+        starts = plan["start_bin"].to_numpy(dtype=np.int64)
+        ends = starts + cell.length - 1
+        assert len(plan) and not ((starts < gap[1]) & (ends >= gap[0])).any()  # no event minute in the gap
+    consecutive = dataset.load(None, {"train": ["2000-01-03"], "tune": ["2000-01-04"], "eval": ["2000-01-05"]}, "fx",
+                               frame=first)
+    assert consecutive.key_ranges == {} and "concatenated" not in consecutive.info  # other plans: nothing changes
 
 
 def _check_row_vectors_possible(base, table):

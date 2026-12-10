@@ -161,12 +161,69 @@ def candidate_ticks_in(series: ta.KeySeries, coverage: ta.Coverage, ranges: Sequ
     return ticks
 
 
+KeyRanges = Mapping[tuple[str, str], Sequence[tuple[int, int]]]
+
+
+def _ranges_of(key: tuple[str, str], ranges: Sequence[tuple[int, int]], key_ranges: KeyRanges | None):
+    """Tick ranges of one key: the segment's day ranges, or the key's own ranges when the segment has them
+    (`key_tick_ranges`; a key missing there has none)."""
+    return ranges if key_ranges is None else key_ranges.get(key, ())
+
+
+def day_runs(days: Iterable[str]) -> list[list[str]]:
+    """Sorted KST days grouped into runs of consecutive calendar days."""
+    runs: list[list[str]] = []
+    for day in sorted(set(days)):
+        if runs and pd.Timestamp(day) - pd.Timestamp(runs[-1][-1]) == pd.Timedelta(days=1):
+            runs[-1].append(day)
+        else:
+            runs.append([day])
+    return runs
+
+
+def is_concatenated(days: Sequence[str]) -> bool:
+    """True when the days of one segment are not a single run of consecutive days (date concatenation)."""
+    return len(day_runs(days)) > 1
+
+
+def key_tick_ranges(aggregation: ta.Aggregation, segment_days: Sequence[str], loaded_days: Iterable[str],
+                    lookback: int) -> dict[tuple[str, str], list[tuple[int, int]]]:
+    """Per key, the tick ranges of a concatenated segment (`is_concatenated`; README "날짜 이어 붙이기"): inside each run of
+    consecutive LOADED days, a key's ticks start once the whole window follows its first active minute of that run and
+    end one minute after its last active minute of that run. A key with no activity in a run has no tick on that run's
+    segment days — otherwise the global coverage (any key active) would score its switched-off days as 0-arrival
+    windows. Same (first, until] convention as `day_bin_range`."""
+    runs = day_runs(loaded_days)
+    run_of = {day: run for run in runs for day in run}
+    segment_days = sorted(day for day in segment_days if day in run_of)  # a day without any row read has no tick
+    spans = {}
+    for run in {tuple(run_of[day]) for day in segment_days}:
+        (low, _), = day_bin_range([run[0]])
+        (_, high), = day_bin_range([run[-1]])
+        spans[run] = (low, high)
+    out: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for key, counts in aggregation.bins.items():
+        active = np.sort(np.fromiter((index for index, item in counts.items() if item.active), np.int64))
+        for day in segment_days:
+            low, high = spans[tuple(run_of[day])]
+            inside = active[(active >= low) & (active < high)]
+            if not len(inside):
+                continue
+            (day_first, day_until), = day_bin_range([day])
+            first, until = max(day_first, int(inside[0]) + lookback - 1), min(day_until, int(inside[-1]) + 1)
+            if first < until:
+                out.setdefault((key[1], key[2]), []).append((first, until))
+    return out
+
+
 def fit_reference(aggregation: ta.Aggregation, coverage: ta.Coverage, train_ranges: Sequence[tuple[int, int]],
-                  lookback: int = ta.DEFAULT_LOOKBACK_MINUTES) -> Reference:
+                  lookback: int = ta.DEFAULT_LOOKBACK_MINUTES, *, key_ranges: KeyRanges | None = None) -> Reference:
+    """`key_ranges` (concatenated training segment): only the ticks; the reference's active-minute count stays on the
+    day ranges."""
     series = series_by_key(aggregation)
     table, total = {}, 0
     for key, item in sorted(series.items()):
-        ticks = candidate_ticks_in(item, coverage, train_ranges, lookback)
+        ticks = candidate_ticks_in(item, coverage, _ranges_of((key[1], key[2]), train_ranges, key_ranges), lookback)
         windows = [ta.window_values(item, tick, lookback) for tick in ticks]
         active = sum(item.total("active", first, until) for first, until in train_ranges)
         if not windows and not active:
@@ -179,7 +236,8 @@ def fit_reference(aggregation: ta.Aggregation, coverage: ta.Coverage, train_rang
 
 def segment_ticks(aggregation: ta.Aggregation, coverage: ta.Coverage, reference: Reference,
                   ranges: Sequence[tuple[int, int]], *, keys: Iterable[ta.Key] | None = None,
-                  only: Mapping[tuple[str, str], Iterable[int]] | None = None) -> pd.DataFrame:
+                  only: Mapping[tuple[str, str], Iterable[int]] | None = None,
+                  key_ranges: KeyRanges | None = None) -> pd.DataFrame:
     """All candidate ticks of a segment with server `tick_status` and window values (raw and key z).
     History rule: window start >= the key's first activity (Trainer batch rule).
     `only` = {(adapter, process): ticks}: compute just these ticks (still subject to the candidate rule) — used to
@@ -195,7 +253,7 @@ def segment_ticks(aggregation: ta.Aggregation, coverage: ta.Coverage, reference:
             continue
         chosen = selected[(key[1], key[2])] if selected is not None else None
         ref = reference.table.get(ta.key_id(key[1], key[2]))
-        for tick in candidate_ticks_in(item, coverage, ranges, reference.lookback):
+        for tick in candidate_ticks_in(item, coverage, _ranges_of((key[1], key[2]), ranges, key_ranges), reference.lookback):
             if chosen is not None and tick not in chosen:
                 continue
             window = ta.window_values(item, tick, reference.lookback)
@@ -211,7 +269,8 @@ def segment_ticks(aggregation: ta.Aggregation, coverage: ta.Coverage, reference:
 
 def ticks_after_change(aggregation: ta.Aggregation, first_active: Mapping[tuple[str, str], int | None],
                        coverage: ta.Coverage, reference: Reference, ranges: Sequence[tuple[int, int]],
-                       wanted: Mapping[tuple[str, str], Iterable[int]]) -> pd.DataFrame:
+                       wanted: Mapping[tuple[str, str], Iterable[int]], *,
+                       key_ranges: KeyRanges | None = None) -> pd.DataFrame:
     """Same rows as `segment_ticks` for the requested (key, tick) pairs of a CHANGED aggregation (an injected subset of
     keys). The candidate rule uses the keys' first activity of the clean data (`first_active`), the clean coverage and
     the training reference, so the only thing that differs from the clean ticks is the window content.
@@ -226,8 +285,9 @@ def ticks_after_change(aggregation: ta.Aggregation, first_active: Mapping[tuple[
             continue
         series = ta.KeySeries(by_key.get((adapter, process), {}))
         ref = reference.table.get(ta.key_id(adapter, process))
+        own = _ranges_of((adapter, process), ranges, key_ranges)
         inside = [t for t in sorted(set(int(t) for t in ticks))
-                  if t >= first + reference.lookback and any(a < t <= b for a, b in ranges)
+                  if t >= first + reference.lookback and any(a < t <= b for a, b in own)
                   and coverage.covers(t - reference.lookback, t)]
         for tick in inside:
             window = ta.window_values(series, tick, reference.lookback)

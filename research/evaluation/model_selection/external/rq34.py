@@ -388,13 +388,46 @@ def _subsample(values: np.ndarray, limit: int, seed: int) -> np.ndarray:
     return np.random.default_rng(seed).choice(values, size=limit, replace=False)
 
 
+SUMMARY_ONLY_SOURCES = ("rcaeval_re2",)  # earlier verdict kept; the new synthetic sample is compared by 3 statistics
+
+
+def summary_statistics(anomaly, normal) -> dict:
+    """The three summary statistics a summary-only source is compared by (median multiple, share above the normal
+    p95, single-value AUC), each side against its own normal."""
+    anomaly = np.asarray(anomaly, dtype="float64")
+    normal = np.asarray(normal, dtype="float64")
+    if not len(anomaly) or not len(normal):
+        return {}
+    return aggregate._point_stats(anomaly[np.isfinite(anomaly)], normal[np.isfinite(normal)])
+
+
+def earlier_verdicts(path: Path | None) -> dict:
+    """{(design type, source): earlier RQ3 entry} read from an earlier `rq34.json` (None or missing -> {})."""
+    if path is None or not Path(path).exists():
+        return {}
+    report = json.loads(Path(path).read_text(encoding="utf-8"))
+    out = {}
+    for design, entry in (report.get("rq3") or {}).items():
+        for name, found in ((entry or {}).get("sources") or {}).items():
+            out[(design, name)] = found
+    return out
+
+
 def rq3_report(synthetic: Mapping[str, Mapping], reals: Mapping[str, Mapping[str, Mapping]], rules: Mapping, *,
-               not_run: Sequence[str] = ()) -> dict:
-    """Per design type and real source: `aggregate.rq3_compare` on own-normal-median ratios (each sample capped at
+               not_run: Sequence[str] = (), summary_only: Sequence[str] = SUMMARY_ONLY_SOURCES,
+               earlier: Mapping | None = None) -> dict:
+    """RQ3 is a reference here: the main RQ3 answer is the internal validity of the synthetic cells (validity G6,
+    `rqRules.rq3.main`); this comparison with external data is shown next to it.
+
+    Per design type and real source: `aggregate.rq3_compare` on own-normal-median ratios (each sample capped at
     rqRules.rq3.maxValuesPerSample values, seeded). The type's answer (`verdict`) is its primary source's verdict
     (rqRules.rq3.realSources); reference sources are shown next to it and never decide. No primary sample ->
     'cannot_judge' (reason `primary_source_not_run` when the primary dataset was not run this time — `not_run` —, else
-    `no_primary_real_source`) with the reference values; no real source -> 'cannot_judge'. Every type carries a reason."""
+    `no_primary_real_source`) with the reference values; no real source -> 'cannot_judge'. Every type carries a reason.
+
+    Sources in `summary_only` keep their earlier verdict, read from the earlier `rq34.json` (`earlier`, see
+    `earlier_verdicts`; not recomputed — 'earlier_value_missing' when it was not given), and are compared with the new
+    synthetic sample by three summary statistics only; the sample sizes of both sides are recorded."""
     rule = rules["rq3"]
     limit = int(rule.get("maxValuesPerSample", 20000))
     roles = rule.get("realSources", {})
@@ -422,6 +455,23 @@ def rq3_report(synthetic: Mapping[str, Mapping], reals: Mapping[str, Mapping[str
                  "synthetic": {"anomalyValues": int(len(syn["anomaly"])), "normalValues": int(len(syn["normal"])),
                                "info": syn.get("info")}}
         for offset, (name, real) in enumerate(sorted(sources.items())):
+            if name in summary_only:
+                before = (earlier or {}).get((design, name))
+                entry["sources"][name] = {
+                    "role": "summary_only",
+                    "verdict": (before or {}).get("verdict", "earlier_value_missing"),
+                    "earlier": ({k: before.get(k) for k in ("verdict", "agreeing", "reason", "real") if k in before}
+                                if before else None),
+                    "synthetic": summary_statistics(syn["anomaly"], syn["normal"]),
+                    "real": summary_statistics(real["anomaly"], real["normal"]),
+                    "samples": {"syntheticAnomalyValues": int(len(syn["anomaly"])),
+                                "syntheticNormalValues": int(len(syn["normal"])),
+                                "realAnomalyValues": int(len(real["anomaly"])),
+                                "realNormalValues": int(len(real["normal"])),
+                                "realCases": (real.get("info") or {}).get("cases")},
+                    "note": "earlier verdict read from the earlier rq34.json, not recomputed; the new synthetic sample "
+                            "is compared by three summary statistics only"}
+                continue
             found = aggregate.rq3_compare(_subsample(syn["anomaly"], limit, 1), _subsample(syn["normal"], limit, 2),
                                           _subsample(real["anomaly"], limit, 3 + offset),
                                           _subsample(real["normal"], limit, 7 + offset), rules)
@@ -431,14 +481,36 @@ def rq3_report(synthetic: Mapping[str, Mapping], reals: Mapping[str, Mapping[str
                 found["note"] = "real side = an anomaly candidate whose cause is unconfirmed (failure or loading issue)"
             found["role"] = "primary" if name == primary else "reference"
             entry["sources"][name] = found
-        if primary in entry["sources"]:
+        if primary in entry["sources"] and entry["sources"][primary].get("role") != "summary_only":
             found = entry["sources"][primary]
             entry["verdict"] = found["verdict"]
             entry["reason"] = found.get("reason") or f"primary source {primary}: {found.get('agreeing')} of 4 statistics agree"
         else:
             entry["verdict"] = "cannot_judge"
             entry["reason"] = missing_primary
+        entry["role"] = "reference"
         out[design] = entry
+    return out
+
+
+def external_check(results: Mapping | None, root, rules: Mapping) -> dict:
+    """Per frame: is the representative model (M-대표: tuning pick, `aggregate.best_models`) among the external runs
+    (same model and setting)? When it is not: '외부 확인 없음' (nothing is run again)."""
+    if not results:
+        return {}
+    kinds = aggregate.main_inputs(rules)
+    best = aggregate.best_models(results, input_by_frame=kinds)
+    out = {}
+    for frame, item in best.items():
+        found = []
+        for f, dataset in PAIRS:
+            if f != frame:
+                continue
+            table = common.load_results(root, dataset, frame)
+            if len(table) and ((table["model"] == item["model"]) & (table["setting"] == item["setting"])).any():
+                found.append(dataset)
+        out[frame] = {"model": item["model"], "setting": item["setting"], "externalDatasets": sorted(set(found)),
+                      "status": "checked" if found else "외부 확인 없음"}
     return out
 
 

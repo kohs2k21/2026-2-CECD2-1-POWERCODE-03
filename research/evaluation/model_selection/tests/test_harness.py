@@ -367,8 +367,9 @@ def _fake_results(tmp_path):
                             **{f"threshold_evalBudget{b}": 0.5 for b in budgets}})
             ticks = []
             for segment, bucket in (("tune", tune), ("eval", evaluation)):
-                for design, generator in (("feature_mismatch", "custom"), ("gradual_drift", "numalogic")):
-                    hit = (design == "feature_mismatch") == (frame == "row")
+                # v9: the feature mismatch cell both frames score is the Numalogic window cell (rqRules.rq1.types)
+                for design, generator in (("feature_mismatch_window", "numalogic"), ("gradual_drift", "numalogic")):
+                    hit = (design == "feature_mismatch_window") == (frame == "row")
                     for i in range(30):  # minEventsPerCell: fewer would make the type "below_min_events"
                         eid = f"{segment}-{design}-{i}"
                         bucket.append({"event_id": eid, "config": cid, "generator": generator, "design_type": design,
@@ -397,7 +398,7 @@ def test_rq_functions_on_hand_made_results(tmp_path):
     two = aggregate.rq2(results, rules, protocol)
     main = two["main"]
     assert main["summary"]["parallel"]["mean"] == 1.0 and main["summary"]["row"]["mean"] == 0.5 and two["answer"] == "yes"
-    assert {t["design_type"]: t["row"] for t in main["perType"]} == {"feature_mismatch": 1.0, "gradual_drift": 0.0}
+    assert {t["design_type"]: t["row"] for t in main["perType"]} == {"feature_mismatch_window": 1.0, "gradual_drift": 0.0}
     assert two["sensitivityBudget48"]["budgetPerDay"] == 48 and two["sensitivityAllCells"]["answer"] == "yes"
     assert aggregate.rank_agreement({"a__1": 1, "b__1": 2, "c__1": 3}, {"a__1": 1, "b__1": 2, "c__1": 3})["spearman"] == 1.0
 
@@ -534,7 +535,7 @@ def test_place_adbench_offset_space_moves_only_the_elapsed():
                                      .set_axis(changed.index, axis=0)).all()
     assert realized.log["columnsKept"] == ["tx_offset"] and "offset_outside_range" not in injection.DISCARD_REASONS
     # the space's key reference is the injected row set: no first row (offset 0) in the offset median or range
-    assert entry["offsetRange"][0] > 0 and entry["offsetMedian"] > 0
+    assert entry["offsetMedian"] > 0 and "offsetRange" not in entry  # the unused range was removed
     assert base.row_reference("eval")["key"][("DB.WRITER", "P_B")] == entry  # P_B rows are all later rows here
     fit = injection.adbench_space(base, "eval", "log_elapsed_offset")
     assert set(rows.set_index("uid").loc[fit.index, "process"]) == {"P_B"}
@@ -675,7 +676,7 @@ def test_rq5_can_answer_yes_on_not_claimed_robustness_cells():
     """A model whose second setting catches every type: leaving one type out still picks it -> 'yes' (the old code
     dropped the not-claimed ADBench cells and always said 'no')."""
     configs, records = [], []
-    types = ("adbench_local", "adbench_global", "adbench_cluster", "adbench_dependency")  # generator types
+    types = ("adbench_global_elapsed", "adbench_cluster_elapsed", "adbench_local")  # v9 generator types of input B
     settings = [models.setting_id(s) for s in models.IF_SETTINGS[:2]]
     for model, setting_list in (("iforest", settings), ("row_rule", ["default"])):
         for setting, seed in ((s, seed) for s in setting_list for seed in (11, 23, 37)):
@@ -685,17 +686,15 @@ def test_rq5_can_answer_yes_on_not_claimed_robustness_cells():
             for t in types:
                 hit = model == "iforest" and setting == settings[1]
                 for seg in ("tune", "eval"):
-                    # protocol rqRules.rq5.rowTypes still names the v8 generator types (aggregation is not part of the
-                    # v9 generator change): their design types as v8 wrote them
-                    design = "feature_mismatch" if t == "adbench_dependency" else t
-                    records += [_event(seg, cid, f"adbench/{t}/single/B/moving_only", "adbench", design, "single",
-                                       hit or (model == "row_rule" and i == 0), i, claim=t == "adbench_dependency",
+                    design = injection.DESIGN_TYPES.get(t, t)  # rqRules.rq5.rowTypes: v9 design types
+                    records += [_event(seg, cid, f"adbench/{t}/single/B/log_space", "adbench", design, "single",
+                                       hit or (model == "row_rule" and i == 0), i, claim=t == "adbench_local",
                                        cell_input="B") for i in range(5)]
     results = _results(records, configs)
     out = pd.DataFrame(aggregate.rq5_tables(results, _paths.load_protocol()["rqRules"])["row"])
     iforest = out[out["model"] == "iforest"]
-    assert set(iforest["heldOut"]) == {"adbench_local", "adbench_global", "adbench_cluster", "feature_mismatch"}
-    assert len(iforest) == 4 and (iforest["verdict"] == "yes").all()
+    assert set(iforest["heldOut"]) == {"sudden_spike", "gradual_drift", "feature_mismatch"}
+    assert len(iforest) == 3 and (iforest["verdict"] == "yes").all()
     assert (out[out["model"] == "row_rule"]["verdict"] == "n/a").all()
 
 
@@ -707,7 +706,7 @@ def test_rq5_window_uses_four_types_and_marks_the_other_generator():
         configs.append({"id": cid, "frame": "window", "input": "W", "model": "trend_iforest", "setting": setting,
                         "seed": 11, "baseline": False})
         for generator, design in (("numalogic", "gradual_drift"), ("numalogic", "zero_drop"),
-                                  ("numalogic", "sudden_spike_count_elapsed"), ("custom", "feature_mismatch")):
+                                  ("numalogic", "sudden_spike_count_elapsed"), ("numalogic", "feature_mismatch_window")):
             for seg in ("tune", "eval"):
                 records += [_event(seg, cid, f"{generator}/{design}/medium", generator, design, "medium", True, i)
                             for i in range(5)]
@@ -724,7 +723,8 @@ def test_rq5_window_uses_four_types_and_marks_the_other_generator():
     results = _results(records, configs)
     window = pd.DataFrame(aggregate.rq5_tables(results, _paths.load_protocol()["rqRules"])["window"])
     assert set(window["heldOut"]) == {"spike", "zero_drop", "gradual_drift", "feature_mismatch"}
-    assert dict(zip(window["heldOut"], window["generators"]))["feature_mismatch"] == "custom"
+    # v9: the window Feature Mismatch is the Numalogic window cell (the custom elapsed shift is a cross cell)
+    assert dict(zip(window["heldOut"], window["generators"]))["feature_mismatch"] == "numalogic"
     # every kept event is caught: the held-out recall is 1.0 (a native / reference / below-2x event would lower it)
     assert (window["recallLeaveOut"] == 1.0).all()
 
@@ -1215,7 +1215,7 @@ def test_rq1_and_rq2_turn_partial_when_the_evaluation_budget_disagrees(tmp_path)
     rules = _paths.load_protocol()["rqRules"]
     # at the evaluation-budget threshold the row model misses every feature-mismatch event: row wins nothing there
     events = results["eval"]
-    row = events["config"].str.startswith("row") & (events["design_type"] == "feature_mismatch")
+    row = events["config"].str.startswith("row") & (events["design_type"] == "feature_mismatch_window")
     results["eval"].loc[row, "detected_evalBudget24"] = False
     rows = results["configs"]["frame"] == "row"  # and its evaluation-budget thresholds are above every saved tick score
     for b in (6, 12, 18, 24, 36, 48):
@@ -1320,7 +1320,7 @@ def test_speed_measured_alone_replaces_only_its_configurations(tmp_path):
 
 def _rq5_rule_results(rule_hit, dead_rule_seeds=(), rule_seeds=(11, 23, 37)):
     """Row RQ5 on ADBench types: iforest's second setting catches everything; the rule catches `rule_hit(i)`."""
-    types = ("adbench_local", "adbench_global", "adbench_cluster", "adbench_dependency")
+    types = ("adbench_global_elapsed", "adbench_cluster_elapsed", "adbench_local")  # v9 generator types of input B
     settings = [models.setting_id(s) for s in models.IF_SETTINGS[:2]]
     configs, records = [], []
     for model, setting_list, seeds in (("iforest", settings, (11, 23, 37)), ("row_rule", ["default"], rule_seeds)):
@@ -1335,7 +1335,7 @@ def _rq5_rule_results(rule_hit, dead_rule_seeds=(), rule_seeds=(11, 23, 37)):
                     hit = (lambda i: setting == settings[1]) if model == "iforest" else rule_hit
                     records += [_event(seg, cid, f"adbench/{t}/single/B/moving_only", "adbench",
                                        injection.DESIGN_TYPES.get(t, t), "single", hit(i), i,
-                                       claim=t == "adbench_dependency", cell_input="B") for i in range(5)]
+                                       claim=t == "adbench_local", cell_input="B") for i in range(5)]
     results = _results(records, configs)
     for column in ("noUsable_budget24", "noUsable_evalBudget24"):
         results["configs"][column] = [c[column] for c in configs]

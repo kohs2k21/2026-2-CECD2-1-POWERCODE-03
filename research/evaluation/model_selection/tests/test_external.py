@@ -789,3 +789,20 @@ def test_forecast_follows_threads_and_scores_do_not_change():
         assert model["threads"] == threads
         scores[threads] = adapter.score(model, models.Inputs(X[2000:], pd.DataFrame(index=range(1000)), {}))
     assert np.array_equal(scores[1], scores[4])
+
+
+def test_re2_keeps_the_earlier_verdict_read_from_the_earlier_report(tmp_path):
+    rng = np.random.default_rng(2)
+    sample = lambda m: {"anomaly": m + rng.normal(0, 0.05, 200), "normal": 1.0 + rng.normal(0, 0.05, 800),
+                        "info": {"cases": 4}}
+    synthetic = {"feature_mismatch": sample(3.0)}
+    earlier = tmp_path / "rq34.json"
+    earlier.write_text(json.dumps({"rq3": {"feature_mismatch": {"sources": {"rcaeval_re2": {
+        "verdict": "similar", "agreeing": 3}}}}}), encoding="utf-8")
+    out = rq34.rq3_report(synthetic, {"rcaeval_re2": {"feature_mismatch": sample(3.0)}}, RULES,
+                          earlier=rq34.earlier_verdicts(earlier))
+    entry = out["feature_mismatch"]["sources"]["rcaeval_re2"]
+    assert entry["verdict"] == "similar" and entry["earlier"]["agreeing"] == 3
+    assert entry["samples"]["realAnomalyValues"] == 200 and entry["samples"]["realCases"] == 4
+    missing = rq34.rq3_report(synthetic, {"rcaeval_re2": {"feature_mismatch": sample(3.0)}}, RULES)
+    assert missing["feature_mismatch"]["sources"]["rcaeval_re2"]["verdict"] == "earlier_value_missing"

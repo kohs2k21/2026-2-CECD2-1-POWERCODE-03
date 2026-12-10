@@ -106,7 +106,10 @@ def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mappi
             for name, target in (("changed_rows.parquet", "rows_changed"), ("event_bins.parquet", "bins"),
                                  ("window.parquet", "window")):
                 if (folder / name).exists():
-                    parts[target].append(pd.read_parquet(folder / name))
+                    table = pd.read_parquet(folder / name)
+                    if target == "rows_changed":
+                        table["batch"] = batch_id  # the same uid can be changed in two batches (each its own copy)
+                    parts[target].append(table)
             if (folder / "removed_uids.npy").exists():
                 parts["removed"].append(np.load(folder / "removed_uids.npy"))
             for path in folder.glob("rows_*.parquet"):
@@ -223,6 +226,11 @@ def check_g2(data: CellData, base: dataset.Base, segment: str, rules: Mapping) -
                 low, high = (ref or {}).get("gapRange") or (np.nan, np.nan)
                 outside += int(not (low <= g <= high))
             counts["gapOutsideKeyRange"] = int(outside)
+    try:  # report-only value: a failure here never stops the validity result
+        following = following_gap_outside(changed, base, segment)
+    except Exception as error:  # noqa: BLE001
+        following = {"status": "계산 실패", "error": f"{type(error).__name__}: {str(error)[:200]}"}
+    report = {"followingRowsGapOutsideKeyRange": following}
     if len(data.bins):
         for column in ("arrivals", "completions"):
             values = data.bins[column].to_numpy(dtype="float64")
@@ -238,8 +246,56 @@ def check_g2(data: CellData, base: dataset.Base, segment: str, rules: Mapping) -
     share = discarded / consumed if consumed else None
     discard_ok = share is None or share <= rules["maxDiscardShare"]
     return {"pass": impossible <= rules["maxImpossibleRows"] and discard_ok, "impossible": counts,
-            "impossibleTotal": int(impossible), "vectorsConsumed": consumed, "vectorsDiscarded": discarded,
+            "impossibleTotal": int(impossible), "reportOnly": report,
+            "scope": "injected rows (predecessor gap only for rows whose START moved); reportOnly counts the rows that "
+                     "follow an injected row and whose own predecessor gap left the key's observed range (not blocking)", "vectorsConsumed": consumed, "vectorsDiscarded": discarded,
             "discardShare": share, "discardByReason": reasons, "discardApplies": consumed > 0}
+
+
+def following_gap_outside(changed: pd.DataFrame, base: dataset.Base, segment: str) -> int | None:
+    """Report-only G2 value (not blocking): rows the injection did not change whose predecessor gap
+    (`data.predecessor_detail`: the predecessor by depend process inside the transaction) moved because an injected row
+    before them changed its END, and now falls outside the key's observed normal range. Computed on the transactions
+    of the changed rows (clones are left out: their transaction id is synthetic and they have no successor). Batches
+    are separate copies of the clean data (the same uid can be changed in two of them): counted per batch, summed."""
+    if not len(changed) or "endTime" not in changed:
+        return None
+    if "batch" in changed and changed["batch"].nunique() > 1:
+        return int(sum(_following_gap_outside_one(part, base, segment) for _, part in changed.groupby("batch", sort=True)))
+    return _following_gap_outside_one(changed, base, segment)
+
+
+def _following_gap_outside_one(changed: pd.DataFrame, base: dataset.Base, segment: str) -> int:
+    from . import data
+
+    rows = base.segment_rows(segment).set_index("uid", drop=False)
+    uids = pd.to_numeric(changed["uid"], errors="coerce").dropna().astype(np.int64)
+    own = changed.assign(uid=pd.to_numeric(changed["uid"], errors="coerce"))
+    own = own[own["uid"].isin(rows.index)].drop_duplicates("uid", keep="last")
+    if not len(own):
+        return 0
+    tx = set(rows.loc[own["uid"].astype(np.int64), "transactionId"].dropna().astype("object"))
+    group = rows[rows["transactionId"].astype("object").isin(tx).to_numpy()]
+    if not len(group):
+        return 0
+    after = group.copy()
+    moved = own.set_index(own["uid"].astype(np.int64))
+    inside = after.index.isin(moved.index)
+    for column in ("startTime", "endTime"):
+        after.loc[inside, column] = pd.to_datetime(moved.loc[after.index[inside], column]).to_numpy()
+    before_gap, before_found, _ = data.predecessor_detail(group)
+    after_gap, after_found, _ = data.predecessor_detail(after)
+    untouched = ~after.index.isin(uids.to_numpy())
+    shifted = untouched & after_found.to_numpy(dtype=bool) & ~np.isclose(
+        np.nan_to_num(after_gap.to_numpy(dtype="float64"), nan=np.inf),
+        np.nan_to_num(before_gap.to_numpy(dtype="float64"), nan=np.inf))
+    outside = 0
+    for adapter, process, value in zip(after["adapter"].to_numpy()[shifted], after["process"].to_numpy()[shifted],
+                                       after_gap.to_numpy(dtype="float64")[shifted]):
+        ref = dataset.reference_for(base.row_reference(segment), adapter, process)
+        low, high = (ref or {}).get("gapRange") or (np.nan, np.nan)
+        outside += int(not (low <= value <= high))
+    return int(outside)
 
 
 # ---------------------------------------------------------------- G3
@@ -648,9 +704,24 @@ def check_g7(data: CellData, rules: Mapping, midnight_guard: int) -> dict:
 
 # ---------------------------------------------------------------- FM main cell
 
-def _pair_values(rows: pd.DataFrame, times: pd.DataFrame, reference: Mapping, pair: Sequence[str]) -> pd.DataFrame:
-    """Key-centred pair values per row (NaN where undefined)."""
+def signed_log1p(values) -> np.ndarray:
+    """sign(x) * ln(1 + |x|): the gap columns (ms) on a log scale like elapsed; a negative gap (rows overlapping their
+    predecessor) keeps its sign and order instead of being cut at 0 (protocol validity.FM.gapTransform)."""
+    values = np.asarray(values, dtype="float64")
+    return np.sign(values) * np.log1p(np.abs(values))
+
+
+GAP_COLUMNS = ("tx_start_offset_ms", "predecessor_gap_ms")
+
+
+def _pair_values(rows: pd.DataFrame, times: pd.DataFrame, reference: Mapping, pair: Sequence[str],
+                 gap_transform: str | None = None) -> pd.DataFrame:
+    """Key-centred pair values per row (NaN where undefined). `gap_transform` 'signed_log1p' puts the gap columns on
+    the log scale before centring (the offset is centred on the transformed key median offset)."""
     refs = injection._row_references(rows, reference)
+    log_gap = gap_transform == "signed_log1p"
+    if gap_transform not in (None, "none", "signed_log1p"):
+        raise ValueError(f"unknown_gap_transform:{gap_transform}")
     elapsed = rows["elapsed_ms"].to_numpy(dtype="float64") if "elapsed_ms" in rows else rows["elapsed"].to_numpy(dtype="float64")
     out = pd.DataFrame(index=rows.index)
     found = times["found"].astype(bool).to_numpy()
@@ -658,10 +729,12 @@ def _pair_values(rows: pd.DataFrame, times: pd.DataFrame, reference: Mapping, pa
         if name == "log_elapsed":
             out[name] = np.log(np.maximum(elapsed, 1.0)) - refs["logMedian"].to_numpy()
         elif name == "tx_start_offset_ms":
-            out[name] = np.where(times["tx_rows"].to_numpy() >= 2, times["tx_offset"].to_numpy(dtype="float64"), np.nan) \
-                - refs["offsetMedian"].to_numpy()
+            offset = np.where(times["tx_rows"].to_numpy() >= 2, times["tx_offset"].to_numpy(dtype="float64"), np.nan)
+            median = refs["offsetMedian"].to_numpy()
+            out[name] = signed_log1p(offset) - signed_log1p(median) if log_gap else offset - median
         elif name == "predecessor_gap_ms":
-            out[name] = np.where(found, times["gap"].to_numpy(dtype="float64"), np.nan)
+            gap = np.where(found, times["gap"].to_numpy(dtype="float64"), np.nan)
+            out[name] = signed_log1p(gap) if log_gap else gap
         elif name == "log_pred_elapsed_ratio":
             before = times["pred_elapsed"].to_numpy(dtype="float64")
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -733,8 +806,8 @@ def check_fm(data: CellData, base: dataset.Base, normal: Normal, rules: Mapping,
     results = {}
     for pair in [rules["pair"], *rules.get("otherPairs", [])]:
         name = "+".join(pair)
-        inj = _pair_values(changed, times, reference, pair)
-        nor = _pair_values(normal_rows, normal_times, reference, pair)
+        inj = _pair_values(changed, times, reference, pair, rules.get("gapTransform"))
+        nor = _pair_values(normal_rows, normal_times, reference, pair, rules.get("gapTransform"))
         inj_ok, nor_ok = inj.notna().all(axis=1).to_numpy(), nor.notna().all(axis=1).to_numpy()
         per_key, outside_all, floors, skipped = [], [], [], {}
         event_out = {}
@@ -777,14 +850,15 @@ def check_fm(data: CellData, base: dataset.Base, normal: Normal, rules: Mapping,
     passed, weaker = fm_pass(main["relationOutShare"], main["spearmanInjected"], main["spearmanNormal"], rules)
     # per column single-value AUC (both directions): caught through the relation or through one column
     column_auc = {}
-    inj = _pair_values(changed, times, reference, rules["pair"])
-    nor = _pair_values(normal_rows, normal_times, reference, rules["pair"])
+    inj = _pair_values(changed, times, reference, rules["pair"], rules.get("gapTransform"))
+    nor = _pair_values(normal_rows, normal_times, reference, rules["pair"], rules.get("gapTransform"))
     for column in rules["pair"]:
         column_auc[column] = single_value_auc(inj[column].dropna().to_numpy(), _sample(nor[column].dropna().to_numpy()))
     return {"applies": True, "pass": bool(passed), "pairs": results, "rankCorrelationWeaker": weaker,
             "columnAuc": column_auc, "rowsInjected": int(len(changed)),
             "elapsedChangedShare": float(elapsed_changed.mean()) if len(changed) else None,
             "rowsStartMoved": start_moved, "rowsNotFirstOfTransaction": not_first,
+            "gapTransform": rules.get("gapTransform") or "none",
             "normalRows": "later rows of transactions of >= 2 rows (the injected row set)"}
 
 

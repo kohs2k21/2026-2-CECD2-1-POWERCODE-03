@@ -127,6 +127,9 @@ def default_cells(protocol: Mapping, *, inputs: Sequence[str] = ("A", "B", "Bx")
     return cells
 
 
+CELL_ONLY_INPUTS = frozenset({"Bx"})  # row inputs used only by the cells that live in them (protocol rowInputs)
+
+
 def skipped_cells(inputs: Sequence[str] = ("A", "B", "Bx"), protocol: Mapping | None = None) -> dict[str, str]:
     """Design cells that are not built, with the reason (protocol injection.adbench.skippedCells; none in v9)."""
     return dict((protocol or _default_protocol())["injection"]["adbench"].get("skippedCells", {}))
@@ -773,6 +776,10 @@ class BuildContext:
     p02_fit: Mapping | None = None
     pools: dict = field(default_factory=dict)  # ADBench: one generator call per cell, sliced by batch
     settings: Mapping | None = None  # what the batches depend on (resume refuses a cache made with other settings)
+    # validity re-run (same attempt, same settings): every failed batch is tried again, also when the cell already holds
+    # minEventsPerCell events or the batch used maxBatchAttempts; finished and top-up batches are kept. The main
+    # evaluation cache keeps the default (results scored on it must not change under them).
+    retry_failed: bool = False
 
 
 def _gen_run(context: BuildContext, args: list[str]) -> subprocess.CompletedProcess:
@@ -902,7 +909,10 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
         raise RuntimeError("generation_env_python_required: Numalogic / ADBench dependency cells need --gen-python")
     midnight = int(injection.get("midnightGuardMinutes", 0))
     rows = base.segment_rows(segment)
-    readies = {cell: _ready_for(cell, ready, rows, base, segment, protocol) for cell in cells}
+    placement: dict = {}
+    readies = {cell: _ready_for(cell, ready, rows, base, segment, protocol, placement) for cell in cells}
+    if placement:
+        manifest["placement"] = placement
     plans = {cell: plan_batches(readies[cell], cell, seed=context.seed, ratio=injection["ratioOfScorableKeyMinutes"],
                                 per_cell=injection["minEventsPerCell"], guard=injection["guardMinutes"],
                                 midnight_guard=midnight) for cell in cells}
@@ -963,7 +973,8 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
             if entry is not None and entry.get("status") == "failed":
                 # a failed batch is not tried again once the cell already holds minEventsPerCell events (the cache, and
                 # every result scored on it, then stays as it is) or after maxBatchAttempts runs (final gap)
-                if _cell_events(manifest, cell) >= per_cell or entry.get("attempts", 1) >= attempts_max:
+                if not context.retry_failed and (_cell_events(manifest, cell) >= per_cell
+                                                 or entry.get("attempts", 1) >= attempts_max):
                     if batch >= len(plans[cell]) + top_ups:
                         break
                     continue
@@ -1017,10 +1028,44 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
     return manifest
 
 
+def fail_row_keys(base: dataset.Base, segment: str, protocol: Mapping, level: str) -> tuple[set, dict]:
+    """protocol injection.failRowPlacement: keys where the fail-rate step of the strength point can make >= the minimum
+    failed rows per minute (step = sigma steps x the key's fail-rate sigma of the size reference bins; times the key's
+    median completions per active minute of the placing segment; both before injection). Returns (keys, counts)."""
+    rule = protocol["injection"].get("failRowPlacement") or {}
+    minimum = float(rule.get("minExpectedFailRowsPerMinute", 0.0))
+    steps = difficulty.SIGMA_STEPS.get(level)
+    sized = base.bins["train"] if size_reference(protocol) == "training" else base.bins[segment]
+    placing = base.bins[segment]
+    active = placing[placing["completions"] > 0]
+    completions = active.groupby(["adapter", "process"])["completions"].median().to_dict()
+    keys, expected = set(), {}
+    for key, median in completions.items():
+        scale = numalogic_gen.reference_basis(sized, *key)["scales"].get("fail_rate")
+        if scale is None or steps is None:
+            continue
+        value = float(steps * scale.sigma * median)
+        expected[key] = value
+        if value >= minimum:
+            keys.add(key)
+    return keys, {"rule": "sigma steps x fail-rate sigma x median completions per active minute >= minimum",
+                  "minimum": minimum, "sigmaSteps": steps, "keysWithCompletions": len(completions),
+                  "keysQualifying": len(keys),
+                  "expectedFailRowsMedian": float(np.median(list(expected.values()))) if expected else None}
+
+
 def _ready_for(cell: Cell, ready: pd.DataFrame, rows: pd.DataFrame, base: dataset.Base, segment: str,
-               protocol: Mapping) -> pd.DataFrame:
+               protocol: Mapping, placement: dict | None = None) -> pd.DataFrame:
     """Ticks an event of the cell may be placed at: offset-space cells only on keys that have later rows of
-    multi-row transactions (`offset_eligible`) in the segment."""
+    multi-row transactions (`offset_eligible`) in the segment; fail-rate cells (protocol
+    injection.failRowPlacement) only on keys whose fail-rate step can make a failed row per minute."""
+    if cell.type in (protocol["injection"].get("failRowPlacement") or {}).get("types", []):
+        keys, info = fail_row_keys(base, segment, protocol, cell.level)
+        kept = ready[np.fromiter(((a, p) in keys for a, p in zip(ready["adapter"], ready["process"])), bool, len(ready))]
+        if placement is not None:
+            placement[cell.id] = {**info, "readyKeys": int(ready[["adapter", "process"]].drop_duplicates().shape[0]),
+                                  "readyKeysKept": int(kept[["adapter", "process"]].drop_duplicates().shape[0])}
+        return kept
     entry = cell_entry(cell, protocol) or {}
     if entry.get("space") not in OFFSET_SPACES:
         return ready
@@ -1248,9 +1293,20 @@ def _patch(context: BuildContext, realized: Realization) -> Patch:
                                             "windowPatchTicks": int(len(window)),
                                             "windowInjectedTicks": int(window["injected"].sum()) if len(window) else 0}
     overrides = dict(realized.overrides)
+    recompute_a = bool(context.protocol["injection"].get("adbench", {}).get("recomputeInputA", False))
     for kind in context.inputs:
         if (realized.events["input"].notna().any() and kind not in overrides):
-            continue  # ADBench vectors exist for one input only
+            if not (recompute_a and kind == "A"):
+                continue  # ADBench vectors exist for one input only
+            # protocol injection.adbench.recomputeInputA: input A rows recomputed from the changed rows (no vector
+            # override) so the operating configuration M-운영 can score the ADBench cells too (입력 A로 다시 계산)
+            local = Realization(realized.events, realized.rows, realized.removed, {})
+            table, gone, detail = row_patch(base, segment, local, kind, indirect, full, clean_uids)
+            row_tables[kind], row_removed[kind] = table, gone
+            info[f"rows{kind}"] = {**detail, "recomputedFromChangedRows": True}
+            continue
+        if kind in CELL_ONLY_INPUTS and not (realized.events["input"].astype("object") == kind).any():
+            continue  # Bx is the Feature Mismatch main cell's input only: no Bx rows for other cells
         local = Realization(realized.events, realized.rows, realized.removed, {"_": overrides[kind]} if kind in overrides else {})
         table, gone, detail = row_patch(base, segment, local, kind, indirect, full, clean_uids)
         row_tables[kind], row_removed[kind] = table, gone
@@ -1259,7 +1315,10 @@ def _patch(context: BuildContext, realized: Realization) -> Patch:
 
 
 CHANGED_ROW_COLUMNS = ("uid", "adapter", "process", "startTime", "endTime", "elapsed_ms", "status", "start_bin",
-                       "end_bin", "event_id", "clone_of", "changed")
+                       "end_bin", "event_id", "clone_of", "changed",
+                       # the fixed-rule baselines judge the rows after injection (`fixed_rules`): the hard rules read the
+                       # counts, the transaction-failure rule and the p95 scope read the IDs
+                       "transactionId", "processHubId", "totalCount", "successCount", "errorCount")
 
 
 def _save(directory: Path, event_table: pd.DataFrame, patch: Patch, realized: Realization | None = None) -> None:
@@ -1295,6 +1354,15 @@ class Batch:
     window_removed: pd.DataFrame
     rows: dict[str, pd.DataFrame]
     rows_removed: dict[str, np.ndarray]
+    folder: Path | None = None  # the batch folder (changed_rows.parquet / removed_uids.npy: `fixed_rules`)
+
+    def changed_rows(self) -> tuple[pd.DataFrame, np.ndarray] | None:
+        """(rows the injection changed or added, removed uids), or None when the batch kept no row record."""
+        if self.folder is None or not (self.folder / "changed_rows.parquet").exists():
+            return None
+        removed = self.folder / "removed_uids.npy"
+        return (pd.read_parquet(self.folder / "changed_rows.parquet"),
+                np.load(removed) if removed.exists() else np.zeros(0, np.int64))
 
 
 def load_batches(directory: Path) -> list[Batch]:
@@ -1311,5 +1379,5 @@ def load_batches(directory: Path) -> list[Batch]:
             removed[kind] = np.load(folder / f"rows_{kind}_removed.npy")
         out.append(Batch(batch_id, entry["cell"], pd.read_parquet(folder / "events.parquet"),
                          pd.read_parquet(folder / "window.parquet"), np.load(folder / "sequences.npy"),
-                         pd.read_parquet(folder / "window_removed.parquet"), rows, removed))
+                         pd.read_parquet(folder / "window_removed.parquet"), rows, removed, folder))
     return out

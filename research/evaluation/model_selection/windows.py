@@ -376,14 +376,20 @@ def end_before_start_minute(frame: pd.DataFrame, *, non_normal_only: bool = True
     return int(((start != missing) & (end != missing) & (end < start)).sum())
 
 
-def failure_window_flag(frame: pd.DataFrame, ticks: pd.DataFrame, lookback: int = ta.DEFAULT_LOOKBACK_MINUTES) -> np.ndarray:
-    """True for (key, tick) whose window [t-W, t) touches at least one non-S row (N/F/P/Z/H): a row spans the smaller to
-    the larger of its START and END minutes (`row_minute_span`; START only when END is missing), because the server puts
-    arrivals at START and completions/failures/elapsed at END. Pass ALL rows before injection (including the previous
-    day, whose rows fall in the first W minutes' windows), not just the evaluation segment.
+def failure_window_flag(frame: pd.DataFrame, ticks: pd.DataFrame, lookback: int = ta.DEFAULT_LOOKBACK_MINUTES, *,
+                        reasons: tuple[str, ...] = ("status", "transaction")) -> np.ndarray:
+    """True for (key, tick) whose window [t-W, t) touches at least one real-failure row: a non-S row (N/F/P/Z/H,
+    reason `status`) or a row whose transaction the transaction-failure hard rule marks failed (column `tx_failed`,
+    reason `transaction`; absent column = none). A row spans the smaller to the larger of its START and END minutes
+    (`row_minute_span`; START only when END is missing), because the server puts arrivals at START and
+    completions/failures/elapsed at END. Pass ALL rows before injection (including the previous day, whose rows fall in
+    the first W minutes' windows), not just the evaluation segment — injected rows are never a real failure.
     Used as an exclusion mask in `metrics` (units that are neither clean normal nor an injected event)."""
     status = frame["status"].astype("object")
-    bad = frame[status.isin(NON_NORMAL_STATUSES).to_numpy()]
+    mask = status.isin(NON_NORMAL_STATUSES).to_numpy() if "status" in reasons else np.zeros(len(frame), dtype=bool)
+    if "transaction" in reasons and "tx_failed" in frame:
+        mask = mask | frame["tx_failed"].fillna(False).to_numpy(dtype=bool)
+    bad = frame[mask]
     out = np.zeros(len(ticks), dtype=bool)
     if not len(bad) or not len(ticks):
         return out

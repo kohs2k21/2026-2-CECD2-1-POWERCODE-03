@@ -150,6 +150,7 @@
 - ADBench 벡터 시드: 칸마다 (시드, 칸)으로 계획된 모든 묶음 몫을 한 번에 뽑고 묶음마다 자기 몫(고정 구간)을 읽음 — 이어 하기로 한 묶음만 다시 만들어도 같은 벡터. 보충 묶음·재시도(벡터 8·20·50배)는 (시드, 칸, 묶음)으로 뽑음
 - 건너뛴 칸: v9에는 없음(`skippedCells` 빈 표)
 - 사건 창 라벨: 사건과 겹치는 창은 값이 그대로여도 묶음 단위로 넣고 주입 라벨을 붙임
+- 창 FM 칸 배치(`injection.failRowPlacement`): 실패율 칸(`numalogic/feature_mismatch_window`)은 "한 걸음(σ 걸음 × 실패율 σ) × 그 키의 분당 완료 수 중앙값(놓는 구간, 주입 전)"이 0.5 이상인 키에만 놓음 — 완료가 적은 키에서는 실패율 변화가 실패 행 0건으로 반올림돼 사건이 모두 빠졌기 때문. 자격 있는 키 수는 manifest `placement`에. 그래도 30건이 안 되면 G3에서 실패로 남기고 크기를 키우거나 올림하지 않음. 실패율이 늘 0인 키: 실패율 σ가 바닥값(0.01)이라 분당 완료 수가 충분하면(예: 분당 60건) Numalogic이 실패율을 올려 실패 행이 생김(생성 환경 확인) — 완료가 적으면 위 규칙으로 놓이지 않음
 - 주장 표시(`claim`, `claim_reason`): 참고(`fixed_value_or_reference`·`public_generator_native`), 교차(`cross_check_custom`), 대체(`fallback_custom_pending`), 강도 참고 점(`strength_reference_point`), 지연형 중 중앙값 2배 미만(D11, `d11_below_2x`)은 주장에서 뺌. 결론에는 주장 칸 중 타당성 상태가 통과인 칸만 씀(아래 "합성 타당성 검사"). 구조상 행 틀이 못 보는 칸(0건 중단, 건수만 Spike)은 `structural`로 표시하고 RQ1·RQ2에서 뺌
 
 ## 합성 타당성 검사(`validity.py`, protocol `validity`)
@@ -160,16 +161,17 @@
 | 검사 | 재는 값 | 통과 기준 | 막는지 |
 |---|---|---|---|
 | G1 원인 맞춤 | 칸의 대응 항목·원인 카드 칸이 다 있는지(코드), 카드 내용 대조(사람, `cause_cards.csv`) | 빈 칸 없음 + reviewer 대조 | 막음 |
-| G2 있을 수 있는 값 | 끝 < 시작(음수 처리시간은 같은 행이라 합계에 한 번만), 주입이 만든 0ms 행, 키 관측 범위 밖 선행 간격, 분 칸 건수 음수·소수, 실패율 0~1 밖, ADBench 버림 비율(실패한 묶음·재뽑기 포함, 이유별 누적) | 있을 수 없는 행 0, 버림 ≤ 10% | 막음 |
+| G2 있을 수 있는 값 | 끝 < 시작(음수 처리시간은 같은 행이라 합계에 한 번만), 주입이 만든 0ms 행, 키 관측 범위 밖 선행 간격, 분 칸 건수 음수·소수, 실패율 0~1 밖, ADBench 버림 비율(실패한 묶음·재뽑기 포함, 이유별 누적). 보는 범위(`scope`): 주입한 행(바뀐·복제 행)과 그 분 칸만. 주입 행 다음 행의 선행 간격(바뀐 행 뒤 같은 거래 행)이 키 관측 범위 밖인 수는 보고만(`reportOnly.followingRowsGapOutsideKeyRange`, 막지 않음 — 간접 영향 행은 채점에서 빠짐; 묶음마다 따로 세어 더함 — 같은 행이 두 묶음에 있어도 됨; 계산이 실패하면 그 값만 "계산 실패"로 적고 타당성 파일은 그대로 냄) | 있을 수 없는 행 0, 버림 ≤ 10% | 막음 |
 | G3 생성 성공 | 칸·시드당 값이 바뀐 사건 수, 주입 0건 = 계획 수 − 남은 수(모든 성공 묶음, 보충 포함, 이유별) + 실패한 묶음의 계획 사건(`batch_failed`) + 주입 전 유입이 없던 Zero-Drop 사건 | ≥ 30, 0 | 막음 |
 | G4 강도 기록 | σ 거리·키 중앙값 배수(놓는 구간·학습 기준)·정상 분위 위치, 고정 규칙 미리보기(행: 처리시간 > 어댑터 학습 p99, 행 단위 / 창: 한 줄 규칙 3개, tick 단위)와 같은 키 깨끗한 단위의 바닥값 | — | 표시만 |
 | G5 위치 | 주입 값 ÷ 키 정상 중앙값 대 같은 키 정상: KS·Wasserstein(로그), 방향 맞춘 단일 값 AUC, 정상 p99.9 밖 비율 | (생성기, 유형, 변형, 입력) 강도 곡선에서 판정 점끼리만 비교: 앞 판정 점보다 AUC가 0.02(+1e-9) 넘게 줄면 그 곡선의 판정 점 전체 실패. 참고 점은 곡선에 기록만(막지 않음). 한 점 칸·FM 주 칸은 해당 없음 | 막음(줄지 않음만) |
 | G6 고객 사례 | Spike = `--burst` 몰림 날 표본(5분 유입 합; 합성도 사건 안 5분 합으로 맞춤), Zero-Drop = 자정 보호 구간(`midnightGuardMinutes`, 자정 뒤 30분) 유입(학습+튜닝), FM = S 아닌 행(F·P·Z) 처리시간(학습+튜닝), Drift = 없음. 양쪽 키 정상 중앙값 기준, `aggregate.rq3_compare`에서 배수를 뺀 3개 → n/3. 비교가 판단 못 함이면 관측 없음 | — | 표시만(사례 없으면 상태 "통과·관측 근거 없음") |
 | G7 유형별 | Spike: 사건별 실현 ÷ 목표 유입(중앙값 0.75~1.25, 90% 이상이 0.5 이상). Zero-Drop: 주입 전 유입이 있던 분 중 0이 된 비율 ≥ 0.9(`zero_drop_global`만; 전체 분 0건 비율도 기록), 자정 30분 겹침 0. Drift: 시각-처리시간 순위 상관 사건 중앙값 ≥ 0.8, 끝 6분 실현 ÷ 목표 0.75~1.25(끝 6분은 설계에 없던 숫자, 아래 한계 19) | 왼쪽 | 막음(창 주·대체 칸) |
-| FM 주 칸 | 같은 키 정상 (로그 처리시간, 거래 시작 간격) 쌍 절반으로 2차원 KDE, 밀도 하위 5% 밖 = 관계 밖. 다른 절반이 바닥값. 정상·키 기준값은 주입 행과 같은 행 집합(2행 이상 거래의 첫 행이 아닌 행). 분모 = 모든 주입 행(KDE를 못 맞춘 키·정상 행이 모자란 키의 행은 "관계 안 깨짐"으로 셈). 처리시간이 실제로 바뀐 행 비율(1ms 이상, `elapsedChangedShare`), START가 움직인 행 수(`rowsStartMoved`, 0이어야 함), 첫 행이 아닌 주입 행 수(`rowsNotFirstOfTransaction`), 순위 상관 절댓값 비교, 열별 단일 값 AUC, 다른 쌍(선행 간격·선행 처리시간 비)도 보고 | 관계 밖 비율 ≥ 15%이고 순위 상관이 정상보다 약함 | 막음 |
+| FM 주 칸 | 같은 키 정상 (로그 처리시간, 거래 시작 간격) 쌍(간격 열은 `signed_log1p` = 부호 × log(1 + |값|)으로 바꾼 뒤 KDE — 음수 간격도 부호를 지킨 채 같은 눈금, `validity.FM.gapTransform`) 절반으로 2차원 KDE, 밀도 하위 5% 밖 = 관계 밖. 다른 절반이 바닥값. 정상·키 기준값은 주입 행과 같은 행 집합(2행 이상 거래의 첫 행이 아닌 행). 분모 = 모든 주입 행(KDE를 못 맞춘 키·정상 행이 모자란 키의 행은 "관계 안 깨짐"으로 셈). 처리시간이 실제로 바뀐 행 비율(1ms 이상, `elapsedChangedShare`), START가 움직인 행 수(`rowsStartMoved`, 0이어야 함), 첫 행이 아닌 주입 행 수(`rowsNotFirstOfTransaction`), 순위 상관 절댓값 비교, 열별 단일 값 AUC, 다른 쌍(선행 간격·선행 처리시간 비)도 보고 | 관계 밖 비율 ≥ 15%이고 순위 상관이 정상보다 약함 | 막음 |
 
 - 칸 상태: `pass`(막는 검사 모두 통과, 사례 있음) | `pass_no_observation`(통과, 그 칸 값과 같은 종류의 고객 사례 없음 또는 비교 판단 못 함) | `validity_failed`(막는 검사 하나라도 실패 — 남은 재시도 기록) | `reference_cell`(교차·참고·대체 칸, 또는 평가 구간 재확인 실패). 평가 구간 결과는 `recheck_pass` | `reference_cell`(교차·참고·대체 칸은 늘 `reference_cell`)
 - `--attempt` 범위(1~3)는 주입을 만들기 전에 확인함
+- 같은 시도·같은 설정으로 다시 돌리면 예외로 실패한 묶음만 다시 만듦(`retry_failed`: 칸이 이미 찼거나 묶음 시도 상한에 닿았어도 실패한 묶음은 다시 시도). 설정(protocol 해시·분할·자료·칸 목록 등)이 바뀌었으면 같은 시도 폴더를 쓰지 않고 멈춤(`injection_cache_settings_differ`, 종료 코드 2) — 설정을 고쳤으면 `--attempt`를 올림
 - 서버 실행(사용자 승인 뒤, 1단계): `python -m research.evaluation.model_selection.run_eval --bundle validity --plan main --process <PROCESS.csv> --splits <splits.json> --gen-python <생성 환경 python> [--seeds 11] [--attempt 1] [--burst <burst.npz>]` → 같은 명령에 `--segment eval`로 평가 구간 재확인. 칸 역할 기본 = 주·보조·대체(`--roles`로 바꿈), 입력은 B·Bx만 만듦. 주입 캐시 `cache/validity/<안>/a<시도>/s<시드>/<구간>/`
 
 ### 타당성 결과 파일(`runs/validity/<안>/<구간>/s<시드>/a<시도>/`, B 작업이 읽는 형식)
@@ -177,13 +179,71 @@
 - `validity.json`: `version`(validity-v1), `plan`, `segment`, `seed`, `attempt`, `protocolVersion`, **`adbenchEquivalence`**(protocol `injection.adbench.equivalence` — 지금은 `status: unverified`, ADBench 칸 결론에 "원본과 동등성 미확인"을 함께 적음), `fallbackSwitches` = {`zero_drop`: {`active`, `points`(G7 실패한 주 칸 점), `mainFailedG7`[칸 id], `fallbackCells`[쓰게 된 대체 칸 id]}}, `thresholds`(protocol `validity` 전체), `cells` = {칸 id: {`status`, `blockingFailed`[검사 이름], `role`, `userType`, `generator`, `type`, `point`, `pointKind`, `input`, `variant`, `modification`, `causeCard`, `causeFit`, `attempt`, `retriesLeft`, `events`, 대체 칸만 `statusIfUsed`(주 칸으로 쓸 때의 상태)·`fallbackActive`, `checks` = {`G1`…`G7`, `FM`: 값과 `pass`(true·false·null = 해당 없음)}}}, `strengthCurve`[행], `causeCards`[행], `nonNormalRows`(구간·상태별 건수), `build`(주입 시간·칸 상태), `settings`
 - `cells.csv`: 칸마다 한 줄 — `cell, status, role, userType, generator, type, point, pointKind, input, modification, causeFit, statusIfUsed, fallbackActive, events, attempt, retriesLeft, blockingFailed, G1, G2_impossible, G2_discardShare, G2, G3, G3_nothingInjected, G4_preview, G4_floor, G5_auc, G5_outside, G5, G6_overlap, G7, G7_value, FM, FM_relationOut, FM_elapsedChanged, batchesFailed`
 - `strength_curve.csv`: (생성기, 유형, 변형, 입력) × 강도 점 — 규칙 글, σ 거리·배수(놓는 구간·학습)의 중앙값, 정상 분위, 미리보기·바닥값·단위, AUC, 정상 밖 비율, 상태
-- `cause_cards.csv`: 칸(생성기, 유형, 변형, 입력)마다 대응 항목, `causeFit`, 원인 카드(`card_fault`·`card_value`·`card_direction`·`card_duration`·`card_size`)
+- `cause_cards.csv`: 칸(생성기, 유형, 변형, 입력)마다 대응 항목, `causeFit`, 원인 카드(`card_fault`·`card_value`·`card_direction`·`card_duration`·`card_size`·`card_reading`)
 - B 작업에서 쓰는 법:
   - 튜닝·평가 파일은 칸 id(`cells`의 키, 사건 표 `cell` 열과 같음)로 잇는다. 결론 칸 = 사건 표 `claim`이 참(참고 점·교차·참고·대체 칸은 `claim` 거짓 — 참고 점 칸은 상태가 `pass`여도 `claim`으로 거름)이고, 튜닝 상태가 `pass`·`pass_no_observation`이며, 평가 상태가 `recheck_pass`인 칸. 평가가 `reference_cell`이면 참고 칸으로 내림
   - Zero-Drop 대체 전환은 **튜닝 파일만 읽는다**: 튜닝 `fallbackSwitches.zero_drop.active`면 `fallbackCells`의 대체 칸을 그 점의 주장 칸으로(튜닝 상태는 `statusIfUsed`), 결과에 "자체" 표시. **평가 파일에서는 그 대체 칸의 상태(`statusIfUsed` = 자기 G2·G3·G7 재확인)만 읽는다** — 평가 파일은 전환을 정하지도 옮겨 적지도 않음(`fallbackSwitches.zero_drop.decidedIn = tune`, `fallbackActive` 없음). 평가 값이 결론 칸을 고르지 않게 하려는 것
   - 시도가 여럿이면 가장 큰 `a<시도>` 폴더가 최종. 재시도는 모든 칸을 새 캐시(`cache/validity/<안>/a<시도>/…`)에 다시 만든다(실패 칸만 고르지 않음)
   - `settings.protocolSha256`이 ML 실행 결과의 `runSettings.protocolSha256`과 같아야 같은 protocol로 만든 주입임
   - 칸의 `causeFit`이 `weak`이면 결론 문장에 함께 적음
+
+## 재설계 B: 고정 규칙 기준선·제외·자정·결론 칸·강도 곡선
+
+### 고정 규칙 기준선(`fixed_rules.py`, protocol `fixedRuleBaselines`) — 후보가 아니라 비교 열
+
+- **하드 규칙 5개**(켜진 것: 처리 상태, 음수 처리시간, 성공인데 오류 건수, 건수 보존, 거래 실패; 등록 안 된 인터페이스는 꺼짐): 판정은 서버 함수를 그대로 부름(`detector.hard_rules.evaluate_*`, 거래 실패는 `detector.relation_graph.pick_transaction_row`로 거래마다 실행 행을 고른 뒤 `evaluate_transaction_failed`). 같은 입력은 한 번만 부르고 결과를 나눠 씀(행마다 부른 결과와 같음 — 시험)
+- 거래 실패 입력 = TRANSACTION 표의 응답 코드 열(글자 그대로 읽음, `RESPONSE_MESSAGE`는 읽지 않음). 결과에는 거래마다 참·거짓만 남기고 코드 값은 결과·로그 어디에도 내지 않음(시험). 성공 코드 목록 = 서버 기본값 `detector.hard_rules.TRANSACTION_FAILED_SUCCESS_CODES`(결과 `successCodes`에 출처 이름만). 파일 한 행 = 실행 하나(실행 id 열이 없어 빠진 실행 id 0개)
+- **규칙 추천 p95 고정 규칙**: 제품의 추천 함수(`recommend()`)는 부르지 않고 그 안에서 쓰는 순수 함수만 씀 — `rule_v3_capture.split_avoiding_held`(학습 구간 행을 기준·현재로 나눔) → 키(PROCESS_ID, 어댑터)마다 `field_value`·`p95` → `threshold_values.fixed_threshold`(제품 표시 자릿수) → 규칙(`처리시간 > p95`, 범위 = 그 키) → `soft_rules.in_scope`·`evaluate_soft_rule`로 행마다 판정. 기준 값 20개 미만·현재 값 없음·기준 값이 모두 같으면 그 키는 규칙 없음(이유별 수를 `p95.keysWithoutRule`에). 메모리: 서버의 첫 단계(`eligible`)가 S 행만 남기므로 S 행과 필요한 열만 넘기고, 나눈 뒤 바로 (범위, 처리시간)으로 줄임 — 모든 행을 넘긴 서버 경로와 같은 판정선(시험). 서버의 보류 창 규칙으로 빠진 행 수는 결과 `p95.heldWindowExcludedRows`(`heldWindowExclusion`에 자세히)
+- 경보 tick: 행의 END 분 + 1(END 없으면 START 분 + 1). 사건은 그 키의 [시작+1, 끝+W]에 경보가 있으면 잡음(그 사건의 주입 행이 같은 라벨 구간 안에서 울렸는지도 따로 `detectedByInjectedRow`). 강도 곡선 표의 고정 규칙 열 옆에 "주입 행으로 잡은 비율"(`*_byInjectedRow`)과 깨끗한 평가 구간의 비주입 경보 수(채점 날당·달력 날당)를 함께 실음. p95 규칙은 원리상 정상 행의 약 5%에서 울리므로 "잡음" 비율이 부풀려짐(표 `fixedRuleNote`)
+- **예산 밖**: 고정 규칙은 제품처럼 울리는 그대로라 하루 경보 예산을 맞추지 않음. 사건 재현율·비주입 경보 수/일을 "예산 밖" 열로 따로 싣고 모델 순위에 넣지 않음
+- 실행: `run_eval --bundle fixed-rules --plan main --process <PROCESS.csv> --transactions <TRANSACTION.csv> --splits <splits.json> --gen-python <생성 환경 python> [--seeds ...]` → `runs/fixed/<안>/s<시드>.json`(+ `.tune_events.parquet`·`.eval_events.parquet`). 주입 캐시는 모델 실행과 같은 것을 씀
+
+### 채점 제외·경보 수
+
+- **실제 실패 제외**(`scoring.exclusion`): S가 아닌 행이 걸친 창에 더해, 거래 실패 규칙에 걸린 거래의 행(STATUS가 S여도)도 실제 실패로 봄 — 그 행은 행 틀 채점에서 빠지고, 그 행이 걸친 창은 창 틀 채점에서 빠짐. 제외 표시는 주입 전 깨끗한 자료로 정하므로 **주입한 F 행은 계속 채점함**(시험). 수는 결과 `cleanUnits`·`excludedRowsByTransactionOnly`·`dataInfo.transactionFailure`(거래 실패만으로 빠진 tick 수 `ticksExcludedByTransactionOnly`)
+- 행·창 실행은 `--transactions`가 있어야 함(빠른 확인만 `--allow-no-transactions`). 거래 파일을 줬는데 읽은 거래가 0건이거나, 표본으로 뽑은 거래 id(최대 20,000개)가 PROCESS 거래 id와 하나도 겹치지 않으면 멈춤(종료 코드 2, `transactions_empty`·`transactions_do_not_match_process`)
+- **채점 날 수**(`scoring.alertsPerDay.scoredDays`) = 그 구간에서 실제로 채점한 벽시계 시간 ÷ 24시간 = 대상 키 중 하나라도 평가 가능한 tick이 있는 서로 다른 분 수 ÷ 1440. 키별로 빠진 tick(실제 실패)은 분모에서 빼지 않음(`Base.scored_days`)
+- 하루 경보 수: 채점 날당 값(`episodesPerScoredDay`, 주 값)과 달력 날당 값(`episodesPerDay`, 참고)을 함께 냄. `final.json`의 RQ 옆 경보 수·추천의 경보 상한·창 추천의 기준선 경보 비교는 채점 날당 값(달력 값은 옆에 참고)
+- 판정선 예산도 채점 날 기준: 튜닝 구간에서 허용하는 묶음 경보 수 = 하루 예산(24, 민감도 48) × 튜닝 구간 채점 날 수(결과 `thresholds.budgetDays`). 평가 구간 값은 예산·판정선에 들어가지 않음(시험)
+
+### 자정 보호 구간 세 값(`scoring.midnight`)
+
+- 창 틀 구성·예산마다 결과 `midnight`에 세 값: ① 지금 판정선 그대로, ② 같은 판정선에서 자정 뒤 `midnightGuardMinutes`(30분) 안 tick의 경보를 뺌(`guardDrop`), ③ **튜닝 구간** 깨끗한 단위에서 그 tick을 빼고 판정선을 다시 맞춘 뒤 그 tick을 빼고 채점(`guardRefit`, 창 틀 주 값). `episodes`는 평가 구간 수 그대로이고 튜닝 수는 `tuneEpisodes`에 따로. 평가 구간 값은 어느 판정선에도 쓰지 않음(시험: 평가 점수를 바꿔도 ③의 판정선이 같음)
+- 사건의 라벨 tick [시작+1, 끝+W] 중 보호 구간에 드는 tick(자정 전 W분 안에 끝나는 사건)은 ②·③에서 채점하지 않고 나머지 라벨 tick으로 판정. 사건은 보호 구간에 놓지 않으므로 늘 라벨 tick이 남음
+- 사건 표 열 `detected_guardDrop<예산>`·`detected_guardRefit<예산>`
+- **틀마다 주 판정선**(`rqRules.models.mainThreshold`): 행 틀 = `budget24`, 창 틀 = ③ `guardRefit24`. RQ1·RQ2·RQ5·추천·쉬운 시험·설정 고르기가 모두 이 판정선을 씀(모으기에서 `main<예산>` 열로 합침; ③ 값이 없는 옛 결과만 `budget`으로 대신하고 `final.json` `thresholds.sources`에 몇 개인지 적음). ①·②는 참고 열
+
+### 결론 칸 고르기(`aggregate.conclusion_cells`, `rqRules.conclusionCells`)
+
+- 결론 칸 = 사건 표 `claim` 참 + 튜닝 타당성 상태 `pass`·`pass_no_observation` + 평가 재확인 `recheck_pass`. 칸 id로 잇고, 시도가 여럿이면 가장 큰 `a<시도>`
+- Zero-Drop 대체 전환은 튜닝 파일의 `fallbackSwitches`에서만 읽고, 쓰게 된 대체 칸은 `statusIfUsed`(튜닝·평가)로 판단. 평가 파일의 전환 기록은 읽지 않음
+- 타당성 결과의 protocol 해시·분할 해시(`splitSha256`)·자료 해시(`dataSha256`)가 ML 결과와 다르면 오류로 멈춤. 튜닝·평가 타당성 시도 번호가 다르거나 키 수 제한이 다르면 경고(`validity.warnings`). 타당성 결과가 없으면 멈추고, `--allow-unverified-validity`를 주면 주장 칸을 "타당성 미확인"으로 표시해 냄 — 한쪽 파일만 있으면 그쪽에서 실패한 칸은 빼고 이유를 표시
+- 결론 칸이 아닌 칸(참고 점·교차·참고 칸, 타당성 실패 칸)은 따로 "참고 표"에
+- 표마다 `modification`·`modificationParts`·`causeFit`·ADBench 동등성(`unverified` → "원본과 동등성 미확인")·버림 비율·`batchesFailed`를 함께 실음. 있을 수 없는 행 수는 주입한 행에서 센 값. `causeFit: weak` 칸은 결론 문장에 "원인과 모양의 어울림 약함"
+
+### 강도 곡선 표와 판정 점(`aggregate.strength_table`, `rqRules.strengthPoints`)
+
+- (생성기, 유형, 변형, 입력)마다 강도 점별 한 줄: 한 줄 규칙, 키별 robust z, 하드 규칙(예산 밖), p95 규칙(예산 밖), M-운영(행 = 입력 A의 IF 나무 128·표본 512, 창 = trend-IF 같은 설정; ADBench 칸은 바뀐 행에서 입력 A를 다시 계산해 채점 — `injection.adbench.recomputeInputA`, 표기 "입력 A로 다시 계산", 값이 없으면 "값 없음(입력이 다름)". 다른 후보·M-대표는 자기 입력 칸만), M-대표(튜닝 사건으로 고른 모델·설정, 행 = 입력 B)의 사건 재현율과 `easyTest`(한 줄 규칙 재현율 0.9 이상)
+- RQ1은 유형마다 **쉬운 시험이 아닌 가장 낮은 강도 점**(결론 칸 중)에서 판정. 그런 점이 없으면 "판정 불가"(`no_non_easy_point`). 이 규칙은 결과를 보기 전에 protocol `rqRules.strengthPoints.multiPointRule`에 적어 둠
+- RQ2도 RQ1과 같은 판정 점(유형마다 결론 칸 중 쉬운 시험이 아닌 가장 낮은 점)에서. `sensitivityAllCells`는 결론 칸으로 좁히지 않은 민감도. 창 추천의 기준선 비교 규칙(`rqRules.recommendation.highBaseline`)도 결과 전에 고정
+- M-운영 열은 강도 곡선 표뿐 아니라 RQ1(유형마다)·RQ2·RQ5·추천 옆에도 실음(`operational`: 재현율·채점 날당 경보 수)
+- RQ1 Feature Mismatch 줄은 둘을 나란히: (가) 주 칸 ADBench Dependency(입력 Bx)의 행 틀 값과 "시계열 틀 채점 안 함(행 최대 20개만 바뀌는 칸)", (나) 보조 칸(Numalogic 창 칸)의 두 틀 비교, 표시 "보조 칸 기준". 이 칸은 STATUS F 행을 만들므로 하드 규칙(처리 상태)이 원리상 잡음. RQ1 FM 판정 문장은 보조 칸 기준이라고 적음
+- 주 칸 수정 표기: 생성은 공개 원형, 행에 옮기는 법(처리시간만 행에 옮김)은 구조 변경(`modificationParts`에 부분별로)
+
+### 외부 자료(재사용, 다시 돌리지 않음)
+
+- RQ3의 주 답은 합성 칸의 내부 타당성(G6·결론 칸)이고, 외부 자료 비교는 옆에 싣는 참고값("내부 기준 타당성 + 외부 참고", `rqRules.rq3.main`)
+- RQ4는 저장된 외부 결과 JSON을 여러 폴더에서 함께 읽어 다시 계산: `--bundle rq34 --external-dirs <폴더1> <폴더2>`(예: FlowBench를 돌린 폴더와 RE2를 돌린 폴더)
+- RCAEval RE2의 RQ3는 이전 판정을 이전 `rq34.json`에서 읽어(`--earlier-rq34 <이전 rq34.json>`; 없으면 `earlier_value_missing`) 그대로 두고, 새 합성 표본과는 요약 통계 3개(중앙값 배수, 정상 p95 넘는 비율, 값 하나 AUC)만 견줌. 양쪽 표본 수·사례 수를 `samples`에 적음
+- M-대표가 외부 실행 후보에 없으면 "외부 확인 없음"(`externalCheck`)
+
+### 서버 실행 순서(사용자 승인 뒤)
+
+1. 타당성: `run_eval --bundle validity --plan main --process <PROCESS.csv> --splits <splits.json> --gen-python <생성 환경 python> --seeds 11 --attempt 1 --burst <customer_burst.npz>` → 같은 명령 `--segment eval`
+2. 타당성 보고: `runs/validity/<안>/<구간>/s11/a<시도>/cells.csv`·`strength_curve.csv`·`cause_cards.csv` 확인(사람, G1 카드 대조)
+3. ML: `run_eval --bundle row --inject-only --transactions <TRANSACTION.csv> ...` → `--bundle row --transactions <TRANSACTION.csv> ...` → `--bundle window --transactions <TRANSACTION.csv> ...` → `--bundle fixed-rules --transactions <TRANSACTION.csv> ...` (→ 필요하면 `speed-row`·`speed-window`)
+4. 모으기: `run_eval --bundle aggregate --plan main --runs <runs> [--validity <타당성 runs>]` → `runs/report/<안>/final.json`
+5. 외부: `run_eval --bundle rq34 --plan main --cache <cache> --process <PROCESS.csv> --splits <splits.json> --flowbench <폴더> --re2 <폴더> --earlier-rq34 <이전 rq34.json> --external-dirs <외부 결과 폴더들> [--burst ...]`
 
 ## 모델(`models.py`)
 
@@ -275,7 +335,7 @@
 15. 합성 타당성 통과는 "고객 자료 제약 안에서 그럴듯하다"까지임. 원인 카드는 사람이 대조하고, 고객 사례는 어느 것도 확인된 장애가 아님. G6 Spike는 사례(몰림 날 표본의 5분 유입 합)와 합성(사건 안 5분 유입 합)을 같은 5분 단위로 견줌. 다만 사례는 몰림 날 하루의 표본이라 키·날짜 폭이 합성과 다름
 16. Gradual Drift 주 칸은 Numalogic의 추세 계산을 구간 안에만 쓴 구조 변경(공개 이상 생성기 원형 아님). Zero-Drop 주 칸(global −)이 0에 닿는지는 실행 전 모름. 유입이 거의 일정한 키(σ ≈ 0)에서는 Numalogic이 아무것도 바꾸지 못해 사건이 0건이 됨(G3가 막음) — 튜닝 G7을 못 넘은 점은 대체 칸(완전 중단)을 "자체" 표시로 씀(전환 규칙, 튜닝 결과에서만 정함)
 17. ADBench 이식본과 원본 파일의 동등성은 확인하지 않음(받지 않음). 입력 Bx의 거래 시작 간격은 PROCESS 행 기준이라, 측정 때 쓴 TRANSACTION 표 시작과 값이 다름
-18. 모으기(`aggregate.py`·`rqRules`)는 아직 v8 칸 이름을 씀(예: `rqRules.rq5.rowTypes`의 `adbench_local`·`adbench_global`·`adbench_cluster`). v9 칸(역할·타당성 상태)에 맞춘 모으기는 따로 고침 — 그 전에는 v9 결과로 RQ 답을 내지 않음
+18. 모으기(`aggregate.py`·`rqRules`)는 v9 칸 이름으로 바꿈(RQ1 특징 불일치 = Numalogic `feature_mismatch_window` 보조 칸 — 두 틀이 함께 채점하는 칸; RQ5 행 = 입력 B ADBench 세 설계 유형). ADBench Bx 주 칸(dependency)은 행 틀만 채점하므로 강도 곡선 표에만 나옴. 최종 보고는 `--bundle aggregate`(아래 절)로만 냄
 19. G7 Drift의 "끝 6분"(`endMinutes`)은 설계에 없던 숫자(한 분이 끝 값을 정하지 않게 builder가 넣음) — 설계와 다른 점. Zero-Drop의 G5는 강도 축이 세기가 아니라 길이(3·10·30분)라, 긴 중단이 분 단위로 정상에서 더 멀지 않을 수 있어 거짓 실패가 날 수 있음(설계대로 둠)
 20. FM 주 칸은 2행 이상 거래의 첫 행이 아닌 행에만 넣으므로, 그런 행이 드문 키·구간에서는 사건이 빠져 G3가 실패할 수 있음. 또 Dependency 벡터 중 처리시간만 행에 옮기고 간격은 원래 값을 두므로(원문과 다른 점), 관계가 깨지는 것은 "처리시간이 그 행의 간격과 따로 뽑힘" 하나뿐 — 깨진 정도는 FM 검사(관계 밖 비율·순위 상관)로만 확인
 21. 예외로 실패한 묶음의 계획 사건은 G3 "주입 0건"에 `batch_failed`로 들어감(`cells.csv` `batchesFailed`). 실패한 묶음이 있으면 그 칸은 G3로 막힘

@@ -348,9 +348,14 @@ def run_set(xs: ExternalSet, adapters: Sequence[models.ModelAdapter], seeds: Seq
     return counts
 
 
-def load_results(root: Path, dataset: str, frame: str, train_scope: str | None = None) -> pd.DataFrame:
+def load_results(root, dataset: str, frame: str, train_scope: str | None = None) -> pd.DataFrame:
     """One row per finished external configuration (all groups; one training scope or both): ids, `trainScope`,
-    PR-AUC and the values at the scope's main threshold."""
+    PR-AUC and the values at the scope's main threshold. `root` = one external result folder or several (saved results
+    of earlier runs, e.g. FlowBench in one folder and RCAEval RE2 in another, read again without re-running)."""
+    if isinstance(root, (list, tuple)):
+        parts = [load_results(item, dataset, frame, train_scope) for item in root]
+        parts = [part for part in parts if len(part)]
+        return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     records = []
     for path in sorted(Path(root).glob(f"{dataset}/{frame}/{train_scope or '*'}/*/*.json")):
         if path.name.endswith(".failed.json"):

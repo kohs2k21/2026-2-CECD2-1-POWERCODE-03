@@ -110,6 +110,12 @@ class Base:
                 "keysWithoutRows": key(no_rows & ~low), "ticksWithoutRows": int((no_rows & ~low).sum())}
         return self._cache[("evaluable", segment)]
 
+    def scored_days(self, segment: str) -> float:
+        """Real scored time of a segment in days: distinct minutes with at least one evaluable tick (target keys, ready)
+        / 1440. The calendar value is `days` (a segment day with data on part of the day counts as 1 there)."""
+        ticks = self.evaluable_ticks(segment)
+        return float(ticks["tick"].nunique()) / 1440.0 if len(ticks) else 0.0
+
     def evaluable_info(self, segment: str) -> dict:
         self.evaluable_ticks(segment)
         return dict(self._cache[("evaluableInfo", segment)])
@@ -217,7 +223,7 @@ def scale_for(scales: Mapping, adapter: str, process: str) -> difficulty.Scale |
 
 def row_reference(rows: pd.DataFrame, times: pd.DataFrame) -> dict:
     """See `Base.row_reference`. Returns {"key": {(adapter, process): entry}, "adapter": {adapter: entry}}; an entry
-    holds logMedian, median, offsetMedian, gapRange, offsetRange, n."""
+    holds logMedian, median, offsetMedian, gapRange, n."""
     keep = (rows["status"] == "S").to_numpy() & rows["elapsed_ms"].notna().to_numpy() & (rows["elapsed_ms"] >= 0).to_numpy()
     table = pd.DataFrame({"adapter": rows["adapter"].to_numpy(), "process": rows["process"].to_numpy(),
                           "elapsed": rows["elapsed_ms"].to_numpy(dtype="float64"),
@@ -233,7 +239,6 @@ def row_reference(rows: pd.DataFrame, times: pd.DataFrame) -> dict:
             out[key] = {"logMedian": float(group["log"].median()), "median": float(group["elapsed"].median()),
                         "offsetMedian": float(offset.median()) if len(offset) else 0.0,
                         "gapRange": (float(gap.min()), float(gap.max())) if len(gap) else None,
-                        "offsetRange": (float(offset.min()), float(offset.max())) if len(offset) else None,
                         "n": int(len(group))}
         return out
 
@@ -250,16 +255,24 @@ def reference_for(reference: Mapping, adapter: str, process: str, min_rows: int 
 
 
 def load(process_csv, split: Mapping[str, Sequence[str]], plan: str, *, lookback: int = 30, inputs: Sequence[str] = ("A", "B"),
-         keys: Sequence[tuple[str, str]] | None = None, frame: pd.DataFrame | None = None) -> Base:
+         keys: Sequence[tuple[str, str]] | None = None, frame: pd.DataFrame | None = None,
+         tx_failed: set | None = None) -> Base:
     """Build the clean base. `keys` (optional) keeps only those (adapter, process) keys — for quick checks and timing.
-    `frame` (optional) = an already read PROCESS frame (tests)."""
+    `frame` (optional) = an already read PROCESS frame (tests). `tx_failed` = transaction IDs the transaction-failure
+    hard rule marks failed (`fixed_rules.transaction_failures`): their rows are real failures like non-S rows (row
+    column `tx_failed`; the windows they touch and the rows themselves leave scoring). None = not given (recorded)."""
     started = time.perf_counter()
     timing = {}
     split = data.validate_split(split)
     context = context_days(split)
+    own = frame is None
     if frame is None:
         frame = data.read_process(process_csv, days=split["train"] + split["tune"] + split["eval"] + context)
     timing["read"] = round(time.perf_counter() - started, 1)
+    if tx_failed is not None:
+        from . import fixed_rules
+
+        frame = fixed_rules.mark_transaction_failed(frame if own else frame.copy(), tx_failed)
     segment = data.assign_segments(frame, split).astype("object")
     segment[frame["day"].isin(context).to_numpy()] = "context"
     if keys is not None:
@@ -275,9 +288,14 @@ def load(process_csv, split: Mapping[str, Sequence[str]], plan: str, *, lookback
     ranges = {name: windows.day_bin_range(split[name]) for name in SCORED_SEGMENTS}
     reference = windows.fit_reference(agg, coverage, ranges["train"], lookback)
     ticks = {}
+    exclusion = {}
     for name in SCORED_SEGMENTS:
         table = windows.segment_ticks(agg, coverage, reference, ranges[name])
         table["excluded"] = windows.failure_window_flag(frame, table, lookback) if name != "train" else False
+        if name != "train":
+            by_status = windows.failure_window_flag(frame, table, lookback, reasons=("status",))
+            exclusion[name] = {"ticksExcluded": int(table["excluded"].sum()),
+                               "ticksExcludedByTransactionOnly": int((table["excluded"].to_numpy() & ~by_status).sum())}
         ticks[name] = table
     timing["ticks"] = round(time.perf_counter() - started, 1)
     bins = {name: windows.bin_table(windows.aggregate_fast(frame[(segment == name).to_numpy()])) for name in SCORED_SEGMENTS}
@@ -300,5 +318,11 @@ def load(process_csv, split: Mapping[str, Sequence[str]], plan: str, *, lookback
                                "excludedReady": int((t["not_ready"].isna() & t["excluded"]).sum())} for n, t in ticks.items()},
                  "rowUnits": {f"{n}/{k}": int(len(m)) for (n, k), (m, _) in base.row_units.items()},
                  "endBeforeStartNonNormal": windows.end_before_start_minute(frame),
+                 "transactionFailure": {"given": tx_failed is not None,
+                                        "rows": int(prepared["tx_failed"].sum()) if "tx_failed" in prepared else 0,
+                                        "sRows": int((prepared["tx_failed"].to_numpy(dtype=bool)
+                                                      & (prepared["status"] == "S").to_numpy()).sum())
+                                        if "tx_failed" in prepared else 0,
+                                        "windowTicks": exclusion},
                  "evaluable": {n: base.evaluable_info(n) for n in ("tune", "eval")}}
     return base

@@ -157,8 +157,10 @@ def run_external(*, runs: Path, flowbench_dir: Path | None = None, iot_dir: Path
 def rq34_report(*, runs: Path, plan: str, cache: Path | None, flowbench_dir: Path | None = None,
                 iot_dir: Path | None = None, iot_splits: Path | None = None, burst: Path | None = None,
                 seeds: Sequence[int] | None = None, process: Path | None = None, splits: Path | None = None,
-                clean_frame=None, re2_dir: Path | None = None) -> dict:
-    """`re2_dir` = RCAEval RE2 folder: a reference RQ3 Feature Mismatch source (never decides).
+                clean_frame=None, re2_dir: Path | None = None, external_dirs: Sequence[Path] | None = None,
+                earlier_rq34: Path | None = None) -> dict:
+    """`re2_dir` = RCAEval RE2 folder: a reference RQ3 Feature Mismatch source (never decides); its earlier verdict
+    is read from `earlier_rq34` (the earlier rq34.json).
     `process` + `splits` (the main evaluation's PROCESS file and split file, read the way `run_eval` reads them) give
     the clean normal rows of the RQ3 Feature Mismatch synthetic sample; without them that sample has no normal side
     (cannot judge). `clean_frame` = an already read PROCESS frame (tests)."""
@@ -166,7 +168,9 @@ def rq34_report(*, runs: Path, plan: str, cache: Path | None, flowbench_dir: Pat
     rules = protocol["rqRules"]
     xp = common.load_external_protocol()
     results = aggregate.load_plan(runs, plan)
-    rq4 = rq34.rq4_report(results, Path(runs) / "external", rules)
+    # saved external results are reused (never run again); several folders can be read together
+    root = [Path(d) for d in external_dirs] if external_dirs else Path(runs) / "external"
+    rq4 = rq34.rq4_report(results, root, rules)
     clean_rows = None
     if (process is not None or clean_frame is not None) and splits is not None:
         split = json.loads(Path(splits).read_text(encoding="utf-8"))["plans"][plan]
@@ -185,8 +189,13 @@ def rq34_report(*, runs: Path, plan: str, cache: Path | None, flowbench_dir: Pat
     if customer:
         reals["customer_burst"] = customer
     not_run = [] if iot_dir is not None else ["iot_sfc"]
-    return {"plan": plan, "rq3": rq34.rq3_report(synthetic, reals, rules, not_run=not_run), "rq4": rq4,
-            "detectionPattern": rq34.detection_pattern(results, Path(runs) / "external", rules),
+    return {"plan": plan, "rq3": rq34.rq3_report(synthetic, reals, rules, not_run=not_run,
+                                                          earlier=rq34.earlier_verdicts(earlier_rq34)), "rq4": rq4,
+            "detectionPattern": rq34.detection_pattern(results, root, rules),
+            "externalCheck": rq34.external_check(results, root, rules),
+            "rq3Role": "reference: the main RQ3 answer is the internal validity of the synthetic cells (validity G6); "
+                       "external data is shown next to it",
+            "externalFolders": [str(Path(r).name) for r in (root if isinstance(root, list) else [root])],
             "realSources": sorted(reals), "notRunThisTime": {name: IOT_NOT_RUN for name in not_run},
             "metricNote": METRIC_NOTE,
             "limits": ["RQ3: statistics only — a similar shape does not show the causes are the same",

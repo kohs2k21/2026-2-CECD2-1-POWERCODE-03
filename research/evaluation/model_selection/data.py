@@ -90,6 +90,22 @@ def read_transaction(path: str | Path, *, days: Iterable[str] | None = None) -> 
     return read_csv(path, TRANSACTION_SOURCE_COLUMNS, days=days)
 
 
+# the transaction-failure hard rule's input (`fixed_rules`): the response code is read as the raw text (no trim, no
+# null words), the way the server receives it. Its values never leave memory: only the rule's true / false result is kept.
+TRANSACTION_RULE_COLUMNS = ("TRANSACTION_ID", "STATUS", "RETRY_COUNT", "START_TIME", "RESPONSE_CODE")
+
+
+def read_transaction_rule_input(path: str | Path, *, days: Iterable[str] | None = None) -> pd.DataFrame:
+    """TRANSACTION rows for the transaction-failure rule: transactionId, status (raw text), retryCount, startTime and
+    RESPONSE_CODE (raw text). RESPONSE_MESSAGE stays forbidden (`read_csv`)."""
+    frame = read_csv(path, TRANSACTION_RULE_COLUMNS, days=days)
+    if "RESPONSE_CODE" not in frame:  # an alias of the response code column: keep one fixed name
+        named = [c for c in frame.columns if c.lower().replace("_", "") == "responsecode"]
+        frame = frame.rename(columns={named[0]: "RESPONSE_CODE"}) if named else frame
+    frame["status"] = frame["status"].astype("object")
+    return frame
+
+
 # ---------- splits ----------
 
 def validate_split(split: Mapping[str, Sequence[str]]) -> dict[str, list[str]]:

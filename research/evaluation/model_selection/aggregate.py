@@ -1626,7 +1626,9 @@ def strength_table(results: dict, cells: pd.DataFrame, fixed: pd.DataFrame, rule
     table["eventsRead"] = np.where(table["cell"].isin(not_conclusion), "all events (not a conclusion cell)",
                                    "claim events")
     easy = _easy_set(results, rules, cells_in=list(table["cell"]))  # the one easy-test computation
-    table["easy"] = table["cell"].isin(easy)
+    # easy is judged on claim events; the rows of non-conclusion cells show every event, so their easy stays empty
+    table["easy"] = pd.Series(np.where(table["cell"].isin(not_conclusion), None, table["cell"].isin(easy)),
+                              index=table.index, dtype="object")
     parts = table["cell"].str.split("/")
     table["generator"], table["type"] = parts.str[0], parts.str[1]
     table["variantInput"] = parts.str[3:].str.join("/")
@@ -1650,10 +1652,11 @@ def judged_points(table: pd.DataFrame, rules: Mapping) -> dict:
         matches = np.array([(g, injection.DESIGN_TYPES.get(t, t)) in wanted
                             for g, t in zip(table["generator"], table["type"])], dtype=bool)
         mine = table[matches & table["conclusion"].astype(bool).to_numpy()]
-        points = mine[~mine["easy"].astype(bool)].sort_values("rank")
+        easy_flag = mine["easy"].eq(True)
+        points = mine[~easy_flag].sort_values("rank")
         judged = points.iloc[0]["rank"] if len(points) else None
         out[design] = {"nonEasyPoints": points.drop(columns=["mRepresentative"], errors="ignore").to_dict("records"),
-                       "easyPoints": sorted(mine.loc[mine["easy"].astype(bool), "cell"]),
+                       "easyPoints": sorted(mine.loc[easy_flag, "cell"]),
                        "judgedPoint": points.iloc[0]["cell"].split("/")[2] if len(points) else None,
                        "judgedCells": sorted(points.loc[points["rank"] == judged, "cell"]) if len(points) else []}
     return out
@@ -1691,7 +1694,7 @@ def _rq1_with_operational(rq: dict, results: dict, rules: Mapping, points: Mappi
         entry["auxCellNote"] = ("보조 칸(Numalogic 창 칸) — 두 틀 비교. 이 칸은 STATUS F 행을 만들어 하드룰(처리 상태)이 "
                                 "원리상 잡는다")
         entry["mainCell"] = {
-            "rows": main[[c for c in ("cell", "conclusion", "group", "Mrep_row", "Mop_row", "Mop_row_basis",
+            "rows": main[[c for c in ("cell", "conclusion", "eventsRead", "group", "Mrep_row", "Mop_row", "Mop_row_basis",
                                       "oneLineRule_row", "hardRules", "p95Rule") if c in main]].to_dict("records")
             if len(main) else [],
             "windowFrame": f"시계열 틀 채점 안 함(행 최대 {injection.ADBENCH_MAX_ROWS_PER_EVENT}개만 바뀌는 칸)",
@@ -1723,7 +1726,7 @@ def final_report(runs: Path, plan: str, *, validity_runs: Path | None = None, al
     fixed_clean = fixed_alerts(runs, plan)
     table = strength_table(results, cells, fixed, rules, fixed_clean)
     conclusion = list(cells.loc[cells["conclusion"].astype(bool), "cell"]) if len(cells) else []
-    easy = set(table.loc[table["easy"].astype(bool), "cell"])
+    easy = set(table.loc[table["easy"].eq(True), "cell"])
     points = judged_points(table, rules)
     levels = {design: entry["judgedPoint"] for design, entry in points.items()}
     judged_cells = sorted({c for entry in points.values() for c in entry.get("judgedCells", [])})

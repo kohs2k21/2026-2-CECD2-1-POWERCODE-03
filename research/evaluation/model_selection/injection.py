@@ -1038,9 +1038,12 @@ def fail_row_keys(base: dataset.Base, segment: str, protocol: Mapping, level: st
                   keys_in: Iterable[tuple[str, str]] | None = None) -> tuple[set, dict]:
     """protocol injection.failRowPlacement: keys where the fail-rate step of the strength point can make at least the
     minimum failed rows over a whole event (step = sigma steps x the key's fail-rate sigma of the size reference
-    bins; x the key's median completions per active minute of the placing segment; x the event's minutes; all before
-    injection). `keys_in` (the cell's ready keys) narrows the keys looked at first: same answer for those keys, time
-    in proportion to their number. Returns (keys, counts)."""
+    bins, `numalogic_gen.reference_basis` as the generator computes it; x the key's median completions per active
+    minute of the placing segment; x the recipe's block length per column — Numalogic causal puts a block of that
+    length on each column, staggered —; all before injection). `keys_in` (the cell's ready keys) narrows the placing
+    bins to those keys and the size reference bins only to their ADAPTERS: a key with too few active minutes takes its
+    sigma from its adapter pooled (as the generator does), so the answer for those keys is the same as without
+    `keys_in`. Returns (keys, counts)."""
     rule = protocol["injection"].get("failRowPlacement") or {}
     minimum = float(rule.get("minExpectedFailRowsPerEvent", 0.0))
     steps = difficulty.SIGMA_STEPS.get(level)
@@ -1051,8 +1054,8 @@ def fail_row_keys(base: dataset.Base, segment: str, protocol: Mapping, level: st
     if wanted is not None:
         placing = placing[np.fromiter(((a, p) in wanted for a, p in zip(placing["adapter"], placing["process"])),
                                       bool, len(placing))]
-        sized = sized[np.fromiter(((a, p) in wanted for a, p in zip(sized["adapter"], sized["process"])),
-                                  bool, len(sized))]
+        adapters = {a for a, _ in wanted}  # adapter level: the pooled sigma of a quiet key stays the generator's
+        sized = sized[sized["adapter"].isin(adapters).to_numpy()]
     active = placing[placing["completions"] > 0]
     completions = active.groupby(["adapter", "process"])["completions"].median().to_dict()
     keys, expected = set(), {}
@@ -1064,9 +1067,9 @@ def fail_row_keys(base: dataset.Base, segment: str, protocol: Mapping, level: st
         expected[key] = value
         if value >= minimum:
             keys.add(key)
-    return keys, {"rule": "sigma steps x fail-rate sigma x median completions per active minute x event minutes "
-                          ">= minimum (expected failed rows per event)",
-                  "minimum": minimum, "sigmaSteps": steps, "eventMinutes": minutes,
+    return keys, {"rule": "sigma steps x fail-rate sigma x median completions per active minute x block length per "
+                          "column >= minimum (expected failed rows per event)",
+                  "minimum": minimum, "sigmaSteps": steps, "blockMinutesPerColumn": minutes,
                   "keysLookedAt": len(wanted) if wanted is not None else None,
                   "keysWithCompletions": len(completions), "keysQualifying": len(keys),
                   "expectedFailRowsPerEventMedian": float(np.median(list(expected.values()))) if expected else None}

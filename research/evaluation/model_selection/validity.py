@@ -938,6 +938,9 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
                               "causeFit": cards.get(entry.get("causeCard"), {}).get("causeFit"),
                               "attempt": int(attempt), "retriesLeft": int(rules["maxAttempts"] - attempt),
                               "events": checks["G3"]["events"], "checks": checks}
+        failed_rows = failed_rows_report(item.events)
+        if failed_rows is not None:  # Numalogic window FM cell: weak events shown, not blocking
+            cells_out[cell_id]["failedRows"] = failed_rows
         if entry.get("role") == "fallback":  # its own status as if it were the main cell (used when the switch is on)
             cells_out[cell_id]["statusIfUsed"] = (decide_status("main", checks, rules["blocking"])[0] if tune
                                                   else decide_eval_status(checks, "main")[0])
@@ -1029,11 +1032,25 @@ def non_normal_rows(base: dataset.Base) -> dict:
     return {f"{segment}/{status}": int(n) for (segment, status), n in table.items()}
 
 
+def failed_rows_report(events: pd.DataFrame, weak_at_most: int = 2) -> dict | None:
+    """Report only (never blocking): failed rows each fail-rate event made (`failures_set`, carried rounding) — minimum,
+    median and the share of events with at most `weak_at_most` failed rows (weak events). None when the cell's events
+    carry no failed-row count."""
+    if not len(events) or "failures_set" not in events or events["failures_set"].isna().all():
+        return None
+    made = events["failures_set"].dropna().to_numpy(dtype="float64")
+    return {"events": int(len(made)), "min": float(made.min()), "median": float(np.median(made)),
+            "weakAtMost": int(weak_at_most), "weakShare": float(np.mean(made <= weak_at_most)),
+            "expectedMedian": float(np.median(events["failures_expected"].dropna())) if "failures_expected" in events
+            and events["failures_expected"].notna().any() else None,
+            "note": "report only: failed rows per event of the fail-rate cell (weak events = at most 2 failed rows)"}
+
+
 CELL_COLUMNS = ("cell", "status", "role", "userType", "generator", "type", "point", "pointKind", "input", "modification",
                 "causeFit", "statusIfUsed", "fallbackActive", "events", "attempt", "retriesLeft", "blockingFailed", "G1",
                 "G2_impossible", "G2_discardShare", "G2", "G3", "G3_nothingInjected", "G4_preview", "G4_floor", "G5_auc",
                 "G5_outside", "G5", "G6_overlap", "G7", "G7_value", "FM", "FM_relationOut", "FM_elapsedChanged",
-                "batchesFailed")
+                "batchesFailed", "failRows_min", "failRows_median", "failRows_weakShare")
 
 
 def cell_rows(result: Mapping) -> list[dict]:
@@ -1060,7 +1077,10 @@ def cell_rows(result: Mapping) -> list[dict]:
                      "G6_overlap": checks.get("G6", {}).get("overlap"), "G7": g7.get("pass"), "G7_value": g7_value,
                      "FM": fm.get("pass") if fm else None, "FM_relationOut": main_pair.get("relationOutShare"),
                      "FM_elapsedChanged": fm.get("elapsedChangedShare") if fm else None,
-                     "batchesFailed": checks["G3"].get("batchesFailed")})
+                     "batchesFailed": checks["G3"].get("batchesFailed"),
+                     "failRows_min": (item.get("failedRows") or {}).get("min"),
+                     "failRows_median": (item.get("failedRows") or {}).get("median"),
+                     "failRows_weakShare": (item.get("failedRows") or {}).get("weakShare")})
     return rows
 
 

@@ -450,7 +450,7 @@ def test_fail_rate_cells_are_placed_only_where_a_failed_row_can_appear():
     # fixture: one completion per minute, fail-rate sigma at its floor -> 3 x 0.01 x 1 x 10 minutes < 1 failed row
     # expected over the event: no key qualifies
     assert keys == set() and info["keysQualifying"] == 0 and info["keysWithCompletions"] == 2
-    assert info["eventMinutes"] == 10
+    assert info["blockMinutesPerColumn"] == 10
     lowered = json.loads(json.dumps(protocol))
     lowered["injection"]["failRowPlacement"]["minExpectedFailRowsPerEvent"] = 0.1
     keys, _ = injection.fail_row_keys(base, "eval", lowered, "medium", cell_type=cell_type)
@@ -631,18 +631,26 @@ def test_budget_follows_the_tuning_scored_days_when_they_differ_from_calendar_da
 
 
 
-def _two_frame_results(cells_claim: dict, *, guard_refit: bool = True, scored_alerts: bool = True):
+def _two_frame_results(cells_claim: dict, *, guard_refit: bool = True, scored_alerts: bool = True,
+                       operational: bool = False):
     """Invented results: row iforest / row_rule (input B), window trend_iforest / window_rule / robust_z; every
     configuration catches every event; `cells_claim` = {cell: claim}."""
     from research.evaluation.model_selection.tests.test_harness import _event, _results
 
-    specs = [("row", "B", "iforest"), ("row", "B", "row_rule"), ("window", "W", "trend_iforest"),
-             ("window", "W", "window_rule"), ("window", "W", "robust_z")]
+    specs = [("row", "B", "iforest", None), ("row", "B", "row_rule", None), ("window", "W", "trend_iforest", None),
+             ("window", "W", "window_rule", None), ("window", "W", "robust_z", None)]
+    if operational:  # the operating configurations M-운영 (rqRules.models.operational)
+        op = _paths.load_protocol()["rqRules"]["models"]["operational"]
+        specs += [("row", op["row"]["input"], op["row"]["model"], op["row"]["setting"]),
+                  ("window", "W", op["window"]["model"], op["window"]["setting"])]
     configs, records = [], []
-    for frame, kind, model in specs:
-        cid = f"{frame}-{model}"
+    for frame, kind, model, setting in specs:
+        setting = setting or models.setting_id(models.REGISTRY[model].settings[0])
+        cid = f"{frame}-{kind}-{model}-{setting}"
+        if cid in {c["id"] for c in configs}:
+            continue
         configs.append({"id": cid, "frame": frame, "input": kind, "model": model,
-                        "setting": models.setting_id(models.REGISTRY[model].settings[0]), "seed": 11,
+                        "setting": setting, "seed": 11,
                         "baseline": model in ("row_rule", "window_rule", "robust_z"), "sensitivity": False})
         for cell, claim in cells_claim.items():
             parts = cell.split("/")
@@ -678,7 +686,8 @@ def test_strength_curve_rows_of_reference_points_read_every_event():
     assert pd.isna(aggregate.family_recall(results, "window", "trend_iforest", None, "W", [reference])[reference])
     # the easy test is one computation over claim events: the conclusion cell is easy (rule catches all), not the
     # reference point (no claim events)
-    assert set(table.index[table["easy"]]) == {conclusion} == aggregate._easy_set(results, rules)
+    assert table.loc[conclusion, "easy"] is True and table.loc[reference, "easy"] is None  # empty: not a claim row
+    assert {conclusion} == aggregate._easy_set(results, rules)
 
 
 def test_old_results_stop_the_report_unless_allowed():
@@ -700,3 +709,52 @@ def test_final_report_stops_on_old_results(tmp_path, monkeypatch):
     report = aggregate.final_report(tmp_path, "fx", allow_unverified=True, allow_old_results=True)
     assert report["fallbacks"]["mainThresholdFellBack"] == 3 and report["fallbacks"]["allowed"]
     assert aggregate.final_summary(report)["fallbacks"]["mainThresholdFellBack"] == 3
+
+
+def test_conclusion_cell_values_read_claim_events_only():
+    rules = _paths.load_protocol()["rqRules"]
+    cell = "numalogic/gradual_drift/medium"
+    results = _two_frame_results({cell: True})
+    for segment in ("tune", "eval"):  # missed events of the same cell that are not claim events
+        extra = results[segment].copy()
+        extra["claim"], extra["event_id"] = False, extra["event_id"] + "-x"
+        for column in [c for c in extra.columns if c.startswith("detected_")]:
+            extra[column] = False
+        results[segment] = pd.concat([results[segment], extra], ignore_index=True)
+    cells = pd.DataFrame([{"cell": cell, "group": "g", "conclusion": True, "role": "main", "userType": "gradual_drift",
+                           "point": "medium", "causeFit": "ok"}])
+    table = aggregate.strength_table(results, cells, pd.DataFrame(), rules).set_index("cell")
+    assert table.loc[cell, "Mrep_window"] == 1.0 and table.loc[cell, "eventsRead"] == "claim events"
+
+
+def test_rq2_operational_parallel_uses_the_main_comparison_cells(tmp_path):
+    rules = _paths.load_protocol()["rqRules"]
+    cells = ["numalogic/gradual_drift/medium", "numalogic/sudden_spike_count_elapsed/medium"]
+    results = _two_frame_results({c: True for c in cells}, operational=True)
+    results["dir"] = tmp_path
+    out = aggregate.rq2(results, rules, judged_cells=cells, easy=set())
+    assert out["operationalParallel"] is not None
+    assert out["operationalParallel"]["cells"] == out["main"]["cells"] == sorted(cells)
+    assert out["operationalParallel"]["pair"]["row"]["model"] == rules["models"]["operational"]["row"]["model"]
+
+
+def test_placement_takes_a_quiet_keys_sigma_from_its_adapter_as_the_generator_does():
+    """A quiet key (few active minutes) takes its fail-rate sigma from its adapter pooled; narrowing to the ready keys
+    must not drop the busy key of the same adapter from that pool."""
+    rng = np.random.default_rng(4)
+    quiet = pd.DataFrame({"adapter": "DB.READER", "process": "P_Q", "bin": np.arange(10), "arrivals": 1.0,
+                          "completions": 1.0, "fail_rate": 0.0, "elapsed_p95": 100.0})
+    busy = pd.DataFrame({"adapter": "DB.READER", "process": "P_B", "bin": np.arange(1000), "arrivals": 50.0,
+                         "completions": 50.0, "fail_rate": rng.uniform(0, 0.4, 1000), "elapsed_p95": 100.0})
+    bins = pd.concat([quiet, busy], ignore_index=True)
+
+    class FakeBase:
+        pass
+
+    base = FakeBase()
+    base.bins = {"train": bins, "tune": bins, "eval": bins}
+    protocol = _paths.load_protocol()
+    every, _ = injection.fail_row_keys(base, "eval", protocol, "medium", cell_type="feature_mismatch_window")
+    narrowed, info = injection.fail_row_keys(base, "eval", protocol, "medium", cell_type="feature_mismatch_window",
+                                             keys_in={("DB.READER", "P_Q")})
+    assert ("DB.READER", "P_Q") in every and narrowed == {("DB.READER", "P_Q")} and info["keysLookedAt"] == 1

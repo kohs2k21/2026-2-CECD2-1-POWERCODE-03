@@ -151,7 +151,7 @@
 - ADBench 벡터 시드: 칸마다 (시드, 칸)으로 계획된 모든 묶음 몫을 한 번에 뽑고 묶음마다 자기 몫(고정 구간)을 읽음 — 이어 하기로 한 묶음만 다시 만들어도 같은 벡터. 보충 묶음·재시도(벡터 8·20·50배)는 (시드, 칸, 묶음)으로 뽑음
 - 건너뛴 칸: v9에는 없음(`skippedCells` 빈 표)
 - 사건 창 라벨: 사건과 겹치는 창은 값이 그대로여도 묶음 단위로 넣고 주입 라벨을 붙임
-- 창 FM 칸 배치(`injection.failRowPlacement`): 실패율 칸(`numalogic/feature_mismatch_window`)은 "한 걸음(σ 걸음 × 실패율 σ) × 그 키의 분당 완료 수 중앙값 × 사건 분 수"(놓는 구간, 주입 전)가 1 이상인 키, 곧 사건 전체에서 기대 실패 행이 1건 이상인 키에만 놓음. 칸의 준비된 키만 봄. 자격 있는 키 수는 manifest `placement`에. 그래도 30건이 안 되면 G3에서 실패로 남기고 크기를 키우지 않음. 실패율이 늘 0인 키는 실패율 σ가 바닥값(0.01)
+- 창 FM 칸 배치(`injection.failRowPlacement`): 실패율 칸(`numalogic/feature_mismatch_window`)은 "한 걸음(σ 걸음 × 실패율 σ) × 그 키의 분당 완료 수 중앙값 × 열마다 블록 길이(이 칸은 10분 — Numalogic causal은 열마다 그 길이의 블록을 엇갈려 놓음)"(놓는 구간, 주입 전)가 1 이상인 키, 곧 사건 전체에서 기대 실패 행이 1건 이상인 키에만 놓음. 칸의 준비된 키만 보되, 실패율 σ는 생성기와 같은 기준(키 자신, 활성 분이 모자라면 같은 어댑터 합산)으로 구하려고 σ 기준 표는 그 키들의 어댑터 단위로만 좁힘. 자격 있는 키 수는 manifest `placement`에. 그래도 30건이 안 되면 G3에서 실패로 남기고 크기를 키우지 않음. 실패율이 늘 0인 키는 실패율 σ가 바닥값(0.01)
 - 주장 표시(`claim`, `claim_reason`): 참고(`fixed_value_or_reference`·`public_generator_native`), 교차(`cross_check_custom`), 대체(`fallback_custom_pending`), 강도 참고 점(`strength_reference_point`), 지연형 중 중앙값 2배 미만(D11, `d11_below_2x`)은 주장에서 뺌. 결론에는 주장 칸 중 타당성 상태가 통과인 칸만 씀(아래 "합성 타당성 검사"). 구조상 행 틀이 못 보는 칸(0건 중단, 건수만 Spike)은 `structural`로 표시하고 RQ1·RQ2에서 뺌
 
 ## 합성 타당성 검사(`validity.py`, protocol `validity`)
@@ -178,7 +178,7 @@
 ### 타당성 결과 파일(`runs/validity/<안>/<구간>/s<시드>/a<시도>/`, B 작업이 읽는 형식)
 
 - `validity.json`: `version`(validity-v1), `plan`, `segment`, `seed`, `attempt`, `protocolVersion`, **`adbenchEquivalence`**(protocol `injection.adbench.equivalence` — 지금은 `status: unverified`, ADBench 칸 결론에 "원본과 동등성 미확인"을 함께 적음), `fallbackSwitches` = {`zero_drop`: {`active`, `points`(G7 실패한 주 칸 점), `mainFailedG7`[칸 id], `fallbackCells`[쓰게 된 대체 칸 id]}}, `thresholds`(protocol `validity` 전체), `cells` = {칸 id: {`status`, `blockingFailed`[검사 이름], `role`, `userType`, `generator`, `type`, `point`, `pointKind`, `input`, `variant`, `modification`, `causeCard`, `causeFit`, `attempt`, `retriesLeft`, `events`, 대체 칸만 `statusIfUsed`(주 칸으로 쓸 때의 상태)·`fallbackActive`, `checks` = {`G1`…`G7`, `FM`: 값과 `pass`(true·false·null = 해당 없음)}}}, `strengthCurve`[행], `causeCards`[행], `nonNormalRows`(구간·상태별 건수), `build`(주입 시간·칸 상태), `settings`
-- `cells.csv`: 칸마다 한 줄 — `cell, status, role, userType, generator, type, point, pointKind, input, modification, causeFit, statusIfUsed, fallbackActive, events, attempt, retriesLeft, blockingFailed, G1, G2_impossible, G2_discardShare, G2, G3, G3_nothingInjected, G4_preview, G4_floor, G5_auc, G5_outside, G5, G6_overlap, G7, G7_value, FM, FM_relationOut, FM_elapsedChanged, batchesFailed`
+- `cells.csv`: 칸마다 한 줄 — `cell, status, role, userType, generator, type, point, pointKind, input, modification, causeFit, statusIfUsed, fallbackActive, events, attempt, retriesLeft, blockingFailed, G1, G2_impossible, G2_discardShare, G2, G3, G3_nothingInjected, G4_preview, G4_floor, G5_auc, G5_outside, G5, G6_overlap, G7, G7_value, FM, FM_relationOut, FM_elapsedChanged, batchesFailed, failRows_min, failRows_median, failRows_weakShare` (마지막 셋은 창 FM 실패율 칸만: 사건별 만든 실패 행 수의 최소·중앙값과 2건 이하 사건 비율, 보고만 — `validity.json` 그 칸의 `failedRows`)
 - `strength_curve.csv`: (생성기, 유형, 변형, 입력) × 강도 점 — 규칙 글, σ 거리·배수(놓는 구간·학습)의 중앙값, 정상 분위, 미리보기·바닥값·단위, AUC, 정상 밖 비율, 상태
 - `cause_cards.csv`: 칸(생성기, 유형, 변형, 입력)마다 대응 항목, `causeFit`, 원인 카드(`card_fault`·`card_value`·`card_direction`·`card_duration`·`card_size`·`card_reading`)
 - B 작업에서 쓰는 법:
@@ -225,7 +225,7 @@
 
 ### 강도 곡선 표와 판정 점(`aggregate.strength_table`, `rqRules.strengthPoints`)
 
-- 강도 곡선 표의 열(ML·한 줄 규칙·robust z)은 결론 칸이 아닌 칸(참고 점·교차·참고 칸·타당성 실패 칸)에서는 그 칸의 모든 사건으로, 결론 칸에서는 주장 사건으로 셈(표 `eventsRead`). RQ 옆 값과 판정은 늘 주장 사건·결론 칸만
+- 강도 곡선 표의 열(ML·한 줄 규칙·robust z)은 결론 칸이 아닌 칸(참고 점·교차·참고 칸·타당성 실패 칸)에서는 그 칸의 모든 사건으로, 결론 칸에서는 주장 사건으로 셈(표 `eventsRead`). RQ 옆 값과 판정은 늘 주장 사건·결론 칸만. 쉬운 시험은 주장 사건 기준이라 비결론 칸 줄의 `easy`는 빈 값
 - 쉬운 시험은 한 함수(`aggregate.easy_cells`)로만 셈: 칸의 주장 사건에서 틀마다 한 줄 규칙(행은 칸의 입력)의 주 판정선 재현율 ≥ 0.9인 틀이 있으면 쉬운 시험. 강도 곡선 표·RQ1·RQ2·추천이 같은 결과를 씀
 - M-운영의 PR-AUC 평균(`tunePrAuc`)과 칸별 PR-AUC 표에는 "입력 A로 다시 계산" 칸을 넣지 않음(자기 입력 칸만)
 - (생성기, 유형, 변형, 입력)마다 강도 점별 한 줄: 한 줄 규칙, 키별 robust z, 하드 규칙(예산 밖), p95 규칙(예산 밖), M-운영(행 = 입력 A의 IF 나무 128·표본 512, 창 = trend-IF 같은 설정; ADBench 칸은 바뀐 행에서 입력 A를 다시 계산해 채점 — `injection.adbench.recomputeInputA`, 표기 "입력 A로 다시 계산", 값이 없으면 "값 없음(입력이 다름)". 다른 후보·M-대표는 자기 입력 칸만), M-대표(튜닝 사건으로 고른 모델·설정, 행 = 입력 B)의 사건 재현율과 `easyTest`(한 줄 규칙 재현율 0.9 이상)
@@ -247,7 +247,8 @@
 1. 타당성: `run_eval --bundle validity --plan main --process <PROCESS.csv> --splits <splits.json> --gen-python <생성 환경 python> --seeds 11 --attempt 1 --burst <customer_burst.npz>` → 같은 명령 `--segment eval`
 2. 타당성 보고: `runs/validity/<안>/<구간>/s11/a<시도>/cells.csv`·`strength_curve.csv`·`cause_cards.csv` 확인(사람, G1 카드 대조)
 3. ML: `run_eval --bundle row --inject-only --transactions <TRANSACTION.csv> ...` → `--bundle row --transactions <TRANSACTION.csv> ...` → `--bundle window --transactions <TRANSACTION.csv> ...` → `--bundle fixed-rules --transactions <TRANSACTION.csv> ...` (→ 필요하면 `speed-row`·`speed-window`)
-4. 모으기: `run_eval --bundle aggregate --plan main --runs <runs> [--validity <타당성 runs>]` → `runs/report/<안>/final.json`
+4. 모으기: `run_eval --bundle aggregate --plan main --runs <runs> [--validity <타당성 runs>]` → `runs/report/<안>/final.json`. `--allow-old-results`는 서버 실행에서 쓰지 않음
+   - `protocol.json`이 바뀌었으므로 이전에 만든 주입 캐시·타당성·ML 결과는 다시 만들어야 함(설정 해시가 달라 섞이지 않음)
 5. 외부: `run_eval --bundle rq34 --plan main --cache <cache> --process <PROCESS.csv> --splits <splits.json> --flowbench <폴더> --re2 <폴더> --earlier-rq34 <이전 rq34.json> --external-dirs <외부 결과 폴더들> [--burst ...]`
 
 ## 모델(`models.py`)

@@ -372,7 +372,8 @@ def test_fail_rate_rows_are_carried_over_the_event_on_a_quiet_key():
     again = realize.realize(rows, table, targets, seed=11)
     log = first_run.log[0]
     assert log["failuresSet"] >= 1 and log["failuresSet"] == numalogic_gen.round_half_up(log["failuresExpected"])
+    # the generator's expected failed rows and realize's expected value are the same number
+    assert log["failuresExpected"] == pytest.approx(event["expected_added_failures"])
     made = first_run.rows[(first_run.rows["event_id"] == "F0") & (first_run.rows["status"] == "F")]
     assert len(made) == log["failuresSet"]
     assert set(made["uid"]) == set(again.rows.loc[(again.rows["event_id"] == "F0") & (again.rows["status"] == "F"), "uid"])
-

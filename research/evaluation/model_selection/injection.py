@@ -214,6 +214,7 @@ def plan_one(ready: pd.DataFrame, cell: Cell, *, seed: int, batch: int, count: i
 # ---------------------------------------------------------------- realization per generator
 
 _KEY_INDEX: dict[int, tuple[pd.DataFrame, dict]] = {}
+_UID_INDEX: dict[int, tuple[pd.DataFrame, pd.Index, pd.Series]] = {}
 
 
 def _key_rows(rows: pd.DataFrame, keys: Iterable[tuple[str, str]]) -> pd.DataFrame:
@@ -243,13 +244,139 @@ def _changed(entry: Mapping) -> bool:
     return any(entry.get(k, 0) for k in ("cloned", "removed", "elapsedScaled", "completionsDelayed", "failuresSet"))
 
 
-def realize_window_targets(rows: pd.DataFrame, event_table: pd.DataFrame, targets: pd.DataFrame, seed: int) -> Realization:
+PARTNER = "partner"  # `origin` of a row cloned or removed only because its transaction was (transaction unit)
+
+
+def transaction_unit_types(protocol: Mapping | None) -> frozenset:
+    """Cell types whose clones / removals are made per transaction (protocol injection.transactionUnit)."""
+    rule = ((protocol or {}).get("injection") or {}).get("transactionUnit") or {}
+    return frozenset(rule.get("types", ())) if rule.get("generator", "numalogic") == "numalogic" else frozenset()
+
+
+def _uid_positions(rows: pd.DataFrame) -> tuple[pd.Index, pd.Series]:
+    """(uid index, transaction IDs as objects) of a segment frame, built once (the frame is shared by every batch)."""
+    entry = _UID_INDEX.get(id(rows))
+    if entry is None or entry[0] is not rows:
+        if len(_UID_INDEX) >= 8:
+            _UID_INDEX.clear()
+        entry = (rows, pd.Index(rows["uid"].to_numpy(dtype=np.int64)), rows["transactionId"].astype("object"))
+        _UID_INDEX[id(rows)] = entry
+    return entry[1], entry[2]
+
+
+def spread_to_transactions(rows: pd.DataFrame, done: realize.Realized, event_table: pd.DataFrame,
+                           lookback: int = 0) -> dict:
+    """Transaction unit (protocol injection.transactionUnit): every other row of the transaction of a cloned or removed
+    row is cloned or removed with it, so a clone is a whole copy of its source transaction and a stop leaves no step
+    without its predecessor. `rows`: the segment's rows (clean); `done`: `realize.realize` on the event keys (changed in
+    place). A partner clone copies the clean row, moves START and END by its event clone's START move (gaps between
+    the steps and DEPEND_PROCESS_ID kept), takes the clone's `clone:` transaction ID and `clone_of` = its source uid; a
+    partner removal drops the clean row (and its realized version when it is a row of an event key). Partner rows carry
+    the event's `event_id` and `origin` = 'partner': they are not labelled injected (the event, its G7 and its interval
+    stay on the event key), the frames exclude what they change (touched, not labelled). Returns counts for the log;
+    A row of the clone's own (adapter, process) key in the source transaction (a retry, a second call) is never cloned,
+    whatever its status: the event key gets the generator's clones only. Removals take the whole transaction.
+    `partnerRowsInEventInterval` = partner rows that land on an event key of the batch inside that event's labelled
+    ticks [start_bin + 1, end_bin + lookback] (their START or END minute + 1 there)."""
+    info = {"partnerClones": 0, "partnerRemoved": 0, "partnerKeys": 0, "partnerRowsInEventInterval": 0,
+            "eventsWithPartnerRows": 0}
+    if "transactionId" not in rows or not len(rows):
+        return info
+    frame, removed = done.rows, done.removed
+    positions, tx_all = _uid_positions(rows)
+    clone = frame["origin"].eq("clone").to_numpy() if "origin" in frame else np.zeros(len(frame), bool)
+    clones = frame[clone]
+    parts, gone_parts = [], []
+    if len(clones):
+        found = positions.get_indexer(clones["clone_of"].astype("int64").to_numpy())
+        source_tx = tx_all.to_numpy()[np.where(found >= 0, found, 0)]
+        source_tx = np.where(found >= 0, source_tx, None)
+        shift = (done.clone_shift if done.clone_shift is not None else pd.Series(dtype="timedelta64[ns]"))
+        pairs = pd.DataFrame({"source_tx": source_tx, "source_uid": clones["clone_of"].astype("int64").to_numpy(),
+                              "clone_tx": clones["transactionId"].astype("object").to_numpy(),
+                              "clone_event": clones["event_id"].to_numpy(),
+                              "clone_adapter": clones["adapter"].astype("object").to_numpy(),
+                              "clone_process": clones["process"].astype("object").to_numpy(),
+                              "shift": shift.reindex(clones["uid"].to_numpy(dtype=np.int64)).to_numpy()})
+        pairs = pairs[pd.notna(pairs["source_tx"]).to_numpy() & pd.notna(pairs["shift"]).to_numpy()]
+        if len(pairs):
+            members = rows[tx_all.isin(set(pairs["source_tx"])).to_numpy()]
+            joined = pairs.merge(members.assign(source_tx=members["transactionId"].astype("object").to_numpy()),
+                                 on="source_tx")
+            other_key = ((joined["adapter"].astype("object").to_numpy() != joined["clone_adapter"].to_numpy())
+                         | (joined["process"].astype("object").to_numpy() != joined["clone_process"].to_numpy()))
+            joined = joined[other_key]  # never the event key itself (the source row included)
+            if len(joined):
+                new = joined[list(rows.columns)].copy()
+                shift_values = pd.to_timedelta(joined["shift"].to_numpy())
+                new["startTime"] = new["startTime"] + shift_values
+                new["endTime"] = new["endTime"] + shift_values
+                new["start_bin"] = windows.epoch_minutes(new["startTime"])
+                new["end_bin"] = windows.epoch_minutes(new["endTime"])
+                new["clone_of"] = pd.array(joined["uid"].to_numpy(dtype=np.int64), dtype="Int64")
+                new["transactionId"] = joined["clone_tx"].to_numpy()
+                new["event_id"] = joined["clone_event"].to_numpy()
+                new["origin"], new["changed"], new["injected"] = PARTNER, "cloned", False
+                low = min(int(frame["uid"].min()) if len(frame) else 0, 0)
+                new["uid"] = np.arange(low - 1, low - 1 - len(new), -1, dtype=np.int64)
+                parts.append(new)
+    if len(removed) and "transactionId" in removed:
+        by_tx = removed[removed["transactionId"].notna().to_numpy()].drop_duplicates("transactionId")
+        if len(by_tx):
+            owner = dict(zip(by_tx["transactionId"].astype("object"), by_tx["event_id"]))
+            already = set(removed["uid"].to_numpy(dtype=np.int64).tolist())
+            members = rows[tx_all.isin(set(owner)).to_numpy()]
+            members = members[~members["uid"].isin(already).to_numpy()]
+            if len(members):
+                gone = members.copy()
+                gone["event_id"] = gone["transactionId"].astype("object").map(owner).to_numpy()
+                gone["origin"] = PARTNER
+                gone_parts.append(gone)
+    if not parts and not gone_parts:
+        return info
+    if gone_parts:
+        gone = pd.concat(gone_parts)
+        frame = frame[~frame["uid"].isin(gone["uid"]).to_numpy()]
+        removed = pd.concat([removed, gone[[c for c in gone.columns if c in removed.columns or not len(removed)]]])
+        info["partnerRemoved"] = int(len(gone))
+    if parts:
+        new = pd.concat(parts, ignore_index=True)
+        first_free = int(frame.index.max()) + 1 if len(frame) else 0
+        new.index = range(first_free, first_free + len(new))
+        frame = pd.concat([frame, new[[c for c in frame.columns if c in new.columns]]])
+        info["partnerClones"] = int(len(new))
+    partner_rows = pd.concat([*parts, *gone_parts], ignore_index=True)
+    info["partnerKeys"] = int(partner_rows[["adapter", "process"]].drop_duplicates().shape[0])
+    inside = np.zeros(len(partner_rows), dtype=bool)
+    hit_events = set()
+    for event in event_table.itertuples(index=False):
+        on_key = ((partner_rows["adapter"] == event.adapter) & (partner_rows["process"] == event.process)).to_numpy()
+        hit = np.zeros(len(partner_rows), dtype=bool)
+        for column in ("start_bin", "end_bin"):  # a row counts in the tick after its minute (labelled range)
+            tick = partner_rows[column].to_numpy(dtype=np.int64) + 1
+            hit |= on_key & (tick >= int(event.start_bin) + 1) & (tick <= int(event.end_bin) + int(lookback))
+        inside |= hit
+        if hit.any():
+            hit_events.add(event.event_id)
+    info["partnerRowsInEventInterval"] = int(inside.sum())
+    info["eventsWithPartnerRows"] = int(partner_rows["event_id"].nunique())
+    info["eventsHitByPartnerRows"] = len(hit_events)
+    done.rows = frame.reset_index(drop=True)
+    done.removed = removed
+    return info
+
+
+def realize_window_targets(rows: pd.DataFrame, event_table: pd.DataFrame, targets: pd.DataFrame, seed: int,
+                           *, transaction_unit: bool = False, lookback: int = 0) -> Realization:
     subset = _key_rows(rows, zip(event_table["adapter"], event_table["process"]))
     done = realize.realize(subset, event_table, targets, seed=seed)
+    unit_info = spread_to_transactions(rows, done, event_table, lookback) if transaction_unit else None
     changed = {e["event_id"] for e in done.log if _changed(e)}
     gap = realize.realized_gap(done.rows, event_table, targets) if len(event_table) else pd.DataFrame()
     log = {"realize": done.log, "unrealizedEvents": sorted(set(event_table["event_id"]) - changed),
            "gap": gap.to_dict("records") if len(gap) else []}
+    if unit_info is not None:
+        log["transactionUnit"] = unit_info
     kept = event_table[event_table["event_id"].isin(changed)].reset_index(drop=True)
     if "fail_rate" in targets and targets["fail_rate"].notna().any() and len(kept):
         # fail-rate events: failed rows made (carried rounding) next to the expected count (realize note 4)
@@ -626,6 +753,11 @@ def _label_ticks(table: pd.DataFrame, event_table: pd.DataFrame, lookback: int) 
 def window_patch(base: dataset.Base, segment: str, realized: Realization) -> tuple[pd.DataFrame, np.ndarray, pd.DataFrame]:
     lookback = base.lookback
     keys = set(zip(realized.events["adapter"], realized.events["process"])) if len(realized.events) else set()
+    if keys:  # transaction unit: keys of partner rows too (their ticks are recomputed; changed ones are excluded)
+        for part in (realized.rows, realized.removed):
+            if len(part) and "origin" in part:
+                partner = part[(part["origin"] == PARTNER).to_numpy()]
+                keys |= set(zip(partner["adapter"], partner["process"]))
     if not keys:
         empty = pd.DataFrame(columns=["adapter", "process", "tick"])
         return empty, np.zeros((0, lookback, 4), np.float32), empty
@@ -730,7 +862,9 @@ def local_rows(base: dataset.Base, segment: str, realized: Realization) -> tuple
         local["uid"].isin(realized.removed["uid"]) if len(realized.removed) else False)
     shared = list(local.columns.intersection(realized.rows.columns))
     full = pd.concat([local.loc[~np.asarray(replaced), shared], realized_part[shared]], ignore_index=True)
-    full["injected"] = full["event_id"].notna()
+    # partner rows (transaction unit) are not labelled: row_patch excludes them (touched, not injected)
+    partner = (full["origin"] == PARTNER).to_numpy() if "origin" in full else np.zeros(len(full), bool)
+    full["injected"] = full["event_id"].notna().to_numpy() & ~partner
     return full, local["uid"].to_numpy(dtype=np.int64)
 
 
@@ -1171,7 +1305,8 @@ def _short_log(log: Mapping) -> dict:
             out["droppedEvents"] = len(value)
         elif key in ("rowsPlaced", "vectorsUsed", "vectorsDiscarded", *DISCARD_REASONS, "discardShare",
                      "gapIgnoredNoPredecessor", "rowsRetimed", "rowsStartMoved", "space", "columnsKept",
-                     "spaceColumns", "adbench", "vectorDraws", "vectorsConsumedAllDraws", "vectorsDiscardedAllDraws"):
+                     "spaceColumns", "adbench", "vectorDraws", "vectorsConsumedAllDraws", "vectorsDiscardedAllDraws",
+                     "transactionUnit"):
             out[key] = value
     return out
 
@@ -1192,7 +1327,9 @@ def _realize(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.Dat
         if not len(table):
             return Realization(pd.DataFrame(), rows.iloc[0:0], rows.iloc[0:0], log={"generated": 0, "droppedEvents": missing})
         targets = numa_targets[numa_targets["event_id"].isin(ids)]
-        out = realize_window_targets(rows, table.reset_index(drop=True), targets, context.seed)
+        out = realize_window_targets(rows, table.reset_index(drop=True), targets, context.seed,
+                                     transaction_unit=cell.type in transaction_unit_types(context.protocol),
+                                     lookback=base.lookback)
         out.log["droppedEvents"] = missing
         return out
     if cell.generator == "local_benchmark":
@@ -1308,7 +1445,7 @@ def _patch(context: BuildContext, realized: Realization) -> Patch:
     def of_kept_keys(table):
         if not len(table):
             return table
-        return table[np.fromiter(((a, p) in keys for a, p in zip(table["adapter"], table["process"])), bool, len(table))]
+        return table[_of_event_keys(table, keys, realized.events)]
     realized = Realization(realized.events, of_kept_keys(realized.rows), of_kept_keys(realized.removed),
                            realized.overrides, realized.log)
     full, clean_uids = local_rows(base, segment, realized)
@@ -1339,6 +1476,14 @@ def _patch(context: BuildContext, realized: Realization) -> Patch:
     return Patch(window, sequences, window_removed, row_tables, row_removed, info)
 
 
+def _of_event_keys(table: pd.DataFrame, keys: set, event_table: pd.DataFrame) -> np.ndarray:
+    """Rows of the event keys, plus partner rows (transaction unit) of the kept events."""
+    keep = np.fromiter(((a, p) in keys for a, p in zip(table["adapter"], table["process"])), bool, len(table))
+    if "origin" in table and len(event_table):
+        keep |= (table["origin"] == PARTNER).to_numpy() & table["event_id"].isin(set(event_table["event_id"])).to_numpy()
+    return keep
+
+
 CHANGED_ROW_COLUMNS = ("uid", "adapter", "process", "startTime", "endTime", "elapsed_ms", "status", "start_bin",
                        "end_bin", "event_id", "clone_of", "changed",
                        # the fixed-rule baselines judge the rows after injection (`fixed_rules`): the hard rules read the
@@ -1352,8 +1497,7 @@ def _save(directory: Path, event_table: pd.DataFrame, patch: Patch, realized: Re
         keys = set(zip(event_table["adapter"], event_table["process"]))
         changed = realized.rows[realized.rows["event_id"].notna()] if "event_id" in realized.rows else realized.rows.iloc[0:0]
         if len(changed):
-            changed = changed[np.fromiter(((a, p) in keys for a, p in zip(changed["adapter"], changed["process"])),
-                                          bool, len(changed))]
+            changed = changed[_of_event_keys(changed, keys, event_table)]
         changed[[c for c in CHANGED_ROW_COLUMNS if c in changed.columns]].to_parquet(directory / "changed_rows.parquet",
                                                                                      index=False)
         removed = realized.removed["uid"].to_numpy(dtype=np.int64) if len(realized.removed) else np.zeros(0, np.int64)

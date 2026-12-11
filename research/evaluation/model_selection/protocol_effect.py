@@ -17,8 +17,10 @@ removals), does it break the order, the required steps or the protocol path of t
   the predecessor END (`startBeforePredecessorEnd`, the predecessor gap below 0), successor END before the predecessor
   END (`endBeforePredecessorEnd`) and successor START before the predecessor START (`startOrderSwapped`).
 - A unit = one transaction in one batch (each batch is its own injection). Before = its clean rows, after = clean rows
-  with that batch's changed rows replaced and removed rows dropped. A clone (Spike row copy) becomes its own one-row
-  transaction (`clone:` ID) that did not exist before: its after-flags are counted under source `clone`.
+  with that batch's changed rows replaced and removed rows dropped. A clone (Spike row copy) becomes its own
+  transaction (`clone:` ID) that did not exist before: its after-flags are counted under source `clone`. For the
+  transaction-unit cells (protocol injection.transactionUnit) the clone transaction holds a copy of every step of its
+  source transaction, and a removed transaction has no rows after (nothing to flag).
 - At most `maxUnitsPerCell` units per cell are judged (seeded sample); the touched total is recorded.
 Aggregate numbers only: no row, key, transaction ID or date leaves this module.
 """

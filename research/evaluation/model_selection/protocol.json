@@ -139,6 +139,11 @@
       "minExpectedFailRowsPerEvent": 1,
       "text": "Numalogic window Feature Mismatch (fail-rate step): an event is placed only on keys where the strength point's fail-rate step is expected to make at least minExpectedFailRowsPerEvent failed row over the whole event: step (sigma steps of the point x the key's fail-rate sigma of the size reference bins, as the generator computes it: the key's own bins, or its adapter pooled when the key has too few active minutes) x the key's median completions per active minute of the placing segment x the recipe's block length per column (10 minutes for this cell: Numalogic causal puts a block of that length on each column, staggered), all before injection. Only the cell's ready keys are looked at; the size reference is narrowed to their adapters only, so the answer is the one the generator's basis gives. The failed rows are carried minute to minute when the window value is moved to rows (carried rounding, realize note 4: event total = round half up of the sum of the per-minute increases), so the size (sigma step) and the event length are unchanged. The number of keys that qualify is recorded (manifest placement) and each event records the failed rows made and the expected value (event columns failures_set, failures_expected); a cell still short of minEventsPerCell is left to G3. A key whose fail rate is always 0 has the sigma floor (0.01). The completions part of this cell needs no carry: Numalogic's completions target is already a whole count per minute"
     },
+    "transactionUnit": {
+      "generator": "numalogic",
+      "types": ["sudden_spike_count", "sudden_spike_count_elapsed", "zero_drop_global", "zero_drop"],
+      "text": "Spike count cells and Zero-Drop cells move whole transactions: when the window target is realized on the event key, every other row of the same transaction (TRANSACTION_ID) is cloned or removed with the key's row. A partner clone copies the clean row, moves START and END by the same amount as the key row's clone (gaps between the steps and DEPEND_PROCESS_ID kept) and takes the clone's new transaction ID; a partner removal drops the row with its transaction. A row of the event key's own (adapter, process) in the source transaction (a retry, a second call) is not cloned, whatever its status: the event key gets the generator's clones only (removals still take the whole transaction). Elapsed changes of the elapsed cell stay on the event key's rows. Partner rows are not labelled: the event, its interval, G3, G7 and the strength stay on the event key. Their keys' window ticks and rows that the partner rows change are excluded from scoring (touched, not labelled; the same rule as other touched units), so they count neither as detections nor as false alarms on normal units. A partner row that lands on another event's key of the batch inside that event's labelled ticks [start_bin + 1, end_bin + W] is counted per batch (log transactionUnit.partnerRowsInEventInterval, eventsHitByPartnerRows), not moved"
+    },
     "midnightGuardNote": "no event minute may fall in the first midnightGuardMinutes minutes after midnight (KST): arrivals dip there every day",
     "balance": "cell",
     "balanceNote": "'cell' = same requested count per cell = max(minEventsPerCell, ratio-based count / cells); cells that cannot be filled on the target keys report the filled count",
@@ -174,7 +179,7 @@
         "modificationParts": {
           "generation": "original: Numalogic global, sign +, arrivals",
           "size": "parameters_only: rescaled to the strength point",
-          "rows": "structure_change: the window target is realized by cloning rows of the key"
+          "rows": "structure_change: the window target is realized by cloning whole transactions of the key's rows (every step of the transaction cloned together, injection.transactionUnit)"
         },
         "causeCard": "spike_count",
         "publicSource": "numalogic 0.13.2 AnomalyGenerator global",
@@ -198,7 +203,7 @@
         "modificationParts": {
           "generation": "original: Numalogic collective, sign +, arrivals + elapsed_p95",
           "size": "parameters_only: rescaled to the strength point",
-          "rows": "structure_change: row clones and stretched row elapsed"
+          "rows": "structure_change: whole-transaction clones (injection.transactionUnit) and stretched elapsed of the key's rows"
         },
         "causeCard": "spike_count_elapsed",
         "publicSource": "numalogic 0.13.2 AnomalyGenerator collective"
@@ -216,7 +221,7 @@
         "modification": "structure_change",
         "modificationParts": {
           "generation": "original: Numalogic collective with its own size (not rescaled)",
-          "rows": "structure_change: row clones and stretched row elapsed"
+          "rows": "structure_change: whole-transaction clones (injection.transactionUnit) and stretched elapsed of the key's rows"
         },
         "causeCard": "spike_count_elapsed",
         "publicSource": "numalogic 0.13.2 AnomalyGenerator collective"
@@ -283,7 +288,7 @@
         "modificationParts": {
           "generation": "original: Numalogic global, sign -, arrivals, Numalogic's own size",
           "size": "parameters_only: floor at 0 (counts cannot be negative); length = strength point",
-          "rows": "structure_change: rows starting in the minute are removed"
+          "rows": "structure_change: transactions with a key row starting in the minute are removed whole (every step, injection.transactionUnit)"
         },
         "causeCard": "zero_drop_global",
         "publicSource": "numalogic 0.13.2 AnomalyGenerator global",
@@ -305,7 +310,7 @@
         "modification": "custom",
         "modificationParts": {
           "generation": "custom: every arrival of the interval removed (full stop); no public counterpart",
-          "rows": "structure_change: rows starting in the interval are removed"
+          "rows": "structure_change: transactions with a key row starting in the interval are removed whole (every step, injection.transactionUnit)"
         },
         "causeCard": "zero_drop_full_stop",
         "publicSource": "none (custom)",
@@ -1086,7 +1091,7 @@
         "eval"
       ],
       "maxUnitsPerCell": 2000,
-      "text": "Does a generator, when it moves a row's processing time or gap or removes / clones rows, break the relations of the transaction the row belongs to? Rules are mined from the TRAINING segment with the server Trainer's thresholds (trainer.relation_candidates.candidate_status): precedes (successor step -> predecessor step, per adapter type), required_step (steps of an interface's transactions, interface from the TRANSACTION file given by --transactions) and the observed protocol paths per interface (detector.protocol_rules.build_routes, the most frequent 64). Judging calls the server detector functions unchanged (detector.relation_rules.judge_relations, detector.protocol_rules.judge_protocol) on RelationInputs built from the rows in the final state (transaction row arrived). Time order is counted beside them because the server precedes rule reads DEPEND_PROCESS_ID and the predecessor row's presence, not the times: successor START before predecessor END, successor END before predecessor END, successor START before predecessor START. A unit is one transaction in one batch: before = its clean rows, after = that batch's changed rows replaced and removed rows dropped; a clone is a new one-row transaction (source clone, nothing before). Per cell at most maxUnitsPerCell units (seeded sample), the touched total recorded. Without --transactions only precedes and time order are judged. Message handoff is not judged (MESSAGE rows unchanged, not read). Output: validity.json cells.<id>.protocolSideEffect (counts before / after / new per kind and source, shares) and cells.csv PE_unitsJudged, PE_newShare, PE_newServerShare"
+      "text": "Does a generator, when it moves a row's processing time or gap or removes / clones rows, break the relations of the transaction the row belongs to? Rules are mined from the TRAINING segment with the server Trainer's thresholds (trainer.relation_candidates.candidate_status): precedes (successor step -> predecessor step, per adapter type), required_step (steps of an interface's transactions, interface from the TRANSACTION file given by --transactions) and the observed protocol paths per interface (detector.protocol_rules.build_routes, the most frequent 64). Judging calls the server detector functions unchanged (detector.relation_rules.judge_relations, detector.protocol_rules.judge_protocol) on RelationInputs built from the rows in the final state (transaction row arrived). Time order is counted beside them because the server precedes rule reads DEPEND_PROCESS_ID and the predecessor row's presence, not the times: successor START before predecessor END, successor END before predecessor END, successor START before predecessor START. A unit is one transaction in one batch: before = its clean rows, after = that batch's changed rows replaced and removed rows dropped; a clone is a new transaction (source clone, nothing before): one row, or for the transaction-unit cells (injection.transactionUnit) a copy of every step of its source transaction; a transaction removed whole has no rows after and adds no violation. Per cell at most maxUnitsPerCell units (seeded sample), the touched total recorded. Without --transactions only precedes and time order are judged. Message handoff is not judged (MESSAGE rows unchanged, not read). Output: validity.json cells.<id>.protocolSideEffect (counts before / after / new per kind and source, shares) and cells.csv PE_unitsJudged, PE_newShare, PE_newServerShare"
     },
     "summaryColumns": {
       "file": "summary.csv (UTF-8 with BOM, one line per cell; fixed before any result)",

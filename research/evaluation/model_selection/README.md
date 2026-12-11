@@ -113,6 +113,7 @@
 - 칸(생성기, 유형, 난이도[, 입력, 변형])은 따로 주입. 묶음 하나는 그 구간 채점 가능 (키, 분)의 1%까지(`ratioOfScorableKeyMinutes`) — 사건 수 상한 = 1% × 채점 가능 분 수 / 사건 길이. 칸마다 30건(`minEventsPerCell`)이 될 때까지 묶음을 늘림. 아무것도 바꾸지 못해 버린 사건 때문에 모자라면 보충 묶음을 최대 3개 더함(`topUpBatches`)
 - 묶음마다 깨끗한 구간의 복사본에 사건을 넣고, 바뀐 것만 다시 계산: 바뀐 분 칸이 창에 드는 tick(`windows.changed_bins` → `ticks_after_change`, 수집 범위·첫 활동·기준값은 주입 전 값)과, 바뀐·복제(원본 포함)·지운 행이 든 거래의 행의 입력 A/B(사건이 모두 빠진 키는 넣지 않음). 시험(`test_patch_units_equal_a_full_recompute`)이 구간 전체를 다시 계산한 값과 같음을 확인
 - 실제 실패 제외는 두 틀이 같음: 행 단위도 경보 tick(END 분 + 1)의 창이 S 아닌 행에 닿으면 제외
+- 거래 단위 주입(protocol `injection.transactionUnit`): Spike 건수 두 칸(`sudden_spike_count`, `sudden_spike_count_elapsed`)과 Zero-Drop 두 칸(`zero_drop_global`, `zero_drop`)은 사건 키 행을 복제·제거할 때 그 행이 속한 거래(TRANSACTION_ID)의 다른 단계 행도 같이 복제(같은 시간 이동, 새 `clone:` 거래 ID, DEPEND_PROCESS_ID 그대로)·제거. 처리시간 늘림과 사건·G3·G7·강도는 사건 키 기준 그대로. 같이 움직인 짝 행(`origin` = `partner`)은 라벨이 없고, 짝 키에서 값이 바뀐 tick·행은 아래 "바뀌었는데 주입 라벨이 아님" 규칙으로 채점에서 빠짐(정상 오경보로 세지 않음). 짝 행이 같은 묶음 다른 사건의 키·구간에 들어가면 manifest `log.transactionUnit.partnerRowsInEventInterval`로 셈
 - 라벨: 창 t의 [t−W, t)가 사건 구간과 겹치면 주입. 창 값이 바뀌었는데 주입 라벨이 아니면(예: 완료 지연이 구간 밖 1분으로 번짐) 제외. 행은 주입이 바꾼 행·복제 행이 주입, 선행 행이 바뀌어 값만 달라진 행(입력 B)은 제외
 - 아무것도 바꾸지 못한 사건은 버리고 묶음마다 수와 이유를 남김(manifest `dropped`·`droppedByReason`: `generator_no_change` = Numalogic이 사건을 내지 않음, `rows_unchanged` = 행이 바뀌지 않음, `no_row_in_interval`·`no_key_reference` = ADBench, `no_change` = 그 밖). 타당성 G3가 이 수를 그대로 셈(보충 묶음이 채워도 지워지지 않음)
 - 자정 회피: 사건의 어느 분도 자정(KST) 뒤 30분(`midnightGuardMinutes`) 안에 들지 않음(매일 그때 유입이 줄어 주입 감소와 섞임)
@@ -128,12 +129,12 @@
 
 | 유형 | 칸(생성기/유형) | 틀 | 역할 | 강도 점 | 바꾼 정도 |
 |---|---|---|---|---|---|
-| Sudden Spike | numalogic/sudden_spike_count(global +, 건수) | 창 | 주 | x1_2·H(1.5배, 참고)·M·E | 구조 변경(행 복제) |
-| Sudden Spike | numalogic/sudden_spike_count_elapsed(collective +, 건수+처리시간) | 창 | 주 | x1_2·x1_5·H·M·E | 구조 변경(행 복제) |
-| Sudden Spike | 같은 칸 원래 크기(`native`) | 창 | 참고 | M | 구조 변경(행 복제) |
+| Sudden Spike | numalogic/sudden_spike_count(global +, 건수) | 창 | 주 | x1_2·H(1.5배, 참고)·M·E | 구조 변경(거래 단위 복제) |
+| Sudden Spike | numalogic/sudden_spike_count_elapsed(collective +, 건수+처리시간) | 창 | 주 | x1_2·x1_5·H·M·E | 구조 변경(거래 단위 복제) |
+| Sudden Spike | 같은 칸 원래 크기(`native`) | 창 | 참고 | M | 구조 변경(거래 단위 복제) |
 | Sudden Spike | adbench/adbench_global_elapsed(로그 처리시간 공간) | 행 | 주 | 하나 | 구조 변경 |
 | Sudden Spike | adbench/adbench_local_elapsed(로그 처리시간 공간) | 행 | 보조 | 하나 | 구조 변경 |
-| Zero-Drop | numalogic/zero_drop_global(global −, 원래 크기, 0에서 자름) | 창 | 주 | H·M·E(3·10·30분) | 구조 변경(행 제거) |
+| Zero-Drop | numalogic/zero_drop_global(global −, 원래 크기, 0에서 자름) | 창 | 주 | H·M·E(3·10·30분) | 구조 변경(거래 단위 제거) |
 | Zero-Drop | numalogic/zero_drop(완전 중단, 자체) | 창 | 대체(주 칸이 G7 실패 시 그 점에 씀) | H·M·E | 자체 |
 | Gradual Drift | numalogic/gradual_drift(trend, 구간 안만) | 창 | 주 | x1_2·x1_5·H·M·E | 구조 변경(공개 원형 아님) |
 | Gradual Drift | adbench/adbench_cluster_elapsed(처리시간 ÷ 키 중앙값 공간, 끝 상태) | 행 | 보조 | 하나 | 구조 변경 |

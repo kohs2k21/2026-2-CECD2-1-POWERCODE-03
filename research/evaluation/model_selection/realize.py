@@ -49,6 +49,7 @@ class Realized:
     removed: pd.DataFrame
     log: list[dict] = field(default_factory=list)
     indirect: pd.DataFrame | None = None  # uid, event_id: unlabelled rows whose predecessor was removed or re-timed
+    clone_shift: pd.Series | None = None  # clone uid -> START move of the clone against its source row (arrivals pass)
 
 
 SUCCESSOR_KEY = ["transactionId", "processHubId", "retryCount"]
@@ -124,9 +125,15 @@ def realize(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame, *, 
         frame = pd.concat([*parts, rest], ignore_index=True)
         log = [logs[e] for e in events["event_id"] if e in logs]
     removed = pd.concat(removed_parts) if removed_parts else frame.iloc[0:0].copy()
+    shift = None
+    if "clone_shift" in frame:  # kept apart: the row columns stay as before
+        moved = frame["clone_shift"].notna()
+        shift = pd.Series(frame.loc[moved, "clone_shift"].to_numpy(), index=frame.loc[moved, "uid"].to_numpy(dtype=np.int64))
+        frame = frame.drop(columns="clone_shift")
+        removed = removed.drop(columns="clone_shift", errors="ignore")
     frame["injected"] = frame["event_id"].notna()
     frame = frame.reset_index(drop=True)
-    return Realized(frame, removed, log, indirect_rows(frame, removed))
+    return Realized(frame, removed, log, indirect_rows(frame, removed), shift)
 
 
 def _realize_events(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFrame, *, seed: int, next_uid: int):
@@ -170,7 +177,9 @@ def _realize_events(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFr
                 picks["clone_of"] = picks["uid"].astype("Int64")
                 offsets = pd.to_timedelta(rng.integers(0, 60_000, delta), unit="ms")
                 duration = picks["endTime"] - picks["startTime"]
+                source_start = picks["startTime"]
                 picks["startTime"] = bin_to_kst(index_bin) + offsets
+                picks["clone_shift"] = picks["startTime"] - source_start  # transaction-unit clones move by the same
                 picks["endTime"] = picks["startTime"] + duration
                 picks["uid"] = np.arange(next_uid, next_uid - delta, -1)
                 next_uid -= delta

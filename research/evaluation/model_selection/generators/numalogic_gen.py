@@ -149,8 +149,12 @@ def channel_scale(series: pd.DataFrame, channel: str) -> difficulty.Scale | None
 
 
 def reference_basis(reference_bins: pd.DataFrame | None, adapter: str, process: str) -> dict:
-    """Scales from the TRAINING bins: per channel robust scale and the median arrivals of active minutes, from the key
-    when it has >= MIN_VALUES_FOR_KEY active training minutes, else from its adapter_type pooled. `basis` records which."""
+    """Scales from `reference_bins`: per channel robust scale and the median arrivals of active minutes, from the key
+    when it has >= MIN_VALUES_FOR_KEY active minutes there, else from its adapter_type pooled. `basis` records which.
+    In the injection paths, which bins are passed follows protocol difficulty.sizeReference: with the default mode
+    placing_segment the size is computed from the clean bins of the segment the events are placed in (before
+    injection) and the training bins only record the same target (`*_train` columns, via a second call); with mode
+    training the roles swap. Other callers pass their own bins (e.g. measure_prep: always the training bins)."""
     out = {"scales": {}, "countMedian": None, "basis": "none"}
     if reference_bins is None or not len(reference_bins):
         return out

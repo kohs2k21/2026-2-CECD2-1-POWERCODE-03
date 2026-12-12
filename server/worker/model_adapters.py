@@ -44,6 +44,19 @@ class ModelNotConfigured(RuntimeError):
     """실행 환경·번들·생성 서비스가 아직 구성되지 않았다."""
 
 
+class AlertBudgetUnreachable(ValueError):
+    """예산 판정선을 정할 수 없다(맨 위 같은 점수 묶음만으로 멈춤 조건을 넘음). `str()`은 코드 그대로다.
+
+    `details` = 멈춘 까닭(`stoppedBy`: 묶음 수 초과 `episodes` | 보정 칸 1% 상한 `share`)과 그때의 수
+    (`calibrationEpisodeLimit`·`topScoreEpisodes`·`topScoreUnits`·`calibrationUnitCount` 등). Trainer가 실패 요약에 싣는다.
+    """
+    code = "alert_budget_unreachable"
+
+    def __init__(self, details: dict[str, Any]):
+        super().__init__(self.code)
+        self.details = details
+
+
 def recommend_features(rows: Sequence[Mapping[str, Any]]):
     """허용된 P 수치 필드 중 충분히 관측된 필드를 안전한 변수로 등록한다."""
     if os.environ.get("FEATURE_DESIGN_PROVIDER", "research") == "research":
@@ -133,7 +146,8 @@ def alert_budget_threshold(scores: Sequence[float], positions: Sequence[tuple[in
       (틈 = 뒤 분 − 앞 분 − 1 ≤ 10이면 같은 묶음). 한 단위마다 이웃 11분만 보므로 정렬을 빼면 선형이다(O(U log U))
     - 허용 묶음 수 = max(1, ⌊예산 × 보정 분 / 1440⌋), 보정 분 = 마지막 분 − 첫 분 + 1(정수 산술)
     - 멈춤: 묶음 수가 허용을 넘거나(`episodes`) 경보 단위가 보정 단위의 1%를 넘으면(`share`) 그 점수 묶음 앞에서 멈춘다.
-      맨 위 점수 묶음부터 넘으면 쓸 수 있는 판정선이 없으므로 `alert_budget_unreachable`(경보 없는 판정선으로 대신하지 않음)
+      맨 위 점수 묶음부터 넘으면 쓸 수 있는 판정선이 없으므로 `AlertBudgetUnreachable`(코드 `alert_budget_unreachable`,
+      경보 없는 판정선으로 대신하지 않음)
     """
     if len(scores) != len(positions) or not scores:
         raise ValueError("invalid_calibration_rows")
@@ -176,7 +190,11 @@ def alert_budget_threshold(scores: Sequence[float], positions: Sequence[tuple[in
             break
         threshold, episodes, count = level, level_episodes, level_count
     if threshold is None:
-        raise ValueError("alert_budget_unreachable")
+        # 맨 위 점수 묶음에서 멈췄으므로 level_episodes·level_count가 그 묶음만의 수다.
+        raise AlertBudgetUnreachable({
+            "stoppedBy": stopped, "alertBudgetPerDay": alert_budget_per_day, "calibrationMinutes": span,
+            "calibrationEpisodeLimit": limit, "topScoreEpisodes": level_episodes, "topScoreUnits": level_count,
+            "calibrationUnitCount": total, "maxAlertShare": MAX_ALERT_SHARE_PERCENT / 100})
     return {"value": threshold, "calibrationMinutes": span, "calibrationDays": round(span / MINUTES_PER_DAY, 6),
             "calibrationEpisodeLimit": limit, "calibrationEpisodes": episodes, "calibrationAlertUnits": count,
             "calibrationUnitCount": total, "maxAlertShare": MAX_ALERT_SHARE_PERCENT / 100, "stoppedBy": stopped}

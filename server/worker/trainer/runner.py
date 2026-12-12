@@ -483,7 +483,14 @@ def _execute(conn: Any, job: dict[str, Any], attempt_id: uuid.UUID,
             training_started = time.monotonic()
             # 어댑터는 레지스트리가 model_adapters 함수에 늦게 바인딩한다(현재 ml:iforest → train_iforest).
             fit_kwargs = {"preprocessing": preprocessing} if preprocessing is not None else {}
-            result = training_method.adapter.fit(prepared, names, str(output), parameters=training_parameters, **fit_kwargs)
+            try:
+                result = training_method.adapter.fit(prepared, names, str(output), parameters=training_parameters, **fit_kwargs)
+            except model_adapters.AlertBudgetUnreachable as unreachable:
+                # 재시도해도 같은 점수라 종료 실패. 왜 멈췄는지(예산 초과·1% 상한)와 그때의 수를 실패 요약에 남긴다.
+                _finish(conn, message, job, attempt_id, attempt_token, None, unreachable.code, True,
+                        failure_summary={"snapshotId": str(snapshot.id), "splitCounts": snapshot.counts,
+                                         "methodId": training_method.method_id, "alertBudget": unreachable.details})
+                return {"_finalized": True}
             training_ms = (time.monotonic()-training_started)*1000
             required = {"modelPath", "fitPath", "formatVersion", "runtimeVersion", "thresholdSpec"}
             if not isinstance(result, dict) or not required.issubset(result) or not isinstance(result["thresholdSpec"], dict):

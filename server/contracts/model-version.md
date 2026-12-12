@@ -119,6 +119,7 @@ Status: draft
   - 보정 행 점수를 (키, 분)마다 최대값 한 칸으로 모은다. 같은 키에서 경보 칸 사이 빈 분이 10분 이하면 한 묶음(시계열 경보 묶음과 같은 규칙)
   - 허용 묶음 수 = max(1, ⌊예산 × 보정 분 수 / 1440⌋)(보정 분 수 = 첫 칸~끝 칸 분 + 1). 보정 기간이 하루보다 짧으면 비례로 줄고 최소 1
   - 높은 점수부터 같은 점수 칸 묶음 단위로 내리며, 묶음 수가 허용 수를 넘거나 경보 칸이 보정 칸의 1%를 넘기 직전의 점수가 판정선(같은 점수는 함께 켜지거나 함께 꺼짐). 맨 위 같은 점수 칸만으로 넘으면 학습 실패 **`alert_budget_unreachable`**(다른 정책으로 대신하지 않음)
+  - 이 실패의 작업 `result_summary` = `{snapshotId, splitCounts, methodId, alertBudget:{stoppedBy:"episodes"|"share", alertBudgetPerDay, calibrationMinutes, calibrationEpisodeLimit, topScoreEpisodes, topScoreUnits, calibrationUnitCount, maxAlertShare}}` — 멈춘 까닭(묶음 수 초과·보정 칸 1% 상한), 허용 묶음 수, 맨 위 같은 점수 묶음의 묶음 수·칸 수, 보정 칸 수
   - `thresholdSpec` = `{direction, value, policy, alertBudgetPerDay, calibrationMinutes, calibrationDays, calibrationEpisodeLimit, calibrationEpisodes, calibrationAlertUnits, calibrationUnitCount, maxAlertShare:0.01, stoppedBy:"none"|"episodes"|"share", referenceCount, rowsWithoutTimeOrKey, scoreP95, scoreP99}`(점수 분위수는 보정 행 점수)
 - 화면은 학습 초안에서 두 정책 중 하나를 고르고(기본 P99), 버전 상세 판정선에 `value`·`scoreP95`·`scoreP99`를 나란히 보인다([models-ui.md](models-ui.md))
 

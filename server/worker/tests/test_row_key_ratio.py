@@ -2,7 +2,7 @@
 
 - 특성 계산: 키 있음·학습에 없던 키(어댑터 중앙값 대체, 근거 표시)·어댑터도 없음·중앙값 0·처리시간 결측·처리 ID 없음
 - 상태 v1/v2 검증, Trainer(`feature_fit.transform`)와 Detector(fit 산출물을 읽는 `transform_iforest_features_with_basis`)가 같은 값
-- 예산 판정선: 손 계산 사례, 같은 점수 묶음 초과 → `alert_budget_unreachable`, p95·p99 기록, 학습→채점 끝까지(DB 없음)
+- 예산 판정선: 손 계산 사례, 같은 점수 묶음 초과 → `alert_budget_unreachable`(실패 세부: 묶음 초과·1% 상한), p95·p99 기록, 학습→채점 끝까지(DB 없음)
 """
 from __future__ import annotations
 
@@ -234,8 +234,14 @@ class AlertBudgetThreshold(unittest.TestCase):
 
     def test_top_tie_over_budget_is_a_training_failure(self):
         rows = [(0.9, 0, "a"), (0.9, 0, "b"), (0.9, 0, "c")] + FILLER
-        with self.assertRaisesRegex(ValueError, "^alert_budget_unreachable$"):
+        with self.assertRaisesRegex(ValueError, "^alert_budget_unreachable$") as raised:
             budget(rows, 2)
+        # 실패 세부: 맨 위 .9 묶음(키 3개 = 묶음 3, 칸 3)이 허용 2를 넘어 멈춤. 보정 칸 = 3 + FILLER 1001.
+        self.assertIsInstance(raised.exception, model_adapters.AlertBudgetUnreachable)
+        self.assertEqual(raised.exception.details,
+                         {"stoppedBy": "episodes", "alertBudgetPerDay": 2, "calibrationMinutes": 1440,
+                          "calibrationEpisodeLimit": 2, "topScoreEpisodes": 3, "topScoreUnits": 3,
+                          "calibrationUnitCount": 1004, "maxAlertShare": 0.01})
         self.assertEqual(budget(rows, 3)["value"], 0.9)
 
     def test_alert_share_cap(self):
@@ -247,8 +253,13 @@ class AlertBudgetThreshold(unittest.TestCase):
                          (1.0 - 9 / 100, 1, 10, "share"))
         # 맨 위 같은 점수 묶음(15단위)만으로 1%를 넘으면 쓸 판정선이 없다.
         tied = [(0.9, minute, "busy") for minute in range(15)] + [(0.01, 30 + index, f"q{index}") for index in range(985)]
-        with self.assertRaisesRegex(ValueError, "^alert_budget_unreachable$"):
+        with self.assertRaisesRegex(ValueError, "^alert_budget_unreachable$") as raised:
             budget(tied, 1440)
+        # 실패 세부: 묶음은 1개라 허용(보정 0~1014분 = 1015분 → 1440 × 1015 // 1440 = 1015) 안이지만 칸 15 > 1000의 1%.
+        self.assertEqual(raised.exception.details,
+                         {"stoppedBy": "share", "alertBudgetPerDay": 1440, "calibrationMinutes": 1015,
+                          "calibrationEpisodeLimit": 1015, "topScoreEpisodes": 1, "topScoreUnits": 15,
+                          "calibrationUnitCount": 1000, "maxAlertShare": 0.01})
 
 
 def timed_rows(count=900, *, spike_every=None):

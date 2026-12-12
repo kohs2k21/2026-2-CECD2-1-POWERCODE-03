@@ -93,7 +93,7 @@ const PARAMETER_TEXT: Record<string, { label: string; meaning: string }> = {
   max_samples: { label: "트리당 표본", meaning: "트리 하나가 보는 행 수" },
   contamination: { label: "contamination", meaning: "이상 비율 가정" },
   random_state: { label: "seed", meaning: "재현용 난수 seed" },
-  thresholdPolicy: { label: "판정선 기준", meaning: "학습 내부 P99: 학습 행 일부의 점수 99번째 백분위 초과 · 하루 경보 예산: 학습 기간 마지막 20%에서 하루 경보 묶음 수가 예산 이하인 가장 낮은 점수 초과" },
+  thresholdPolicy: { label: "판정선 기준", meaning: "학습 내부 P99: 학습 행 일부의 점수 99번째 백분위 이상 · 하루 경보 예산: 학습 기간 마지막 20%에서 하루 경보 묶음 수가 예산 이하인 가장 낮은 점수 이상" },
   alertBudgetPerDay: { label: "하루 경보 예산", meaning: "하루에 허용할 경보 묶음 수(같은 키에서 10분 안에 이어진 경보는 한 묶음)" },
   k: { label: "군집 수 K", meaning: "군집 중심 개수" },
   batch_size: { label: "배치 크기", meaning: "미니배치 행 수" },

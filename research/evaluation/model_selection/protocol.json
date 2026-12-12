@@ -997,6 +997,63 @@
         "causeCard": "fm_row_platform_low",
         "publicSource": "timeeval-gutentag 1.5.0 AnomalyPlatform",
         "note": "4-b attempt 4, reference (coordinator decision 2026-12-12: not counted, fit to the definition not shown): elapsed set to a constant short value inside the key's usual range whatever the row's place in its transaction. Its blocking checks pass on the tuning day, but (1) only END of S rows moves, the result column stays; (2) elapsed alone separates it (single-value AUC 0.94-0.99) while the offset does not (0.50); (3) the recorded pair (log_elapsed, predecessor_gap) is below the FM line at hard and medium; (4) the rank-correlation condition and GR 1.0 hold by construction; so in substance it is a 10-minute elapsed drop (1-b turned over). The definition names a mismatch with the RESULT, which the row FM pair does not contain (true of the earlier 4-b cells as well)"
+      },
+      {
+        "generator": "pygod",
+        "type": "feature_mismatch_contextual",
+        "userType": "feature_mismatch",
+        "subType": "4-b",
+        "frame": "row",
+        "role": "candidate",
+        "attempt": 5,
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "original",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: PyGOD gen_contextual_outlier rule (each outlier node takes the attribute of the farthest of k random candidate nodes, in place, in order), numpy draws instead of torch",
+          "nodes": "structure_change: node = an eligible row of one key (S row, later row of a multi-row transaction: the FM row set), attribute = elapsed, context = its place in the transaction (offset, untouched); candidates = every eligible row of the key in the placing segment",
+          "placement": "structure_change: the rows starting in a 10-minute interval of one key are the outlier nodes; START kept, END = START + the substituted elapsed (whole ms)"
+        },
+        "pointChoice": "k (upstream parameter, no upstream default) from a rule written BEFORE the tuning run of this cell: the integer k whose TRAINING-segment simulation (same FM / GR functions on the training day's eligible rows, 500 draws of 30 ten-minute blocks) passes both lines in >= 0.95 of the draws; hard = smallest, easy = largest, medium = lower middle. Training simulation: k 2 0.32, 3 0.998, 4 1.0, 5 1.0, 6 1.0, 7 0.94, 8 0.53, 10 0.008, 20 / 50 0 -> hard 3, medium 4, easy 6. Facts as they happened: a first training sweep (k 2, 5, 10, 20, 50) was seen before the rule was written, the second (k 3, 4, 6, 7, 8) after; no tuning-day run or simulation of this generator before the rule",
+        "definitionFitUnconfirmed": true,
+        "definitionFitText": "blocking checks pass — fit to the definition partly shown (elapsed position [one-sided AUC] does not separate it; GR and rank correlation measured, not by construction; the result column unchanged, the recorded pair (log_elapsed, predecessor_gap) 0.06-0.10 is at the clean floor level, a two-sided single-value check not measured in the run)",
+        "decision": "coordinator 2026-12-12: not counted, for consistency with feature_mismatch_platform_low (result column unchanged, recorded pair at the floor level, two-sided direction not measured)",
+        "causeCard": "fm_row_contextual",
+        "publicSource": "PyGOD (pygod-team/pygod, BSD-2-Clause) pygod/generator/outlier_generator.py at commit 8d05a181ca2f4ac61049893351d2b86e86dd67c6 gen_contextual_outlier (Ding et al. 2019)",
+        "note": "4-b attempt 5 (other public generators, user 2026-12-12 night). Difference from upstream: upstream needs k <= num_nodes - n (check_parameter on the whole graph); here an event is dropped when the key has no more nodes than k (fewer_nodes_than_candidates), the n outlier rows of an event being a small part of the key's nodes. a relation-breaking generator whose substituted values are real values of the key (each value normal) while their fit to the row's place in the transaction is lost. The result column is not touched (the row FM pair has none, as every 4-b cell)"
+      },
+      {
+        "generator": "pygod",
+        "type": "feature_mismatch_contextual_result",
+        "userType": "feature_mismatch",
+        "subType": "4-b",
+        "frame": "row",
+        "role": "candidate",
+        "attempt": 6,
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "original",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: PyGOD gen_contextual_outlier rule on an attribute VECTOR (upstream substitutes the whole attribute vector of the farthest of k candidates), numpy draws instead of torch",
+          "nodes": "structure_change: node = an S or F later row of a multi-row transaction of one key; attribute vector = (elapsed, failed 0/1), each column standardized over the key's nodes in the placing segment (z; a constant column -> 0; upstream takes attributes as given, the scaling is ours so that ms and 0/1 weigh alike); context = the row's place in the transaction (offset, untouched)",
+          "result": "the row takes the source row's elapsed AND result block (STATUS, SUCCESS_COUNT, ERROR_COUNT, TOTAL_COUNT) together. RESPONSE_CODE is not used: it is a TRANSACTION column (no per-step value on PROCESS rows) and categorical, so it can neither enter the row distance nor move with the row",
+          "placement": "structure_change: the rows starting in a 10-minute interval of one key are the outlier nodes; START kept, END = START + the substituted elapsed (whole ms)"
+        },
+        "pointChoice": "k from a rule written BEFORE any simulation or tuning-day run of this cell (the same rule as feature_mismatch_contextual): the integer k whose TRAINING-segment simulation passes both lines (FM >= 0.15, GR >= 0.9) in >= 0.95 of 500 draws of 30 ten-minute blocks; hard = smallest, easy = largest, medium = lower middle. Training simulation: k 2 0.322, 3 0.998, 4 1.0, 5 1.0, 6 1.0, 7 0.932, 8 0.496, 10 0.004, 20 / 50 0 -> hard 3, medium 4, easy 6. In that simulation the status changed for 0.0000-0.0001 of the rows (the training segment has 1 F row among the later rows)",
+        "definitionFitUnconfirmed": true,
+        "definitionFitText": "blocking checks pass — the definition's shape did not appear: no row changed its result (status changed share 0 at every point on the tuning day; the later rows hold 1 F row in each of the training and tuning segments), so the cell acts as feature_mismatch_contextual; the copied (elapsed, result) pair is a real pair of the key by construction, and the judged FM pair has no result column",
+        "decision": "builder 2026-12-12 night, same rule as feature_mismatch_contextual: not counted (definition not shown)",
+        "causeCard": "fm_row_contextual",
+        "publicSource": "PyGOD (pygod-team/pygod, BSD-2-Clause) pygod/generator/outlier_generator.py at commit 8d05a181ca2f4ac61049893351d2b86e86dd67c6 gen_contextual_outlier (Ding et al. 2019)",
+        "note": "4-b attempt 6 (coordinator 2026-12-12 night: the upstream swaps the whole attribute vector, so put the result column in the vector and in the distance, to see whether the definition's shape (elapsed and result not matching) appears). By construction the copied (elapsed, result) pair is a real pair of the key, so the pair itself stays consistent; what breaks is its fit to the row's place in the transaction. The judged FM pair (log_elapsed, tx_start_offset) has no result column, so the verdict cannot show the definition; (elapsed, result) numbers are recorded outside the run, never blocking"
       }
     ],
     "causeCards": {
@@ -1244,6 +1301,15 @@
         "direction": "down: a constant short elapsed inside the usual range",
         "duration": "10 minutes",
         "size": "the key's training S-row elapsed p7.5 / p5 / p2",
+        "causeFit": "weak"
+      },
+      "fm_row_contextual": {
+        "userType": "feature_mismatch",
+        "fault": "external API timeout (source report 3.3 cause column), read as a step whose time no longer fits its place in the transaction: a time that is usual for the step elsewhere (short or long) appears where it does not belong; our reading",
+        "value": "elapsed of later rows of multi-row transactions (10-minute interval of one key)",
+        "direction": "both: the value is another row's usual elapsed, far from the row's own",
+        "duration": "10 minutes",
+        "size": "k = 3 / 4 / 6 candidates (farthest substituted)",
         "causeFit": "weak"
       },
       "path_repeat": {

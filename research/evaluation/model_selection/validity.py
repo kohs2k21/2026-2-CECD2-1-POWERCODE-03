@@ -42,7 +42,8 @@ DIRECTIONS = {"sudden_spike_count": "up", "sudden_spike_count_elapsed": "up", "z
               "feature_mismatch_variance_frontier": "both", "feature_mismatch_platform_low": "down",
               "throughput_decline_creep": "down", "throughput_decline_amplitude": "down",
               "completion_shortfall_platform": "down", "sudden_spike_count_elapsed_mean": "up",
-              "elapsed_spike_amplitude": "up"}
+              "elapsed_spike_amplitude": "up", "feature_mismatch_contextual": "both",
+              "feature_mismatch_contextual_result": "both"}
 # window value per type (G5 / G6): bin channel
 WINDOW_CHANNEL = {"sudden_spike_count": "arrivals", "sudden_spike_count_elapsed": "elapsed_p95",
                   "zero_drop_global": "arrivals", "zero_drop": "arrivals", "gradual_drift": "elapsed_p95",
@@ -1564,7 +1565,8 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
             elif item.cell.type in FM_WINDOW_TYPES and "window" in rules["FM"]:
                 checks["FM"] = check_fm_window(item, normal, rules["FM"], segment)
             elif item.cell.type in ("feature_mismatch_variance", "feature_mismatch_variance_frontier",
-                                    "feature_mismatch_platform_low"):
+                                    "feature_mismatch_platform_low", "feature_mismatch_contextual",
+                                    "feature_mismatch_contextual_result"):
                 # the row check on the GutenTAG row cells (all reference cells: recorded, not claimed; the 4-b platform
                 # cell passes it but its fit to the definition is not shown, protocol definitionFitUnconfirmed)
                 checks["FM"] = check_fm(item, base, normal, rules["FM"], segment)

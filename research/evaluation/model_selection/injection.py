@@ -33,7 +33,7 @@ import numpy as np
 import pandas as pd
 
 from . import _paths, dataset, difficulty, events, realize, windows
-from .generators import adbench, deepalign, gutentag, local_benchmark, numalogic_gen
+from .generators import adbench, deepalign, gutentag, local_benchmark, numalogic_gen, pygod_ctx
 
 _paths.ensure()
 import trend_aggregation as ta  # noqa: E402
@@ -62,6 +62,7 @@ DESIGN_TYPES = {**LOCAL_SCENARIOS, "feature_mismatch_elapsed": "feature_mismatch
                 "sudden_spike_count_elapsed_mean": "sudden_spike_count_elapsed",
                 "elapsed_spike_amplitude": "sudden_spike_count_elapsed",
                 "feature_mismatch_variance": "feature_mismatch", "feature_mismatch_variance_frontier": "feature_mismatch",
+                "feature_mismatch_contextual": "feature_mismatch", pygod_ctx.RESULT_TYPE: "feature_mismatch",
                 "feature_mismatch_platform_low": "feature_mismatch",
                 # 4-c path mismatch (DeepAlign case anomalies, judged by the server relation rules)
                 **{kind: "path_mismatch" for kind in deepalign.KINDS}}
@@ -96,7 +97,7 @@ class Cell:
 
     @property
     def length(self) -> int:
-        if self.generator in ("custom", "adbench", "server_p02", "row_effect", "deepalign"):
+        if self.generator in ("custom", "adbench", "server_p02", "row_effect", "deepalign", "pygod"):
             return FEATURE_MISMATCH_LENGTH
         if self.generator == "gutentag":
             return gutentag.event_length(self.type, self.level)
@@ -1339,7 +1340,7 @@ def _ready_for(cell: Cell, ready: pd.DataFrame, rows: pd.DataFrame, base: datase
     entry = cell_entry(cell, protocol) or {}
     # the GutenTAG variance reference cell changes the same row set as the FM main cell (later rows of multi-row
     # transactions): placed only on keys that have such rows, like the offset spaces
-    if entry.get("space") not in OFFSET_SPACES and cell.type not in gutentag.ROW_ELAPSED_TYPES:
+    if entry.get("space") not in OFFSET_SPACES and cell.type not in gutentag.ROW_ELAPSED_TYPES | pygod_ctx.TYPES:
         return ready
     keep = (rows["status"] == "S").to_numpy() & offset_eligible(rows, base.time_values(segment))
     keys = set(zip(rows.loc[keep, "adapter"], rows.loc[keep, "process"]))
@@ -1489,6 +1490,8 @@ def _realize(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.Dat
         return realize_variance(context, cell, plan, rows)
     if cell.generator == "deepalign":
         return realize_path(context, cell, plan, rows)
+    if cell.generator == "pygod":
+        return realize_contextual(context, cell, plan, rows)
     raise ValueError(f"unknown_generator:{cell.generator}")
 
 
@@ -1726,6 +1729,83 @@ def realize_platform_elapsed(context: BuildContext, cell: Cell, plan: pd.DataFra
            **{reason: 0 for reason in DISCARD_REASONS}, "vectorsConsumedAllDraws": int(sum(r["rows"] for r in records)),
            "vectorsDiscardedAllDraws": 0, "discardShare": 0.0, "droppedEvents": dropped,
            "rowsPlaced": int(sum(r["rows"] for r in records))}
+    return Realization(pd.DataFrame(records), subset, rows.iloc[0:0], log=log)
+
+
+def realize_contextual(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame) -> Realization:
+    """PyGOD contextual outliers on rows (4-b, `pygod_ctx`): the nodes = every eligible row of the event key in the
+    placing segment (S row, later row of a multi-row transaction: the FM row set, as `realize_variance`), attribute =
+    elapsed (END - START, so an earlier event of the batch on the key is seen, as upstream's in-place loop). The rows
+    STARTING in the event's 10-minute interval are the outlier nodes; each takes the elapsed of the farthest of k
+    candidate nodes (`pygod_ctx.substitute`, k = `pygod_ctx.K_POINTS` of the point). START kept, END = START + the
+    new elapsed (whole ms, at least MIN_ELAPSED_MS).
+    The (elapsed, result) cell (`pygod_ctx.RESULT_TYPE`): nodes are the S AND F rows of that set, the attribute vector
+    is (elapsed, failed 0/1) standardized over the key's nodes (`pygod_ctx.standardize`), and the row takes the source
+    row's elapsed and result block (`pygod_ctx.RESULT_COLUMNS`) together (`pygod_ctx.substitute_source`)."""
+    base, segment = context.base, context.segment
+    times = base.time_values(segment)
+    k = pygod_ctx.K_POINTS[cell.level]
+    with_result = cell.type == pygod_ctx.RESULT_TYPE
+    subset = _key_rows(rows, zip(plan["adapter"], plan["process"])).copy()
+    statuses = ["S", "F"] if with_result else ["S"]
+    eligible = (subset["status"].isin(statuses).to_numpy() & subset["elapsed_ms"].notna().to_numpy()
+                & (subset["elapsed_ms"] >= 0).to_numpy() & offset_eligible(subset, times))
+    records, dropped = [], {}
+    for item in plan.itertuples(index=False):
+        end = int(item.start_bin) + FEATURE_MISMATCH_LENGTH - 1
+        of_key = eligible & (subset["adapter"] == item.adapter).to_numpy() & (subset["process"] == item.process).to_numpy()
+        nodes = subset.index[of_key]
+        in_interval = ((subset.loc[nodes, "start_bin"] >= item.start_bin).to_numpy()
+                       & (subset.loc[nodes, "start_bin"] <= end).to_numpy() & subset.loc[nodes, "event_id"].isna().to_numpy())
+        positions = np.flatnonzero(in_interval)
+        if not len(positions):
+            dropped[item.event_id] = "no_row_in_interval"
+            continue
+        if len(nodes) <= k:
+            dropped[item.event_id] = "fewer_nodes_than_candidates"
+            continue
+        x = (subset.loc[nodes, "endTime"] - subset.loc[nodes, "startTime"]).dt.total_seconds().to_numpy() * 1000.0
+        rng = np.random.default_rng(_seed(context.seed, cell.id, item.event_id))
+        candidates = pygod_ctx.draw_candidates(rng, len(nodes), len(positions), k)
+        status_moved = np.zeros(len(positions), bool)
+        moved_columns: dict[str, np.ndarray] = {}
+        if with_result:
+            failed = (subset.loc[nodes, "status"] == "F").to_numpy(dtype="float64")
+            source = pygod_ctx.substitute_source(pygod_ctx.standardize(np.column_stack([x, failed])), positions,
+                                                 candidates)[positions]
+            new = x[source]
+            index = nodes[positions]
+            from_rows = nodes[source]
+            for column in pygod_ctx.RESULT_COLUMNS:  # the whole result block moves; each column that differs is marked
+                if column in subset:
+                    new_values = subset.loc[from_rows, column].to_numpy()
+                    before, after = pd.Series(subset.loc[index, column].to_numpy()), pd.Series(new_values)
+                    same = (before.eq(after).fillna(False) | (before.isna() & after.isna())).to_numpy(dtype=bool)
+                    moved_columns[column] = ~same
+                    subset.loc[index, column] = new_values
+            status_moved = moved_columns.get("status", status_moved)
+        else:
+            new = pygod_ctx.substitute(x, positions, candidates)[positions]
+            index = nodes[positions]
+        values = np.maximum(np.round(new), float(MIN_ELAPSED_MS))
+        subset.loc[index, "endTime"] = subset.loc[index, "startTime"] + pd.to_timedelta(values, unit="ms")
+        realize._refresh_bins(subset, index)
+        realize._mark(subset, index, item.event_id, "endTime")
+        for column, moved in moved_columns.items():
+            if moved.any():
+                realize._mark(subset, index[moved], item.event_id, column)
+        records.append({"event_id": item.event_id, "adapter": item.adapter, "process": item.process,
+                        "start_bin": int(item.start_bin), "end_bin": end, "rows": int(len(index)),
+                        "candidates_k": k, "nodes": int(len(nodes)), "reference_basis": "key_placing_segment_rows",
+                        "upstream_parameter": float(k), "rows_unchanged": int((values == np.round(x[positions])).sum()),
+                        "rows_status_changed": int(status_moved.sum()),
+                        "rows_result_block_changed": int(np.logical_or.reduce([*moved_columns.values(), np.zeros(len(positions), bool)]).sum()),
+                        "strength_rule": pygod_ctx.strength_rule(cell.level, cell.type)})
+    subset["injected"] = subset["event_id"].notna()
+    placed = int(sum(r["rows"] for r in records))
+    log = {"vectorsUsed": placed, "vectorsDiscarded": 0, **{reason: 0 for reason in DISCARD_REASONS},
+           "vectorsConsumedAllDraws": placed, "vectorsDiscardedAllDraws": 0, "discardShare": 0.0,
+           "droppedEvents": dropped, "rowsPlaced": placed}
     return Realization(pd.DataFrame(records), subset, rows.iloc[0:0], log=log)
 
 

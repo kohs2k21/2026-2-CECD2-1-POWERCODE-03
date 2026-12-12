@@ -849,6 +849,93 @@ def check_g7(data: CellData, rules: Mapping, midnight_guard: int) -> dict:
     return {"applies": False, "pass": None, "reason": "not_applicable"}
 
 
+# ---------------------------------------------------------------- AB: abrupt change (2-a / 2-b; recorded for 3-b)
+
+ABRUPT_SUBTYPES = ("2-a", "2-b")
+
+
+def _constant_level(cell_type: str, event) -> float:
+    """The constant target level of an event: 0 for a full stop; fraction x key median for a drop (g7_target_arrivals,
+    else target_multiple x count_median). Never the generator's per-minute target."""
+    if cell_type in ZERO_TYPES:
+        return 0.0
+    level = pd.to_numeric(pd.Series([event.get("g7_target_arrivals")]), errors="coerce").iloc[0]
+    if not np.isfinite(level):
+        multiple = pd.to_numeric(pd.Series([event.get("target_multiple")]), errors="coerce").iloc[0]
+        median = pd.to_numeric(pd.Series([event.get("count_median")]), errors="coerce").iloc[0]
+        level = multiple * median if np.isfinite(multiple) and np.isfinite(median) else np.nan
+    return float(level)
+
+
+def check_abrupt(data: CellData, base: dataset.Base, rules: Mapping, segment: str, record_only: bool = False) -> dict:
+    """AB (protocol validity.AB, user decision 2026-12-12): the drop is reached within the first windowMinutes minutes
+    (constant level) and most of the event's change is already there (early share vs the preceding normal minutes).
+    Blocking for 2-a / 2-b; `record_only` (3-b) computes the same numbers with pass None (never a pass condition)."""
+    _refuse_eval(segment, "AB")
+    entry = data.entry or {}
+    if entry.get("frame") != "window" or not len(data.bins) or not len(data.events):
+        return {"applies": True, "pass": None if record_only else False, "reason": "no_event_bins"}
+    width, before_n = int(rules["windowMinutes"]), int(rules["normalMinutes"])
+    low, high = rules["reachRatio"]
+    clean = base.bins[segment]
+    keys = set(zip(data.events["adapter"], data.events["process"]))
+    clean = clean[np.fromiter(((a, p) in keys for a, p in zip(clean["adapter"], clean["process"])), bool, len(clean))]
+    series = {key: group.set_index("bin")["arrivals"] for key, group in clean.groupby(["adapter", "process"], sort=False)}
+    by_event = {row["event_id"]: row for row in data.events.to_dict("records")}
+    reached, early, counterfactual = [], [], []
+    not_judged = {"no_constant_level": 0, "no_active_minute": 0}
+    no_drop = 0
+    for event_id, group in data.bins.groupby("event_id"):
+        event = by_event.get(event_id)
+        if event is None:
+            continue
+        group = group.sort_values("bin")
+        first = group.head(width)
+        after = first["arrivals"].to_numpy(dtype="float64")
+        level = _constant_level(data.cell.type, event)
+        if data.cell.type in ZERO_TYPES:
+            active = (first["arrivals_before"].to_numpy(dtype="float64") > 0 if "arrivals_before" in first
+                      and first["arrivals_before"].notna().all() else np.ones(len(first), bool))
+            if not active.any():
+                not_judged["no_active_minute"] += 1
+                reached.append(False)
+            else:
+                reached.append(bool(((after == 0) & active).any()))
+        elif not (np.isfinite(level) and level > 0):
+            not_judged["no_constant_level"] += 1
+            reached.append(False)
+        else:
+            ratio = after / level
+            reached.append(bool(((ratio >= low) & (ratio <= high)).any()))
+        start = int(group["bin"].iloc[0])
+        key = (event["adapter"], event["process"])
+        before = series.get(key)
+        normal = float(before.reindex(range(start - before_n, start)).fillna(0.0).mean()) if before is not None else 0.0
+        whole = normal - float(group["arrivals"].mean())
+        if whole > 0:
+            early.append((normal - float(np.mean(after))) / whole)
+        else:
+            no_drop += 1
+        if "arrivals_before" in group and group["arrivals_before"].notna().all():
+            drop = group["arrivals_before"].to_numpy(dtype="float64") - group["arrivals"].to_numpy(dtype="float64")
+            if drop.mean() > 0:
+                counterfactual.append(float(drop[:width].mean() / drop.mean()))
+    if not reached:
+        return {"applies": True, "pass": None if record_only else False, "reason": "no_event_bins"}
+    reach_share = float(np.mean(reached))
+    early_median = float(np.median(early)) if early else None
+    would_pass = bool(reach_share >= rules["minReachShare"] and early_median is not None
+                      and early_median >= rules["minEarlyShare"])
+    return {"applies": True, "pass": None if record_only else would_pass,
+            **({"recordOnly": True, "wouldPass": would_pass} if record_only else {}),
+            "reachShare": reach_share, "events": int(len(reached)), "eventsNotJudged": not_judged,
+            "earlyShareEventMedian": early_median, "earlyShareEvents": int(len(early)), "eventsWithoutDrop": int(no_drop),
+            "earlyShareCounterfactualMedian": float(np.median(counterfactual)) if counterfactual else None,
+            "windowMinutes": width, "normalMinutes": before_n, "minReachShare": rules["minReachShare"],
+            "minEarlyShare": rules["minEarlyShare"],
+            "level": "0 (full stop)" if data.cell.type in ZERO_TYPES else "fraction x key median (constant)"}
+
+
 # ---------------------------------------------------------------- GR: changed values inside the usual range (4-a / 4-b)
 
 RANGE_SUBTYPES = ("4-a", "4-b")
@@ -1335,6 +1422,11 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
                 checks["FM"] = check_fm(item, base, normal, rules["FM"], segment)
             if (item.entry or {}).get("subType") in RANGE_SUBTYPES and "GR" in rules:
                 checks["GR"] = check_range(item, base, rules["GR"], segment)
+            sub = (item.entry or {}).get("subType")
+            if "AB" in rules and sub in rules["AB"]["subTypes"]:
+                checks["AB"] = check_abrupt(item, base, rules["AB"], segment)
+            elif "AB" in rules and sub in rules["AB"].get("recordOnlySubTypes", ()):
+                checks["AB"] = check_abrupt(item, base, rules["AB"], segment, record_only=True)
         if side_on:  # report value: not in `blocking`, so it never decides a status
             removed = pd.DataFrame({"uid": item.removed, "batch": item.removed_batch}) if len(item.removed) \
                 else pd.DataFrame(columns=["uid", "batch"])
@@ -1396,6 +1488,7 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
 
 PUBLIC_PASS, CUSTOM_PASS, NOT_MADE = "public_generator_pass", "custom_only_pass", "not_made"
 BY_CONSTRUCTION_WORDS = "크기 맞춤으로 통과 — G7은 구성상 1, 실현 확인만 함"
+BY_DEFINITION_WORDS = "공개 생성기로 통과 — 정의상 모양, 실현 확인 + 급변 확인"
 SUBTYPE_WORDS = {PUBLIC_PASS: "공개 생성기로 통과", CUSTOM_PASS: "직접 구현으로만 통과", NOT_MADE: "만들지 못함",
                  "not_run": "이번 실행에 칸 없음"}
 
@@ -1418,6 +1511,8 @@ def _shape_checked(cell: Mapping) -> bool:
         if cell.get("frame") == "window":
             return ((checks.get("GR") or {}).get("landing") or {}).get("recorded") is True
         return True
+    if cell.get("subType") in ABRUPT_SUBTYPES and (checks.get("AB") or {}).get("pass") is not True:
+        return False  # 2-a / 2-b: G7 and the abrupt-change check (a result from before AB is not a shape check)
     g7 = checks.get("G7") or {}
     return bool(g7.get("applies")) and g7.get("pass") is True
 
@@ -1441,14 +1536,17 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     frame_of = {(e["generator"], e["type"]): e.get("frame") for e in protocol["injection"]["cells"]}
     # cells whose G7 is 1 by construction (protocol cell field shapeCheckByConstruction): listed, never counted
     construction = {(e["generator"], e["type"]) for e in protocol["injection"]["cells"]
-                    if e.get("shapeCheckByConstruction")}
+                    if e.get("shapeCheckByConstruction") and not e.get("byConstructionCounted")}
+    # shape by definition (platform cells, byConstructionCounted names the extra check, e.g. AB): counted, marked
+    definition = {(e["generator"], e["type"]) for e in protocol["injection"]["cells"]
+                  if e.get("shapeCheckByConstruction") and e.get("byConstructionCounted")}
     attempt_of = {(e["generator"], e["type"]): int(e.get("attempt", 1)) for e in protocol["injection"]["cells"]}
     groups: dict[tuple, list] = {}
     attempts_seen: dict[str, int] = {}
     for cell_id, cell in cells.items():
         key = (cell.get("generator"), cell.get("type"))
         cell = {**cell, "subType": cell.get("subType") or lookup.get(key), "frame": cell.get("frame") or frame_of.get(key),
-                "byConstruction": key in construction}
+                "byConstruction": key in construction, "byDefinition": key in definition}
         if not cell.get("subType") or cell.get("pointKind") == "reference":
             continue
         name = subtype_cell_name(cell_id)
@@ -1470,14 +1568,20 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
         unchecked = sorted(name for name, (mod, items) in mine.items()
                            if name not in passing and all(_cell_passes(c) for c in items))
         public = sorted(n for n, m in passing.items() if m != "custom")
+        defined = sorted(n for n in passing if mine[n][1] and mine[n][1][0].get("byDefinition"))
         custom = sorted(n for n, m in passing.items() if m == "custom")
         verdict = "not_run" if not everything else PUBLIC_PASS if public else CUSTOM_PASS if custom else NOT_MADE
-        out[sub] = {"category": spec["category"], "name": spec["name"], "verdict": verdict, "words": SUBTYPE_WORDS[verdict],
+        words = SUBTYPE_WORDS[verdict]
+        if verdict == PUBLIC_PASS and public and all(n in defined for n in public):
+            words = BY_DEFINITION_WORDS  # every public pass is a shape-by-definition cell (counted with AB)
+        out[sub] = {"category": spec["category"], "name": spec["name"], "verdict": verdict, "words": words,
                     "passingPublic": public, "passingCustom": custom, "passingWithoutShapeCheck": unchecked,
                     "passingReferenceOnly": reference_ok,
                     # G7 is 1 by construction (the generator sizes to the target mean and the realization matches each
                     # minute): shown as BY_CONSTRUCTION_WORDS, never counted
                     "passingByConstruction": by_construction, "byConstructionWords": BY_CONSTRUCTION_WORDS,
+                    # shape by definition, counted (AB passed too): listed with BY_DEFINITION_WORDS
+                    "passingByDefinition": defined,
                     "notPassing": sorted([n for n in mine if n not in passing and n not in unchecked]
                                          + [n for n, (m, r, items) in everything.items() if r != "reference"
                                             and items and items[0].get("byConstruction") and n not in by_construction]),

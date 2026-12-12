@@ -1,5 +1,5 @@
 {
-  "version": "model-selection-protocol-v10",
+  "version": "model-selection-protocol-v11",
   "note": "No customer values here. Data paths and split dates are passed on the command line (--process, --transaction, --splits).",
   "splitsFileExample": {
     "note": "Fictitious dates; the real file lives outside Git and is passed with --splits. Plans: main (default) and later (sensitivity); the old plan with whole-system zero-traffic tuning days is not used",
@@ -679,7 +679,10 @@
         },
         "causeCard": "zero_drop_platform",
         "publicSource": "timeeval-gutentag 1.5.0 AnomalyPlatform",
-        "note": "public-original cross-check of the full stop: the claim cell of a zero_drop_global point that fails G7 stays the full-stop fallback (validity.fallbackSwitch unchanged); zero_drop_global keeps its own G7"
+        "note": "public-original cross-check of the full stop: the claim cell of a zero_drop_global point that fails G7 stays the full-stop fallback (validity.fallbackSwitch unchanged); zero_drop_global keeps its own G7",
+        "shapeCheckByConstruction": true,
+        "byConstructionCounted": "AB",
+        "shapeCheckByConstructionText": "shape by definition: the platform fills the interval with the target level from its first minute, so G7 confirms the realization; counted as a public-generator pass only with the abrupt-change check AB (user decision 2026-12-12, option (나))"
       },
       {
         "generator": "gutentag",
@@ -702,7 +705,10 @@
         },
         "causeCard": "sharp_drop_platform",
         "publicSource": "timeeval-gutentag 1.5.0 AnomalyPlatform",
-        "note": "급감 (a large non-zero drop), split from Zero-Drop (user decision 2026-12-12); judged by its own G7 (validity.G7.sharp_drop). zero_drop_global is not renamed and keeps the zero-share G7"
+        "note": "급감 (a large non-zero drop), split from Zero-Drop (user decision 2026-12-12); judged by its own G7 (validity.G7.sharp_drop). zero_drop_global is not renamed and keeps the zero-share G7",
+        "shapeCheckByConstruction": true,
+        "byConstructionCounted": "AB",
+        "shapeCheckByConstructionText": "shape by definition: the platform fills the interval with the target level from its first minute, so G7 confirms the realization; counted as a public-generator pass only with the abrupt-change check AB (user decision 2026-12-12, option (나))"
       },
       {
         "generator": "gutentag",
@@ -1330,14 +1336,14 @@
           "name": "full stop",
           "definition": "arrivals become 0",
           "cause": "L4 disconnection, process down",
-          "shapeCheck": "G7.zero_drop"
+          "shapeCheck": "G7.zero_drop + AB (abrupt change, blocking)"
         },
         "2-b": {
           "category": "zero_drop",
           "name": "sharp drop",
           "definition": "arrivals fall to 1/2..1/5, not 0",
           "cause": "some nodes down",
-          "shapeCheck": "G7.sharp_drop"
+          "shapeCheck": "G7.sharp_drop + AB (abrupt change, blocking)"
         },
         "3-a": {
           "category": "gradual_drift",
@@ -1394,7 +1400,8 @@
       "G5",
       "G7",
       "FM",
-      "GR"
+      "GR",
+      "AB"
     ],
     "display": [
       "G4",
@@ -1598,6 +1605,28 @@
         "text": "window relation check, blocking (FM): the same numbers as the row check (densityQuantile, minRelationOutShare, minNormalRowsPerKey, maxNormalRowsPerKey) on the event key's (arrivals, completions) per minute. Normal = the key's active minutes of the segment before injection; injected = the event minutes whose arrivals or completions the generator targeted. A minute of a key whose KDE cannot be fitted (too few minutes, a single value, singular spread) counts as not broken, as in the row check; such keys are counted (keysNotJudged). Pass = relation-out share >= minRelationOutShare AND |Spearman| of the key-centred pair on injected minutes < on normal minutes. The row FM numbers are not changed"
       },
       "text": "Row check: the FM main cell (the GutenTAG variance reference cell records it, never claimed). Per key a Gaussian KDE on half of the key's normal (pair) values of the segment (standardized); the normal and the key reference are the injected row set (later rows of transactions of two or more rows). A point is 'outside the relation' when its density is below the densityQuantile of that half's densities. Pass = relation-out share over every injected row (a row that could not be judged counts as not broken) >= minRelationOutShare AND |Spearman| of the pair on injected rows < |Spearman| on the same keys' normal rows (both key-centred). Recorded: per event relation-out share, per column single-value AUC, the normal floor on the other half, the share of injected rows whose elapsed changed by 1 ms or more"
+    },
+    "AB": {
+      "subTypes": [
+        "2-a",
+        "2-b"
+      ],
+      "recordOnlySubTypes": [
+        "3-b"
+      ],
+      "windowMinutes": 2,
+      "normalMinutes": 10,
+      "reachRatio": [
+        0.75,
+        1.25
+      ],
+      "minReachShare": 0.9,
+      "minEarlyShare": 0.75,
+      "decided": "user decision 2026-12-12 (check approved, option (나)); the numbers are the builder's proposal with the reasons in windowNote / earlyNote",
+      "text": "AB (abrupt change), blocking for sub-types 2-a and 2-b, recorded only (never a pass condition) for 3-b. Per event: (1) reach — within the first windowMinutes minutes of the event at least one minute is at the CONSTANT target level: full stop = 0 arrivals in a minute that had arrivals before the injection; sharp drop = realized arrivals / (fraction x key median, event column g7_target_arrivals, or target_multiple x count_median) inside reachRatio; an event that cannot be judged (no constant level, no active minute) counts as not reached. Pass part 1 = share of events reached >= minReachShare. (2) early share — N = mean clean arrivals of the normalMinutes minutes just before the event (segment bins before injection, missing minute = 0); early share = (N - mean realized arrivals of the first windowMinutes minutes) / (N - mean realized arrivals over the whole event); an event without a drop (denominator <= 0) is left out and counted. Pass part 2 = event median early share >= minEarlyShare. Recorded beside it: the same share against the clean same minutes (earlyShareCounterfactual). Tuning segment only (as G4..G6, FM, GR)",
+      "windowNote": "2 minutes: arrivals are binned by START minute and a platform starts at a minute boundary, so a step shows in minute 1; the second minute allows a step that starts inside the first minute. Shorter than the shortest full stop (Hard 3 minutes) and far shorter than the 3-b ramp (54 of 60 minutes)",
+      "earlyNote": "0.75: an ideal step gives 1 (the first minutes already sit at the event's level); a linear ramp over L minutes gives about 3 / (L + 1) (first two minutes average 1.5 / L of the full drop, the event average about half of it; about 0.05 for the 3-b ramp of 54 of 60 minutes, 0.27 even for a 10-minute ramp), so 0.75 separates a step from any ramp of 4 minutes or longer while leaving room for whole-row rounding on low-count keys",
+      "selfCheck": "not passing by construction for any generator: the reach level is a constant (0, or fraction x key median), never the generator's per-minute target, and the early share compares the first minutes with the event's own mean against the preceding normal minutes; a ramp or a late step fails (tests). For the platform cells the shape is abrupt by definition (they are marked shapeCheckByConstruction with byConstructionCounted AB): AB confirms the realized minutes, not a property the generator could miss"
     },
     "GR": {
       "subTypes": [

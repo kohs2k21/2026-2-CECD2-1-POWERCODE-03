@@ -73,6 +73,7 @@ def table(paths: Sequence[Path]) -> pd.DataFrame:
                      "passingWithoutShapeCheck": "; ".join(value["passingWithoutShapeCheck"]),
                      "passingReferenceOnly": "; ".join(value["passingReferenceOnly"]),
                      "passingByConstruction": "; ".join(value["passingByConstruction"]),
+                     "passingByDefinition": "; ".join(value.get("passingByDefinition", [])),
                      "notPassing": "; ".join(value["notPassing"]),
                      "attempts": "; ".join(f"{n}=attempt {a}" for n, a in value["attempts"].items()),
                      # which result file each cell's points came from (a cell can draw points from several files)

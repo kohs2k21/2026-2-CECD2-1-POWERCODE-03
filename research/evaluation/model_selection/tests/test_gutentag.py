@@ -212,7 +212,7 @@ def test_range_check_window_counts_values_outside_training_range():
 
 def test_subtype_summary_verdicts():
     protocol = _paths.load_protocol()
-    g7 = {"G7": {"applies": True, "pass": True}}
+    g7 = {"G7": {"applies": True, "pass": True}, "AB": {"pass": True}}  # 2-a / 2-b also need AB (v11)
     cells = {"gutentag/sharp_drop_platform/hard": {"generator": "gutentag", "type": "sharp_drop_platform", "status": "pass",
                                                    "modification": "structure_change", "pointKind": "judge", "checks": g7},
              "numalogic/zero_drop_global/hard": {"generator": "numalogic", "type": "zero_drop_global",
@@ -340,7 +340,7 @@ def test_subtype_report_reads_validity_files(tmp_path):
 
     body = {"cells": {"gutentag/sharp_drop_platform/hard": {
         "generator": "gutentag", "type": "sharp_drop_platform", "status": "pass", "modification": "structure_change",
-        "pointKind": "judge", "checks": {"G7": {"applies": True, "pass": True}}}}}
+        "pointKind": "judge", "checks": {"G7": {"applies": True, "pass": True}, "AB": {"pass": True}}}}}
     path = tmp_path / "validity.json"
     path.write_text(__import__("json").dumps(body), encoding="utf-8")
     out = subtype_report.table([path]).set_index("subType")
@@ -681,3 +681,74 @@ def test_drift_g7_end_uses_the_constant_target():
     # without the column (cross-check cells): the generator's per-minute target, counted apart
     out = validity.check_g7(_cell_data("drift_mean_creep", events.drop(columns="g7_target_elapsed"), bins), rules, 0)
     assert out["eventsGeneratorEndTarget"] == 1 and out["endRatioEventMedian"] == pytest.approx(0.5)
+
+
+def _ab_world(level_series):
+    """Clean tune bins of key (A, p): 10 arrivals every minute for bins 0..99 (the event sits at 50..)."""
+    import types as pytypes
+
+    clean = pd.DataFrame({"adapter": "A", "process": "p", "bin": np.arange(100), "arrivals": 10.0})
+    return pytypes.SimpleNamespace(bins={"tune": clean, "train": clean})
+
+
+def _ab_data(cell_type, after, g7_target=None, before=10.0):
+    events = pd.DataFrame({"event_id": ["E0"], "adapter": ["A"], "process": ["p"],
+                           "g7_target_arrivals": [g7_target if g7_target is not None else np.nan],
+                           "target_multiple": [np.nan], "count_median": [10.0]})
+    after = np.asarray(after, float)
+    bins = pd.DataFrame({"event_id": "E0", "bin": 50 + np.arange(len(after)), "arrivals": after,
+                         "target_arrivals": after, "arrivals_before": before})
+    cell = injection.Cell("gutentag", cell_type, "medium", None, "parameters_only")
+    return validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {})
+
+
+def test_abrupt_check_passes_a_step_and_fails_a_ramp_or_late_step():
+    rules = _paths.load_protocol()["validity"]["AB"]
+    base = _ab_world(None)
+    step = validity.check_abrupt(_ab_data("sharp_drop_platform", [3.0] * 10, 10 / 3), base, rules, "tune")
+    assert step["pass"] and step["reachShare"] == 1.0 and step["earlyShareEventMedian"] == pytest.approx(1.0)
+    stop = validity.check_abrupt(_ab_data("zero_drop_platform", [0.0] * 3), base, rules, "tune")
+    assert stop["pass"] and stop["reachShare"] == 1.0
+    ramp = np.round(np.linspace(10, 3, 60))  # a 3-b-like decline over 60 minutes
+    out = validity.check_abrupt(_ab_data("sharp_drop_platform", ramp, 10 / 3), base, rules, "tune")
+    assert not out["pass"] and out["reachShare"] == 0.0 and out["earlyShareEventMedian"] < 0.2
+    late = validity.check_abrupt(_ab_data("sharp_drop_platform", [10.0] * 3 + [3.0] * 7, 10 / 3), base, rules, "tune")
+    assert not late["pass"]  # the step comes after the window: neither reached nor early
+
+
+def test_abrupt_check_uses_the_constant_level_not_the_generator_target():
+    """The bins' target_arrivals equal the realized values (a matched generator target), but the constant level
+    (fraction x key median) is 2: realized 5 every minute is a drop, yet it does not reach the level -> fails."""
+    rules = _paths.load_protocol()["validity"]["AB"]
+    out = validity.check_abrupt(_ab_data("sharp_drop_platform", [5.0] * 10, 2.0), _ab_world(None), rules, "tune")
+    assert not out["pass"] and out["reachShare"] == 0.0 and out["earlyShareEventMedian"] == pytest.approx(1.0)
+    # no constant level at all: not judged, counted as not reached
+    out = validity.check_abrupt(_ab_data("sharp_drop_platform", [3.0] * 10, None), _ab_world(None), rules, "tune")
+    assert not out["pass"] and out["eventsNotJudged"]["no_constant_level"] == 1
+
+
+def test_abrupt_check_is_record_only_for_3b():
+    rules = _paths.load_protocol()["validity"]["AB"]
+    ramp = np.round(np.linspace(10, 3, 60))
+    out = validity.check_abrupt(_ab_data("throughput_decline_amplitude", ramp, 10 / 3), _ab_world(None), rules, "tune",
+                                record_only=True)
+    assert out["pass"] is None and out["recordOnly"] and out["wouldPass"] is False
+    status, failed = validity.decide_status("candidate", {"AB": out}, _paths.load_protocol()["validity"]["blocking"])
+    assert "AB" not in failed
+
+
+def test_definitional_cells_count_only_with_the_abrupt_check():
+    protocol = _paths.load_protocol()
+    entry = next(c for c in protocol["injection"]["cells"] if c["type"] == "sharp_drop_platform")
+    assert entry["shapeCheckByConstruction"] and entry["byConstructionCounted"] == "AB"
+    assert "AB" in protocol["validity"]["blocking"] and protocol["version"].endswith("v11")
+    cell = {"generator": "gutentag", "type": "sharp_drop_platform", "status": "pass", "role": "candidate",
+            "modification": "structure_change", "pointKind": "judge",
+            "checks": {"G7": {"applies": True, "pass": True}, "AB": {"pass": True}}}
+    out = validity.subtype_summary({"gutentag/sharp_drop_platform/hard": cell}, protocol)["2-b"]
+    assert out["verdict"] == validity.PUBLIC_PASS and out["words"] == validity.BY_DEFINITION_WORDS
+    assert out["passingByDefinition"] == ["gutentag/sharp_drop_platform"] and out["passingByConstruction"] == []
+    # a result from before AB (no AB check) is not a shape check
+    old = {**cell, "checks": {"G7": {"applies": True, "pass": True}}}
+    out = validity.subtype_summary({"gutentag/sharp_drop_platform/hard": old}, protocol)["2-b"]
+    assert out["verdict"] == validity.NOT_MADE and out["passingWithoutShapeCheck"] == ["gutentag/sharp_drop_platform"]

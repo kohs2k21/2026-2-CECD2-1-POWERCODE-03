@@ -6,13 +6,14 @@ import { SOFT_RULE, softRuleField, type SoftRuleOperator } from './methodCatalog
  * 룰 세트 계약(rule-set.md)의 순수 규칙: 요청 형식, 고정소수 변환, 내용 hash, 저장 검증 순서, 변경 요약.
  * DB를 읽지 않는다. 호출자가 현재 상태·되돌릴 스냅샷·활성 모델 수를 넘긴다.
  * v3(rule-set.md v3.1~v3.8): 관계 규칙(`relationRules`)·프로토콜 규칙(`protocolRules`)·소프트룰 `scope`·내장 하드룰 6개.
+ * v4(rule-set.md v4): 창 변화 규칙(`trendRules`, robust z) — 이상 징후 규칙의 창 규칙 종류. 시계열 판정 작업만 쓴다.
  */
 export const RULE_SET_CONTRACT = 'rule-set-v1';
 /**
- * 새 저장의 hash 버전(rule-set.md v3.7: API v3 배포 뒤 모든 저장은 3). 1·2는 기존 행 대조용으로만 남는다.
+ * 새 저장의 hash 버전(rule-set.md v4: API v4 배포 뒤 모든 저장은 4). 1~3은 기존 행 대조용으로만 남는다.
  * 배포 시점 상수이고 실행 중 전환 스위치는 없다. Detector v3 배포 확인 뒤에만 이 값의 API를 연다.
  */
-export const CONTENT_HASH_VERSION = 3;
+export const CONTENT_HASH_VERSION = 4;
 export const THRESHOLD_MAX_LENGTH = 40;
 export const SIGNIFICANT_DIGITS_MAX = 15;
 const NOTE_MAX = 500;
@@ -26,6 +27,12 @@ export const PROTOCOL_PATHS_MAX = 64;
 export const PROTOCOL_PATH_STEPS_MAX = 64;
 /** 원천 값 문자열 길이(코드 포인트). ruleCandidates.ts INTERFACE_MAX와 같다. */
 export const SOURCE_VALUE_MAX = 512;
+/** rule-set.md v4 창 변화 규칙: 종류 1개, 상한 4개, 판정선 0 < t ≤ 10(z 자름 값), id `soft:trend_robust_z-<hex 8>`. */
+export const TREND_RULE_KIND = 'robust_z' as const;
+export const TREND_RULE_MAX = 4;
+export const TREND_RULE_THRESHOLD_MAX = 10;
+export const TREND_RULE_ID_PREFIX = 'soft:trend_robust_z-';
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BY_CODE_KEYS_MAX = 200;
 const BY_CODE_KEY = /^[\x21-\x7e]{1,64}$/;
 /** 스냅샷 JSON(UTF-8) 상한. 계약은 API·DB에 맡긴다(rule-set.md v3.6) — 저장 본문 상한(라우터 2MB)보다 넉넉하게. */
@@ -69,8 +76,22 @@ export type ProtocolRule = {
   id: string; interfaceId: string; paths: ProtocolPath[]; severity: Severity; enabled: boolean; source: unknown;
   createdAtRevision: number; updatedAtRevision: number;
 };
-export type RuleSetSnapshot = { hardRules: HardRuleState[]; softRules: SoftRule[]; relationRules: RelationRule[]; protocolRules: ProtocolRule[] };
-export type StoredSnapshot = { hardRules: StoredHardRule[]; softRules: SoftRule[]; relationRules: RelationRule[]; protocolRules: ProtocolRule[] };
+/** 창 변화 규칙(rule-set.md v4). referenceId = 기준 학습 결과 행(ops_trend_rule_references.id). */
+export type TrendRule = {
+  id: string; kind: typeof TREND_RULE_KIND; name: string; threshold: number; severity: Severity; enabled: boolean; referenceId: string;
+  createdAtRevision: number; updatedAtRevision: number;
+};
+export type TrendRuleRequest = {
+  id: string | null; clientRef: string | null; kind: string; name: string; threshold: number; severity: string; enabled: boolean; referenceId: string;
+};
+/** 기준값 행 요약(저장 검증 — 있는지). */
+export type TrendReferenceRef = { id: string; sourceId: string; lookbackMinutes: number };
+export type RuleSetSnapshot = {
+  hardRules: HardRuleState[]; softRules: SoftRule[]; relationRules: RelationRule[]; protocolRules: ProtocolRule[]; trendRules: TrendRule[];
+};
+export type StoredSnapshot = {
+  hardRules: StoredHardRule[]; softRules: SoftRule[]; relationRules: RelationRule[]; protocolRules: ProtocolRule[]; trendRules: TrendRule[];
+};
 export type SoftRuleRequest = {
   id: string | null; clientRef: string | null; name: string; field: string; operator: string;
   threshold: number; severity: string; enabled: boolean; unit?: string;
@@ -90,6 +111,8 @@ export type RuleSetRequest = {
   expectedRevision: number; confirmHardRuleDisable: boolean; restoreFromRevision: number | null; note: string | null;
   hardRules: { id: string; enabled: boolean; severity?: unknown }[]; softRules: SoftRuleRequest[];
   relationRules: RelationRuleRequest[]; protocolRules: ProtocolRuleRequest[];
+  /** null(본문에 키 없음) = 지금 창 규칙 그대로(되돌리기면 그 스냅샷 값). v4 전 화면의 저장이 창 규칙을 지우지 않게 한다. */
+  trendRules: TrendRuleRequest[] | null;
 };
 export type RuleSetChange = { type: string; id: string | null; [key: string]: unknown };
 export type RuleSetSummary = {
@@ -97,6 +120,7 @@ export type RuleSetSummary = {
   softRemoved: number; softEnabled: number; softDisabled: number;
   relationAdded: number; relationRemoved: number; relationUpdated: number; relationEnabled: number; relationDisabled: number;
   protocolAdded: number; protocolRemoved: number; protocolUpdated: number; protocolEnabled: number; protocolDisabled: number;
+  trendRuleAdded: number; trendRuleRemoved: number; trendRuleUpdated: number; trendRuleEnabled: number; trendRuleDisabled: number;
 };
 export type RuleSetWarning = { code: keyof typeof WARNING_MESSAGES; ruleId: string | null; message: string; clientRef?: string };
 
@@ -224,11 +248,17 @@ type HashSnapshot = {
   softRules: Pick<SoftRule, 'id' | 'field' | 'operator' | 'threshold' | 'severity' | 'enabled' | 'scope'>[];
   relationRules?: Pick<RelationRule, 'id' | 'kind' | 'scope' | 'from' | 'to' | 'match' | 'severity' | 'enabled'>[];
   protocolRules?: { id: string; interfaceId: string; paths: unknown[]; severity: string; enabled: boolean }[];
+  trendRules?: Pick<TrendRule, 'id' | 'kind' | 'threshold' | 'severity' | 'enabled' | 'referenceId'>[];
 };
 const thresholdText = (rule: { field: string; threshold: number }) =>
   thresholdFixedDecimal(rule.threshold, softRuleField(rule.field)?.valueType ?? 'number') ?? decimalString(rule.threshold);
 
-/** 정규 객체. v1은 이상 규칙 `{id, enabled}`, v2는 `severity`를 더하고, v3는 네 배열·`byCode` 배열·scope(rule-set.md v3.3). */
+/** 창 규칙 판정선 고정소수(hash·Detector 전달용). 변환 불가면 null. */
+export const trendThresholdText = (value: number) => thresholdFixedDecimal(value, 'number');
+/**
+ * 정규 객체. v1은 이상 규칙 `{id, enabled}`, v2는 `severity`를 더하고, v3는 네 배열·`byCode` 배열·scope(rule-set.md v3.3),
+ * v4는 v3 + `trendRules`(항상, 항목 `{id, kind, threshold(고정소수), severity, enabled, referenceId}`, rule-set.md v4).
+ */
 export function canonicalObject(snapshot: HashSnapshot, version = CONTENT_HASH_VERSION): unknown {
   const softRules = [...snapshot.softRules].sort(byId).map((rule) => ({
     id: rule.id, field: rule.field, operator: rule.operator, severity: rule.severity, enabled: rule.enabled, threshold: thresholdText(rule),
@@ -245,6 +275,12 @@ export function canonicalObject(snapshot: HashSnapshot, version = CONTENT_HASH_V
     protocolRules: [...(snapshot.protocolRules ?? [])].sort(byId).map((rule) => ({
       id: rule.id, interfaceId: rule.interfaceId, paths: sortedChannelLists(rule.paths), severity: rule.severity, enabled: rule.enabled,
     })),
+    ...(version >= 4 ? {
+      trendRules: [...(snapshot.trendRules ?? [])].sort(byId).map((rule) => ({
+        id: rule.id, kind: rule.kind, threshold: trendThresholdText(rule.threshold) ?? decimalString(rule.threshold),
+        severity: rule.severity, enabled: rule.enabled, referenceId: rule.referenceId,
+      })),
+    } : {}),
   };
 }
 /** 정규 객체의 hash. 같은 `contentHashVersion`끼리만 비교한다. */
@@ -289,11 +325,24 @@ function parseProtocolRule(value: unknown): ProtocolRuleRequest {
   };
 }
 
-/** 본문 키 집합·타입 검사(400). v3는 `relationRules`·`protocolRules` 필수(rule-set.md v3.6 — 없음 = 유지로 두지 않음). 값의 의미 검사는 planRuleSetChange. */
+function parseTrendRule(value: unknown): TrendRuleRequest {
+  if (!plainObject(value) || !keysWithin(value, ['id', 'kind', 'name', 'threshold', 'severity', 'enabled', 'referenceId'], ['clientRef'])) throw malformed();
+  const { id, clientRef, kind, name, threshold, severity, enabled, referenceId } = value;
+  if ((id !== null && typeof id !== 'string') || typeof kind !== 'string' || typeof name !== 'string' || typeof threshold !== 'number' ||
+      typeof severity !== 'string' || typeof enabled !== 'boolean' || typeof referenceId !== 'string') throw malformed();
+  return { id, clientRef: refOf(id, clientRef), kind, name, threshold, severity, enabled, referenceId };
+}
+
+/**
+ * 본문 키 집합·타입 검사(400). v3는 `relationRules`·`protocolRules` 필수(rule-set.md v3.6 — 없음 = 유지로 두지 않음).
+ * v4 `trendRules`는 선택(없음 = 지금 창 규칙 유지, rule-set.md v4). 값의 의미 검사는 planRuleSetChange.
+ */
 export function parseRuleSetRequest(body: unknown): RuleSetRequest {
   if (!plainObject(body) || !keysWithin(body, ['expectedRevision', 'hardRules', 'softRules', 'relationRules', 'protocolRules'],
-    ['confirmHardRuleDisable', 'restoreFromRevision', 'note'])) throw malformed();
-  const { expectedRevision, confirmHardRuleDisable = false, restoreFromRevision = null, note = null, hardRules, softRules, relationRules, protocolRules } = body;
+    ['confirmHardRuleDisable', 'restoreFromRevision', 'note', 'trendRules'])) throw malformed();
+  const { expectedRevision, confirmHardRuleDisable = false, restoreFromRevision = null, note = null, hardRules, softRules, relationRules, protocolRules,
+    trendRules } = body;
+  if (trendRules !== undefined && !Array.isArray(trendRules)) throw malformed();
   if (!revisionNumber(expectedRevision) || typeof confirmHardRuleDisable !== 'boolean' ||
       (restoreFromRevision !== null && !revisionNumber(restoreFromRevision)) ||
       (note !== null && (typeof note !== 'string' || [...note].length > NOTE_MAX || !storable(note))) ||
@@ -307,6 +356,7 @@ export function parseRuleSetRequest(body: unknown): RuleSetRequest {
     softRules: softRules.map(parseSoftRule),
     relationRules: relationRules.map(parseRelationRule),
     protocolRules: protocolRules.map(parseProtocolRule),
+    trendRules: trendRules === undefined ? null : (trendRules as unknown[]).map(parseTrendRule),
   };
 }
 
@@ -359,6 +409,9 @@ const softSame = (left: SoftRuleRequest, right: SoftRule) =>
   left.threshold === right.threshold && left.severity === right.severity && left.enabled === right.enabled &&
   canonicalJson(canonicalSoftScope(left.scope)) === canonicalJson(canonicalSoftScope(right.scope ?? null));
 const relationKey = (rule: RelationRuleRequest | RelationRule) => canonicalJson({ ...relationCondition(rule), severity: rule.severity, enabled: rule.enabled });
+const trendSame = (left: TrendRuleRequest, right: TrendRule) =>
+  left.name === right.name && left.kind === right.kind && left.threshold === right.threshold && left.severity === right.severity &&
+  left.enabled === right.enabled && left.referenceId === right.referenceId;
 const protocolKey = (rule: ProtocolRuleRequest | ProtocolRule) =>
   canonicalJson({ interfaceId: rule.interfaceId, paths: sortedChannelLists(rule.paths), severity: rule.severity, enabled: rule.enabled });
 /** 요청 배열이 스냅샷 배열과 id 집합·내용이 같은가(id 중복·없는 id·null id면 다름). */
@@ -368,7 +421,7 @@ function sameItems<R extends { id: string | null }, S extends { id: string }>(re
     requested.every((item) => item.id !== null && byKey.has(item.id) && same(item, byKey.get(item.id)!));
 }
 
-function checkRestore(request: RuleSetRequest, snapshot: StoredSnapshot) {
+function checkRestore(request: RuleSetRequest & { trendRules: TrendRuleRequest[] }, snapshot: StoredSnapshot) {
   const sent = new Map(request.hardRules.map((rule) => [rule.id, rule]));
   const stored = new Map(snapshot.hardRules.map((rule) => [rule.id, rule]));
   const softSameAsSnapshot = sameItems(request.softRules, snapshot.softRules, softSame);
@@ -387,7 +440,8 @@ function checkRestore(request: RuleSetRequest, snapshot: StoredSnapshot) {
     if (editableSeverity(rule) && source !== undefined && filledByServer(rule, source)) return true;
     return sameSeverity(canonicalSeverityV3(validSeverity(rule, body.severity) ?? body.severity), canonicalSeverityV3(filled.severity));
   });
-  if (!softSameAsSnapshot || !relationSame || !protocolSame || !leftoverSame || !builtInSame) throw rejected('restore_payload_mismatch');
+  const trendSameAsSnapshot = sameItems(request.trendRules, snapshot.trendRules, trendSame);
+  if (!softSameAsSnapshot || !relationSame || !protocolSame || !leftoverSame || !builtInSame || !trendSameAsSnapshot) throw rejected('restore_payload_mismatch');
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -567,12 +621,90 @@ function checkProtocolRules(request: RuleSetRequest, current: RuleSetSnapshot, r
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// 창 변화 규칙 검사(rule-set.md v4 표). 이름은 소프트룰과 같은 공간(대소문자 무시 유일).
+
+type PlannedRequest = RuleSetRequest & { trendRules: TrendRuleRequest[] };
+
+function checkTrendRules(request: PlannedRequest, current: RuleSetSnapshot, restore: StoredSnapshot | null, references: Map<string, TrendReferenceRef>) {
+  const existing = new Map(current.trendRules.map((rule) => [rule.id, rule]));
+  const restorable = new Set(restore?.trendRules.map((rule) => rule.id));
+  const reference = (rule: TrendRuleRequest) => rule.id ?? rule.clientRef!;
+  const ids = request.trendRules.flatMap((rule) => (rule.id === null ? [] : [rule.id]));
+  for (const id of ids) if (!existing.has(id) && !restorable.has(id)) throw rejected(`trend_rule_unknown:${id}`);
+  ids.forEach((id, index) => { if (ids.indexOf(id) !== index) throw rejected(`trend_rule_duplicate:${id}`); });
+  const refs = request.trendRules.flatMap((rule) => (rule.clientRef === null ? [] : [rule.clientRef]));
+  if (new Set(refs).size !== refs.length) throw rejected('trend_rule_client_ref_duplicate');
+  for (const rule of request.trendRules) if (rule.kind !== TREND_RULE_KIND) throw rejected(`trend_rule_kind_unknown:${reference(rule)}`);
+  for (const rule of request.trendRules) {
+    if (!(rule.threshold > 0 && rule.threshold <= TREND_RULE_THRESHOLD_MAX) || trendThresholdText(rule.threshold) === null) {
+      throw rejected(`trend_rule_threshold_invalid:${reference(rule)}`);
+    }
+  }
+  for (const rule of request.trendRules) if (!isLevel(rule.severity)) throw rejected(`trend_rule_severity_invalid:${reference(rule)}`);
+  for (const rule of request.trendRules) {
+    if (!UUID_TEXT.test(rule.referenceId) || !references.has(rule.referenceId)) throw rejected(`trend_rule_reference_unknown:${reference(rule)}`);
+  }
+  const names = request.trendRules.map((rule) => rule.name.trim());
+  if (names.some((name) => !name || [...name].length > NAME_MAX || /[\u0000-\u001f\u007f]/.test(name) || !storable(name))) throw rejected('trend_rule_name_invalid');
+  const folded = [...request.softRules.map((rule) => rule.name.trim()), ...names].map((name) => name.toLowerCase());
+  if (new Set(folded).size !== folded.length) throw rejected('trend_rule_name_duplicate');
+  if (request.trendRules.length > TREND_RULE_MAX) throw rejected('trend_rule_limit_exceeded');
+}
+
+const TREND_DIFF_KEYS = ['name', 'threshold', 'severity', 'enabled', 'referenceId'] as const;
+
+function planTrendRules(request: PlannedRequest, current: RuleSetSnapshot, restore: StoredSnapshot | null, nextRevision: number, assignId: PlanInput['assignId']) {
+  const existing = new Map(current.trendRules.map((rule) => [rule.id, rule]));
+  const restorable = new Map(restore?.trendRules.map((rule) => [rule.id, rule]));
+  const taken = new Set([...existing.keys(), ...request.trendRules.flatMap((rule) => (rule.id ? [rule.id] : []))]);
+  const rules: TrendRule[] = [];
+  const changes: { key: string; change: RuleSetChange }[] = [];
+  for (const rule of request.trendRules) {
+    const name = rule.name.trim();
+    const values = { kind: TREND_RULE_KIND, name, threshold: rule.threshold, severity: rule.severity as Severity, enabled: rule.enabled, referenceId: rule.referenceId };
+    const previous = rule.id ? existing.get(rule.id) : undefined;
+    if (previous) {
+      const diff = Object.fromEntries(TREND_DIFF_KEYS.filter((key) => previous[key] !== values[key]).map((key) => [key, [previous[key], values[key]]]));
+      const keys = Object.keys(diff);
+      rules.push({ ...values, id: previous.id, createdAtRevision: previous.createdAtRevision, updatedAtRevision: keys.length ? nextRevision : previous.updatedAtRevision });
+      if (keys.length === 1 && keys[0] === 'enabled') changes.push({ key: previous.id, change: { type: rule.enabled ? 'trend_rule_enabled' : 'trend_rule_disabled', id: previous.id, name } });
+      else if (keys.length) changes.push({ key: previous.id, change: { type: 'trend_rule_updated', id: previous.id, name, diff } });
+      continue;
+    }
+    if (rule.id) {
+      const source = restorable.get(rule.id)!;
+      rules.push({ ...values, id: rule.id, createdAtRevision: source.createdAtRevision, updatedAtRevision: nextRevision });
+      changes.push({ key: rule.id, change: { type: 'trend_rule_added', id: rule.id, name, restored: true } });
+      continue;
+    }
+    const id = assignId(TREND_RULE_ID_PREFIX, taken);
+    const key = id ?? `${TREND_RULE_ID_PREFIX}${rule.clientRef}`;
+    taken.add(key);
+    rules.push({ ...values, id: key, createdAtRevision: nextRevision, updatedAtRevision: nextRevision });
+    changes.push({ key, change: { type: 'trend_rule_added', id, clientRef: rule.clientRef, name } });
+  }
+  rules.sort(byId);
+  changes.sort(byKey);
+  const kept = new Set(request.trendRules.flatMap((rule) => (rule.id ? [rule.id] : [])));
+  const removed = current.trendRules.filter((rule) => !kept.has(rule.id)).map((rule): RuleSetChange => ({ type: 'trend_rule_removed', id: rule.id, name: rule.name }));
+  return { trendRules: rules, changes: [...changes.map((item) => item.change), ...removed] };
+}
+
+/** 본문에 `trendRules`가 없으면 지금(되돌리기면 그 스냅샷)의 창 규칙을 그대로 보낸 것으로 본다. */
+const trendRequestsOf = (request: RuleSetRequest, current: RuleSetSnapshot, restore: StoredSnapshot | null): TrendRuleRequest[] =>
+  request.trendRules ?? (restore ?? current).trendRules.map((rule) => ({
+    id: rule.id, clientRef: null, kind: rule.kind, name: rule.name, threshold: rule.threshold, severity: rule.severity, enabled: rule.enabled,
+    referenceId: rule.referenceId,
+  }));
+
+// ---------------------------------------------------------------------------------------------------------------
 // 변경 요약
 
 const emptySummary = (): RuleSetSummary => ({
   hardEnabled: 0, hardDisabled: 0, hardUpdated: 0, softAdded: 0, softUpdated: 0, softRemoved: 0, softEnabled: 0, softDisabled: 0,
   relationAdded: 0, relationRemoved: 0, relationUpdated: 0, relationEnabled: 0, relationDisabled: 0,
   protocolAdded: 0, protocolRemoved: 0, protocolUpdated: 0, protocolEnabled: 0, protocolDisabled: 0,
+  trendRuleAdded: 0, trendRuleRemoved: 0, trendRuleUpdated: 0, trendRuleEnabled: 0, trendRuleDisabled: 0,
 });
 const camel = (type: string) => type.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()) as keyof RuleSetSummary;
 const DIFF_KEYS = ['name', 'operator', 'threshold', 'severity', 'enabled'] as const;
@@ -583,7 +715,11 @@ export type RuleSetPlan = {
   warnings: RuleSetWarning[];
 };
 type PlanInput = {
-  request: RuleSetRequest; current: RuleSetSnapshot; restore: StoredSnapshot | null; activeModelCount: number; nextRevision: number;
+  /** v1~v3 스냅샷은 `trendRules`가 없을 수 있다(없음 = 창 규칙 없음). */
+  request: RuleSetRequest; current: Omit<RuleSetSnapshot, 'trendRules'> & { trendRules?: TrendRule[] };
+  restore: (Omit<StoredSnapshot, 'trendRules'> & { trendRules?: TrendRule[] }) | null; activeModelCount: number; nextRevision: number;
+  /** 요청이 가리키는 기준값 행(있는 것만). 호출자가 DB에서 읽는다. 생략 = 빈 표(창 규칙이 있으면 trend_rule_reference_unknown). */
+  trendReferences?: Map<string, TrendReferenceRef>;
   /**
    * 새 항목 id 배정. prefix는 `soft:<field>-`·`hard:rel-`·`hard:proto-`(뒤에 소문자 hex 8자리). taken과 겹치지 않아야 한다.
    * 미리보기는 저장하지 않으므로 null을 돌려준다(응답 changes[]의 id도 null).
@@ -776,11 +912,13 @@ export const unscopedMethods = (snapshot: Pick<RuleSetSnapshot, 'hardRules' | 's
   snapshot.softRules.filter((rule) => rule.enabled && canonicalSoftScope(rule.scope ?? null) === null).length + activeModelCount;
 
 /** rule-set.md 검증 순서(expectedRevision 다음부터, v3.6 표는 v2 표 다음)대로 검사하고 저장할 상태·변경 요약을 만든다. 첫 실패에서 RuleSetError. */
-export function planRuleSetChange({ request, current, restore, activeModelCount, nextRevision, assignId }: PlanInput): RuleSetPlan {
-  if (request.restoreFromRevision !== null) {
-    if (!restore) throw rejected('restore_revision_unknown');
-    checkRestore(request, restore);
-  }
+export function planRuleSetChange({ request: body, current: given, restore: givenRestore, activeModelCount, nextRevision, assignId, trendReferences = new Map() }: PlanInput): RuleSetPlan {
+  // v1~v3 스냅샷(창 규칙 키 없음) = 창 규칙 없음(rule-set.md v4 하위 호환).
+  const current = { ...given, trendRules: given.trendRules ?? [] };
+  const restore = givenRestore ? { ...givenRestore, trendRules: givenRestore.trendRules ?? [] } : givenRestore;
+  if (body.restoreFromRevision !== null && !restore) throw rejected('restore_revision_unknown');
+  const request: PlannedRequest = { ...body, trendRules: trendRequestsOf(body, current, restore) };
+  if (request.restoreFromRevision !== null) checkRestore(request, restore!);
   checkHardRules(request, restore);
   const { rules: hardRules, deferred } = plannedHardRules(request, restore);
   const before = new Map(current.hardRules.map((rule) => [rule.id, rule]));
@@ -799,19 +937,25 @@ export function planRuleSetChange({ request, current, restore, activeModelCount,
   checkSoftScopes(request, current);
   checkRelationRules(request, current, restore);
   checkProtocolRules(request, current, restore);
+  checkTrendRules(request, current, restore, trendReferences);
 
   const soft = planSoftRules(request, current, restore, nextRevision, assignId);
   const relation = planRelationRules(request, current, restore, nextRevision, assignId);
   const protocol = planProtocolRules(request, current, restore, nextRevision, assignId);
-  const snapshot: RuleSetSnapshot = { hardRules, softRules: soft.softRules, relationRules: relation.relationRules, protocolRules: protocol.protocolRules };
+  const trend = planTrendRules(request, current, restore, nextRevision, assignId);
+  const snapshot: RuleSetSnapshot = {
+    hardRules, softRules: soft.softRules, relationRules: relation.relationRules, protocolRules: protocol.protocolRules, trendRules: trend.trendRules,
+  };
   if (unscopedMethods(snapshot, activeModelCount) === 0) throw rejected('detection_methods_empty');
   // 무변경: v3 정규 객체 + 소프트룰 이름. 현재 행이 v1·v2여도 같은 해석(빈 관계·프로토콜, scope null, 없는 내장 규칙 꺼짐)으로 비교한다.
   const hash = contentHash(snapshot);
   const existing = new Map(current.softRules.map((rule) => [rule.id, rule]));
-  const sameNames = soft.softRules.every((rule) => existing.get(rule.id)?.name === rule.name);
+  const existingTrend = new Map(current.trendRules.map((rule) => [rule.id, rule]));
+  const sameNames = soft.softRules.every((rule) => existing.get(rule.id)?.name === rule.name) &&
+    trend.trendRules.every((rule) => existingTrend.get(rule.id)?.name === rule.name);
   if (hash === contentHash(current) && sameNames) throw new RuleSetError('rule_set_unchanged', 409);
   if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > SNAPSHOT_BYTES_MAX) throw rejected('rule_set_snapshot_too_large');
-  const changes = [...hardChanges, ...soft.changes, ...relation.changes, ...protocol.changes];
+  const changes = [...hardChanges, ...soft.changes, ...relation.changes, ...protocol.changes, ...trend.changes];
   const summary = emptySummary();
   for (const change of changes) summary[camel(change.type)] += 1;
   return {

@@ -197,7 +197,7 @@ try {
 
   // 2) 결과 없음 — enum 값이 없어도 kind::text 비교라 503이 아니라 result null.
   const empty = await request(base, '/api/rule-set/candidates', admin);
-  assert.deepEqual([empty.status, empty.body], [200, { latestJob: null, approval: { available: true, reason: null, contentHashVersion: 3 }, result: null }]);
+  assert.deepEqual([empty.status, empty.body], [200, { latestJob: null, approval: { available: true, reason: null, contentHashVersion: 4 }, result: null }]);
   const emptySummary = await request(base, '/api/rule-set/candidates/summary', admin);
   assert.deepEqual([emptySummary.status, emptySummary.body.latestJob, emptySummary.body.job, emptySummary.body.counts, typeof emptySummary.body.ruleSetRevision],
     [200, null, null, { anomaly: 0, relation: 0, protocol: 0 }, 'number'], 'summary without a result: zero counts');

@@ -43,7 +43,7 @@ function detectorHashes(snapshots) {
 }
 
 test('the Detector in this repository computes hash v3 the same way as this API (deploy guard)', () => {
-  assert.equal(CONTENT_HASH_VERSION, 3);
+  assert.ok(CONTENT_HASH_VERSION >= 3, 'v3 rules stay readable after v4 (v4 guard: rule-set-v4.test.mjs)');
   // (c): 내장 6개(4개 켬·거래 실패 꺼짐·미등록 인터페이스 켬) — 저장 스냅샷 형식 그대로(표시 필드·editable 포함).
   const c = { hardRules: HARD_RULES.map((rule) => ({ ...rule, enabled: rule.id !== 'hard:transaction-failed' })), softRules: [], relationRules: [], protocolRules: [] };
   // (h): 이스케이프 순서 함정.
@@ -66,6 +66,6 @@ test('the Detector in this repository computes hash v3 the same way as this API 
   const [hc, hh, hs] = detectorHashes([c, h, stored]);
   assert.equal(hc, C_HASH, `Detector cannot compute hash v3 for reference (c): ${hc}`);
   assert.equal(hh, H_HASH, `Detector hash v3 differs for reference (h): ${hh}`);
-  assert.equal(hs, saved.contentHash, 'Detector hash of a snapshot saved by this API equals the hash the API stores');
-  assert.equal(contentHash(stored, 3), saved.contentHash);
+  assert.equal(hs, contentHash(stored, 3), 'Detector hash v3 of a snapshot saved by this API equals the API hash v3');
+  assert.equal(contentHash(stored, CONTENT_HASH_VERSION), saved.contentHash);
 });

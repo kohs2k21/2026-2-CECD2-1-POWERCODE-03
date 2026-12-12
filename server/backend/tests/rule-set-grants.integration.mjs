@@ -54,7 +54,7 @@ try {
   assert.equal(saved.revision, state.revision + 1);
   assert.equal((await readHistory(api, { limit: 5, before: null }, actor)).items[0].revision, saved.revision);
   assert.equal((await readHistoryItem(api, saved.revision, actor)).snapshot.softRules.length, 1);
-  assert.equal((await readRuleSet(api, actor)).contentHashVersion, 3, 'API role inserts v3 rows (DB 020 CHECK allows 3)');
+  assert.equal((await readRuleSet(api, actor)).contentHashVersion, 4, 'API role inserts v4 rows (DB 039 CHECK allows 4)');
 
   const sourceId = await seedRuleSetSource(admin, 'grants');
   for (let index = 0; index < 25; index += 1) await addProcess(admin, sourceId, { occurredAt: new Date().toISOString(), counts: { total: index + 1 } });

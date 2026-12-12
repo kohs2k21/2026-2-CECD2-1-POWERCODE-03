@@ -33,16 +33,25 @@ export type TrendListFilter = {
   cursor: { openedAt: string; id: string } | null;
 };
 
-/** 알고리즘 표시 이름: 방법 목록(카탈로그) `displayName`. 카탈로그에 없으면 null(지어내지 않음). */
-const methodNameOf = (methodId: string) => (methodId.startsWith('ml:') ? mlMethod(methodId.slice(3))?.displayName ?? null : null);
+/**
+ * 방법 표시 이름: 시계열 ML = 방법 목록(카탈로그) `displayName`, 창 변화 규칙 = 그 구간을 연 룰 세트 버전의 규칙 이름(`ruleName`, rule-set.md v4).
+ * 찾지 못하면 null(지어내지 않음).
+ */
+const methodNameOf = (methodId: string, ruleName: unknown) => (methodId.startsWith('ml:') ? mlMethod(methodId.slice(3))?.displayName ?? null
+  : typeof ruleName === 'string' ? ruleName : null);
+/** 규칙 구간의 이름: 구간을 연 룰 세트 리비전 스냅샷의 `trendRules[]` 항목 name(규칙이 나중에 지워져도 그때 이름). ML 구간은 null. */
+const RULE_NAME = (alias: string) => `(SELECT r->>'name' FROM ops_rule_set_revisions rv CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(rv.snapshot->'trendRules')='array' THEN rv.snapshot->'trendRules' ELSE '[]'::jsonb END) r
+  WHERE rv.revision=${alias}.rule_set_revision AND r->>'id'=${alias}.method_id LIMIT 1)`;
 
 const EPISODE_JSON = (alias: string) => `jsonb_build_object('id',${alias}.id::text,'sourceId',${alias}.source_id,'adapterType',${alias}.adapter_type,
   'processId',${alias}.process_id,'methodId',${alias}.method_id,'modelVersionId',${alias}.model_version_id,'lookbackMinutes',${alias}.lookback_minutes,
   'openedAt',${ISO(`${alias}.opened_at`)},'firstTickAt',${ISO(`${alias}.first_tick_at`)},'lastAnomalousTickAt',${ISO(`${alias}.last_anomalous_tick_at`)},
   'status',${alias}.status,'closedAt',${ISO(`${alias}.closed_at`)},'anomalousTicks',${alias}.anomalous_ticks,'notReadyMinutes',${alias}.not_ready_minutes,
-  'maxScore',${alias}.max_score)`;
-type EpisodeRow = { id: string; methodId: string; [key: string]: unknown };
-const withName = <T extends EpisodeRow>(episode: T) => ({ ...episode, methodName: methodNameOf(episode.methodId) });
+  'maxScore',${alias}.max_score,'ruleSetRevision',${alias}.rule_set_revision,'referenceId',${alias}.reference_id,'severity',${alias}.severity,
+  'ruleName',${RULE_NAME(alias)})`;
+type EpisodeRow = { id: string; methodId: string; ruleName?: unknown; [key: string]: unknown };
+const withName = <T extends EpisodeRow>({ ruleName, ...episode }: T) => ({ ...episode, methodName: methodNameOf(episode.methodId as string, ruleName) });
 
 /**
  * GET /api/analysis/trend-episodes: opened_at 역순(같으면 id 역순) 키셋 쪽. total = 조건에 맞는 구간 수, openCount = 지금 진행 중인 구간 수(조건 무관 — 사이드바).
@@ -91,8 +100,10 @@ const TICK_JSON = (alias: string) => `jsonb_build_object('id',${alias}.id::text,
   'methodId',${alias}.method_id,'modelVersionId',${alias}.model_version_id,'status',${alias}.status,'anomalous',${alias}.anomalous,'code',${alias}.code,
   'cause',${alias}.cause,'failureCode',${alias}.failure_code,'score',${alias}.score,'threshold',${alias}.threshold,'direction',${alias}.direction,
   'episodeId',${alias}.episode_id::text,'decidedAt',${ISO(`${alias}.decided_at`)},
+  'ruleSetRevision',${alias}.rule_set_revision,'referenceId',${alias}.reference_id,
   'evidence',jsonb_build_object('schemaVersion',${alias}.evidence->'schemaVersion','window',${alias}.evidence->'window','summary',${alias}.evidence->'summary',
-    'lastBin',${alias}.evidence->'lastBin','notReady',${alias}.evidence->'notReady','features',${alias}.evidence->'features'))`;
+    'lastBin',${alias}.evidence->'lastBin','notReady',${alias}.evidence->'notReady','features',${alias}.evidence->'features',
+    'rule',${alias}.evidence->'rule'))`;
 
 export type TrendBinPoint = {
   binStart: string; tickAt: string | null; before: boolean;
@@ -153,7 +164,8 @@ export async function readTrendEpisode(db: Queryable, id: string) {
   const { rows: [row] } = await db.query(`WITH e AS (SELECT ep.*,${EPISODE_TICK_END('ep')} AS tick_end FROM run_trend_episodes ep WHERE ep.id=$1::bigint),
     t AS (
       SELECT d.* FROM e JOIN run_trend_decisions d ON d.source_id=e.source_id AND d.adapter_type=e.adapter_type AND d.process_id=e.process_id
-        AND d.tick_at>=e.first_tick_at AND d.tick_at<=coalesce(e.tick_end,'infinity'::timestamptz) AND d.model_version_id=e.model_version_id
+        AND d.tick_at>=e.first_tick_at AND d.tick_at<=coalesce(e.tick_end,'infinity'::timestamptz) AND d.method_family=e.method_family
+        AND d.model_version_id IS NOT DISTINCT FROM e.model_version_id AND d.reference_id IS NOT DISTINCT FROM e.reference_id
         AND (d.episode_id IS NULL OR d.episode_id=e.id)
       ORDER BY d.tick_at LIMIT ${TREND_TICKS_MAX + 1}
     ), f AS (SELECT t.evidence->'bins' AS first_bins,t.evidence->'window' AS first_window FROM t ORDER BY t.tick_at LIMIT 1)
@@ -192,7 +204,7 @@ export async function readDecisionTrend(db: Queryable, item: { id: string; kind?
   [item.processObservationId ?? null]);
   const trendModelActive = Array.isArray(base?.trendModels)
     && (base.trendModels as { modelKey?: unknown }[]).some((model) => executableInFrame(mlMethod(model.modelKey)));
-  const empty = { id: item.id, binStart: null, tickAt: null, key: null, late: false, tick: null, episode: null };
+  const empty = { id: item.id, binStart: null, tickAt: null, key: null, late: false, tick: null, episode: null, rules: [] as unknown[] };
   if (item.kind !== 'final' || !base) return { ...empty, state: 'unlinked' as const, reason: 'not_final', trendModelActive };
   const key = { sourceId: base.sourceId as string, adapterType: base.adapterType as string | null, processId: base.processId as string | null };
   // 키 없음 = Detector와 같은 규칙(문자열이 아니거나 앞뒤 공백을 지운 값이 "" 또는 \N). 조회는 원문 그대로(Detector도 원문을 키로 저장).
@@ -204,11 +216,19 @@ export async function readDecisionTrend(db: Queryable, item: { id: string; kind?
   const { rows: [found] } = await db.query(`SELECT ${TICK_JSON('d')} AS tick,
       ${EVIDENCE_TIME(`d.evidence->'window'->'watermarkAt'`)}<(SELECT o.persisted_at FROM data_observations o WHERE o.id=$5::uuid) AS late,
       (SELECT ${EPISODE_JSON('e')} FROM run_trend_episodes e WHERE e.id=d.episode_id) AS episode
-    FROM run_trend_decisions d WHERE d.source_id=$1::uuid AND d.adapter_type=$2 AND d.process_id=$3 AND d.tick_at=$4::timestamptz`,
+    FROM run_trend_decisions d WHERE d.source_id=$1::uuid AND d.adapter_type=$2 AND d.process_id=$3 AND d.tick_at=$4::timestamptz
+      AND d.method_family='ml'`,
   [key.sourceId, key.adapterType, key.processId, tickAt, item.processObservationId]);
-  if (!found) return { ...empty, key, binStart, tickAt, state: 'pending' as const, reason: null, trendModelActive };
+  // 창 변화 규칙 행(규칙마다 0..1행, trend-decision.md v2 11절): 같은 키·tick, 규칙 id 순.
+  const { rows: ruleRows } = await db.query(`SELECT ${TICK_JSON('d')} AS tick,
+      (SELECT ${EPISODE_JSON('e')} FROM run_trend_episodes e WHERE e.id=d.episode_id) AS episode,${RULE_NAME('d')} AS "ruleName"
+    FROM run_trend_decisions d WHERE d.source_id=$1::uuid AND d.adapter_type=$2 AND d.process_id=$3 AND d.tick_at=$4::timestamptz
+      AND d.method_family<>'ml' ORDER BY d.method_id`, [key.sourceId, key.adapterType, key.processId, tickAt]);
+  const rules = ruleRows.map((rule) => ({ methodName: typeof rule.ruleName === 'string' ? rule.ruleName : null, tick: rule.tick,
+    episode: rule.episode ? withName(rule.episode as EpisodeRow) : null }));
+  if (!found) return { ...empty, key, binStart, tickAt, state: 'pending' as const, reason: null, trendModelActive, rules };
   return { id: item.id, key, binStart, tickAt, state: 'decided' as const, reason: null, trendModelActive, late: found.late === true,
-    tick: found.tick, episode: found.episode ? withName(found.episode as EpisodeRow) : null };
+    tick: found.tick, episode: found.episode ? withName(found.episode as EpisodeRow) : null, rules };
 }
 
 // ---------- 운영 상태(trend-decision.md 12.1) ----------

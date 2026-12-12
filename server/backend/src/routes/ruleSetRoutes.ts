@@ -15,6 +15,7 @@ import {
 } from '../ruleset/ruleCandidates.js';
 import { parseProtocolDraftQuery, readProtocolDrafts } from '../ruleset/protocolDrafts.js';
 import { readCandidateSummary } from '../ruleset/candidateSummary.js';
+import { enqueueTrendReferenceJob, parseTrendReferenceJobRequest, readTrendReference } from '../ruleset/trendReferences.js';
 
 /**
  * 룰 세트 API(rule-set.md)·규칙별 수식 추천(llm-recommendation-job.md).
@@ -120,6 +121,19 @@ export function createRuleSetRouter(database: () => Pool = getDatabasePool, user
     if (!req.is('application/json')) throw new RuleSetError('invalid_candidate_job_request');
     const { created, job } = await enqueueCandidateJob(database(), parseCandidateJobRequest(req.body), req.user!.id, header ?? null);
     res.status(created ? 201 : 200).json(job);
+  }));
+
+  // 창 변화 규칙 기준 학습(rule-set.md v4). 작업 진행·결과는 GET /api/jobs/:id.
+  router.post('/trend-references/jobs', admin, route(async (req, res) => {
+    const header = req.headers['idempotency-key'];
+    if (header !== undefined && (typeof header !== 'string' || !IDEMPOTENCY_KEY.test(header))) throw new RuleSetError('invalid_idempotency_key');
+    if (!req.is('application/json')) throw new RuleSetError('invalid_trend_reference_job_request');
+    const { created, job } = await enqueueTrendReferenceJob(database(), parseTrendReferenceJobRequest(req.body), req.user!.id, header ?? null);
+    res.status(created ? 201 : 200).json(job);
+  }));
+  router.get('/trend-references/:referenceId', admin, route(async (req, res) => {
+    if (Object.keys(req.query).length) throw new RuleSetError('unknown_trend_reference_filter');
+    res.json(await readTrendReference(database(), req.params.referenceId));
   }));
 
   router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

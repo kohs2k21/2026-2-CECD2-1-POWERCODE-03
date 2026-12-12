@@ -80,9 +80,9 @@ const rejects = async (promise, code, status) => {
   await assert.rejects(promise, (error) => error instanceof RuleSetError && error.code === code && (status === undefined || error.status === status));
 };
 
-test('approval opens with hash v3 saves and stays off on a v2 build (rule-set.md v3.7)', () => {
-  assert.equal(CONTENT_HASH_VERSION, 3, 'API v3: deploy only after Detector v3');
-  assert.deepEqual(approvalState(), { available: true, reason: null, contentHashVersion: 3 });
+test('approval opens with hash v3+ saves and stays off on a v2 build (rule-set.md v3.7)', () => {
+  assert.equal(CONTENT_HASH_VERSION, 4, 'API v4: deploy only after Detector v4');
+  assert.deepEqual(approvalState(), { available: true, reason: null, contentHashVersion: 4 });
   assert.deepEqual(approvalState(2), { available: false, reason: 'rule_set_hash_v3_pending', contentHashVersion: 2 });
   assert.deepEqual(approvalState(3), { available: true, reason: null, contentHashVersion: 3 });
 });

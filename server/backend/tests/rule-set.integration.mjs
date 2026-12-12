@@ -30,7 +30,7 @@ const HARD = ['hard:process-status', 'hard:negative-duration', 'hard:success-wit
 const LATER = HARD.slice(2);
 const STATUS_DEFAULT = { byCode: { PROCESS_STATUS_F: 'critical', PROCESS_STATUS_P: 'warning', PROCESS_STATUS_Z: 'warning', PROCESS_STATUS_H: 'info', PROCESS_STATUS_N: 'info' } };
 const FAILED_DEFAULT = { byCode: {}, default: 'warning' };
-const V3_COUNTS = { relationEnabled: 0, relationTotal: 0, protocolEnabled: 0, protocolTotal: 0 };
+const V3_COUNTS = { relationEnabled: 0, relationTotal: 0, protocolEnabled: 0, protocolTotal: 0, trendRuleEnabled: 0, trendRuleTotal: 0 };
 let child;
 
 async function freePort() {
@@ -183,8 +183,8 @@ try {
   assert.deepEqual([added.type, added.clientRef], ['soft_added', 'new-1']);
   const r1 = await read();
   assert.equal(r1.contentHash, first.body.contentHash);
-  assert.equal(r1.contentHashVersion, 3, 'new saves are v3');
-  assert.equal((await pool.query('SELECT content_hash_version AS v FROM ops_rule_set_revisions WHERE revision=$1', [B + 1])).rows[0].v, 3);
+  assert.equal(r1.contentHashVersion, 4, 'new saves are v4');
+  assert.equal((await pool.query('SELECT content_hash_version AS v FROM ops_rule_set_revisions WHERE revision=$1', [B + 1])).rows[0].v, 4);
   assert.equal(r1.savedBy.displayName, environment.SEED_ADMIN_EMAIL, 'admin sees the account email');
   assert.notEqual((await read(user)).savedBy.displayName, environment.SEED_ADMIN_EMAIL, 'email is not exposed to a regular user');
   assert.deepEqual([r1.softRules[0].unit, r1.softRules[0].createdAtRevision, r1.softRules[0].updatedAtRevision], ['ms', B + 1, B + 1]);
@@ -226,7 +226,7 @@ try {
   // 7) 이력·커서·스냅샷.
   const history = (await call('/api/rule-set/history?limit=2', { token: user })).body;
   assert.deepEqual(history.items.map((item) => item.revision), [B + 4, B + 3]);
-  assert.equal(history.items[0].contentHashVersion, 3);
+  assert.equal(history.items[0].contentHashVersion, 4);
   assert.equal(history.pagination.hasMore, true);
   assert.deepEqual((await call(`/api/rule-set/history?limit=10&cursor=${history.pagination.nextCursor}`, { token: admin })).body.items.map((item) => item.revision).slice(0, 3), [B + 2, B + 1, B]);
   const item1 = (await call(`/api/rule-set/history/${B + 1}`, { token: admin })).body;
@@ -283,7 +283,7 @@ try {
   assert.deepEqual(severitySave.body.changes, [{ type: 'hard_updated', id: HARD[0], displayName: '상태가 S가 아님', diff: { severity: [STATUS_DEFAULT, editedStatus] } }]);
   assert.equal(severitySave.body.summary.hardUpdated, 1);
   const r12 = await read();
-  assert.deepEqual([r12.revision, r12.contentHashVersion, r12.hardRules[0].severity], [B + 12, 3, editedStatus]);
+  assert.deepEqual([r12.revision, r12.contentHashVersion, r12.hardRules[0].severity], [B + 12, 4, editedStatus]);
   assert.deepEqual((await put({ expectedRevision: B + 12, hardRules: hardOn([], editedStatus), softRules: [] })).body.code, 'rule_set_unchanged');
   for (const [body, code] of [
     [{ hardRules: HARD.map((id) => ({ id, enabled: !LATER.includes(id) })) }, 'hard_rule_severity_invalid:hard:process-status'],
@@ -325,13 +325,13 @@ try {
   const protoId = v3Save.changes.at(-1).id;
   assert.match(protoId, /^hard:proto-[0-9a-f]{8}$/);
   const withV3 = await read();
-  assert.deepEqual([withV3.contentHashVersion, withV3.counts.relationTotal, withV3.counts.protocolEnabled], [3, 2, 1]);
+  assert.deepEqual([withV3.contentHashVersion, withV3.counts.relationTotal, withV3.counts.protocolEnabled], [4, 2, 1]);
   assert.deepEqual(withV3.protocolRules[0].paths.map((path) => path.channels), [['A%3A'], ['A:'], ['CH_A', '채널B']], 'stored by pathKey code point order');
   assert.deepEqual(withV3.protocolRules[0].paths[2].source, { kind: 'draft', jobId: 'job-qa' });
   assert.deepEqual(withV3.relationRules.find((rule) => rule.kind === 'precedes').source.counts.applicable, 40);
   const v3Row = (await pool.query('SELECT content_hash AS hash,content_hash_version AS v,snapshot FROM ops_rule_set_revisions WHERE revision=$1', [withV3.revision])).rows[0];
-  assert.deepEqual([v3Row.v, v3Row.hash], [3, withV3.contentHash]);
-  assert.equal(contentHash(v3Row.snapshot, 3), v3Row.hash, 'the stored hash is the v3 hash of the stored snapshot (what Detector would recompute)');
+  assert.deepEqual([v3Row.v, v3Row.hash], [4, withV3.contentHash]);
+  assert.equal(contentHash(v3Row.snapshot, 4), v3Row.hash, 'the stored hash is the v4 hash of the stored snapshot (what Detector would recompute)');
   const previewV3 = await call('/api/rule-set/preview', { method: 'POST', token: admin, body: v3({ expectedRevision: withV3.revision, hardRules: withV3.hardRules.map(({ id, enabled, severity }) => ({ id, enabled, severity })),
     softRules: withV3.softRules.map(asRequest), relationRules: withV3.relationRules.map(asRelation), protocolRules: [{ ...asProtocol(withV3.protocolRules[0]), paths: [{ channels: ['CH_A', '채널B'] }, { channels: ['CH_A', 'CH_C'] }] }] }) });
   assert.deepEqual([previewV3.status, previewV3.body.valid, previewV3.body.changes], [200, true,
@@ -356,7 +356,7 @@ try {
   const cleared = await save({ relationRules: [], protocolRules: [], confirmHardRuleDisable: true, hardRules: withV3.hardRules.map(({ id, enabled, severity }) => ({ id, enabled: id === HARD[5] ? false : enabled, severity })) });
   assert.deepEqual(cleared.changes.map((change) => change.type), ['hard_disabled', 'relation_removed', 'relation_removed', 'protocol_removed']);
   const v3Source = (await call(`/api/rule-set/history/${withV3.revision}`, { token: admin })).body;
-  assert.deepEqual([v3Source.contentHashVersion, v3Source.snapshot.protocolRules[0].id], [3, protoId]);
+  assert.deepEqual([v3Source.contentHashVersion, v3Source.snapshot.protocolRules[0].id], [4, protoId]);
   const restoreV3 = await put({ expectedRevision: cleared.revision, restoreFromRevision: withV3.revision, hardRules: v3Source.snapshot.hardRules.map(({ id, enabled, severity }) => ({ id, enabled, severity })),
     softRules: v3Source.snapshot.softRules.map(asRequest), relationRules: v3Source.snapshot.relationRules.map(asRelation), protocolRules: v3Source.snapshot.protocolRules.map(asProtocol) });
   assert.equal(restoreV3.status, 200, JSON.stringify(restoreV3.body));
@@ -375,7 +375,7 @@ try {
   assert.deepEqual((await put(sameAsV2)).body.code, 'rule_set_unchanged', 'v2 row compared with the v3 interpretation');
   const promoted = await put({ ...sameAsV2, softRules: [{ ...asRequest(fromV2.softRules[0]), name: '이름만 바꿈' }] });
   assert.equal(promoted.status, 200, JSON.stringify(promoted.body));
-  assert.equal((await read()).contentHashVersion, 3, 'every save after API v3 is v3');
+  assert.equal((await read()).contentHashVersion, 4, 'every save after API v4 is v4');
   assert.notEqual(promoted.body.contentHash, contentHash(v2Row, 2), 'same content, different version: different hash');
   assert.equal((await call(`/api/rule-set/history/${fromV2.revision}`, { token: admin })).body.contentHashVersion, 2, 'the v2 row stays as stored');
   const afterV3 = await save({ hardRules: hardOn(), softRules: [], confirmHardRuleDisable: true });

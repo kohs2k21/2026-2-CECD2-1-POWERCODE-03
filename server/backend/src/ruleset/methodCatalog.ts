@@ -30,6 +30,10 @@ type MethodCatalog = {
   catalogVersion: string; generatedFrom: { gitRef: string }; categoryDisplayNames: Record<'hard' | 'soft' | 'ml', string>;
   hardRules: Record<string, unknown>;
   softRule: { displayName: string; instanceIdPattern: string; operators: readonly SoftRuleOperator[]; severities: readonly string[]; maxRules: number; thresholdSerialization: string };
+  /** 이상 징후 규칙의 창 규칙 종류(창 변화 규칙 robust z, rule-set.md v4). 선택 키 */
+  trendRule?: { displayName: string; kind: string; instanceIdPattern: string; severities: readonly string[]; maxRules: number;
+    thresholdRange: { exclusiveMinimum: number; maximum: number }; lookbackMinutes: readonly number[]; defaultLookbackMinutes: number;
+    thresholdPolicy: string; parameterSchema: Record<string, unknown> };
   softRuleFields: readonly SoftRuleField[]; methods: readonly MlMethod[];
   /** 틀 이름·틀별 추천(method-catalog.md 틀·결과 코드·틀별 추천 절, v3). */
   frames: Record<ModelFrame, { displayName: string; recommendedMethodId: string | null; recommendedParameters: Record<string, unknown> | null; evidence: unknown }>;
@@ -51,6 +55,7 @@ function readCatalog(): MethodCatalog {
 export const METHOD_CATALOG = readCatalog();
 export const CATALOG_VERSION = METHOD_CATALOG.catalogVersion;
 export const SOFT_RULE = METHOD_CATALOG.softRule;
+export const TREND_RULE_CATALOG = METHOD_CATALOG.trendRule ?? null;
 export const SOFT_RULE_FIELDS = METHOD_CATALOG.softRuleFields;
 export const ML_METHODS = METHOD_CATALOG.methods;
 export const softRuleField = (fieldId: string) => SOFT_RULE_FIELDS.find((field) => field.fieldId === fieldId);

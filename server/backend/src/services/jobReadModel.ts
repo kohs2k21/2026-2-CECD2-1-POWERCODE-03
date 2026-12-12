@@ -17,7 +17,7 @@ export class JobReadError extends Error {
 /** 종류 → 큐(021 run_jobs_v03_contract의 분기와 같다). detect는 시스템 작업이라 목록 필터에서 받지 않는다. */
 export const LISTABLE_JOB_KINDS: Record<string, string> = {
   preview: 'training', train: 'training', evaluate: 'training', import_csv: 'training',
-  evaluation_set: 'training', compare: 'training', recommend_relations: 'training',
+  evaluation_set: 'training', compare: 'training', recommend_relations: 'training', trend_rule_reference: 'training',
   recommend_rule: 'llm_recommendation', recommend_feature: 'llm_recommendation',
   recommend_methods: 'llm_recommendation', recommend_thresholds: 'llm_recommendation',
   explain: 'llm_explanation', explain_protocol: 'llm_explanation',

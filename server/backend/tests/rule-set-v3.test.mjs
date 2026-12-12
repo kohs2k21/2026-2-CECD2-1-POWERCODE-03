@@ -67,9 +67,9 @@ const inputs = {
     paths: [{ channels: ['A:'] }, { channels: ['A%3A'] }] }] },
 };
 
-test('new saves use hash v3 and rule candidates approval opens with it', () => {
-  assert.equal(CONTENT_HASH_VERSION, 3);
-  assert.deepEqual(approvalState(), { available: true, reason: null, contentHashVersion: 3 });
+test('new saves use hash v4 (v3 + trendRules) and rule candidates approval opens with it', () => {
+  assert.equal(CONTENT_HASH_VERSION, 4);
+  assert.deepEqual(approvalState(), { available: true, reason: null, contentHashVersion: 4 });
 });
 
 test('v3 reference values (c)-(h) match the contract string and hash', () => {
@@ -80,7 +80,7 @@ test('v3 reference values (c)-(h) match the contract string and hash', () => {
     assert.equal(contentHash(inputs[letter], 3), V3[letter], `(${letter}) hash`);
   }
   assert.equal(contractValue('h').canonical, H_CANONICAL);
-  assert.equal(contentHash(inputs.h), V3.h, 'the default version is 3');
+  assert.equal(contentHash(inputs.h), contentHash(inputs.h, 4), 'the default version is 4 (rule-set.md v4)');
 });
 
 test('v3 hash ignores source, display interfaceId, audit fields and stored order', () => {
@@ -93,10 +93,10 @@ test('v3 hash ignores source, display interfaceId, audit fields and stored order
   shuffled.softRules[0].scope = { processId: 'IF_A_PR002', adapterType: 'HTTP' };
   shuffled.softRules[0].name = '다른 이름';
   shuffled.hardRules.reverse();
-  assert.equal(contentHash(shuffled), V3.d);
+  assert.equal(contentHash(shuffled, 3), V3.d);
   const requiredStepInterface = structuredClone(inputs.d);
   requiredStepInterface.relationRules[1].scope = { interfaceId: 'IF_B' };
-  assert.notEqual(contentHash(requiredStepInterface), V3.d, 'required_step interfaceId is a judgement key');
+  assert.notEqual(contentHash(requiredStepInterface, 3), V3.d, 'required_step interfaceId is a judgement key');
 });
 
 test('numeric-looking byCode keys: the array form avoids the JS object key order trap', () => {
@@ -358,8 +358,8 @@ test('rule_set_unchanged compares v3 content even when the current row is v2', (
   const first = plan(body({ hardRules: hardBody({ 'hard:transaction-failed': { enabled: false } }),
     softRules: [{ id: 'soft:elapsed_ms-1', name: 'a', field: 'elapsed_ms', operator: 'gt', threshold: 1, severity: 'info', enabled: true }] }), { state: v2State });
   assert.deepEqual(first.changes.map((change) => [change.type, change.id]), [['hard_enabled', 'hard:unregistered-interface']]);
-  assert.notEqual(first.contentHash, contentHash(v2State, 2), 'saved as v3');
-  assert.equal(first.contentHash, contentHash(first.snapshot, 3));
+  assert.notEqual(first.contentHash, contentHash(v2State, 2), 'saved as the current version');
+  assert.equal(first.contentHash, contentHash(first.snapshot, CONTENT_HASH_VERSION));
 });
 
 test('restore: v3 snapshot recreates relation and protocol items with the same id; v1/v2 snapshot means none', () => {

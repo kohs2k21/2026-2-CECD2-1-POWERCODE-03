@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import {
   CONTENT_HASH_VERSION, RULE_SET_CONTRACT, RuleSetError, planRuleSetChange, projectHardRules, unscopedMethods,
   type ProtocolRule, type RelationRule, type RuleSetRequest, type RuleSetSnapshot, type SoftRule, type StoredHardRule, type StoredSnapshot,
+  type TrendReferenceRef, type TrendRule,
 } from './ruleSetContract.js';
 import { CATALOG_VERSION } from './methodCatalog.js';
 
@@ -22,7 +23,7 @@ const COLUMNS = `r.revision::text AS revision,content_hash AS "contentHash",cont
 
 type RevisionRow = {
   revision: string; contentHash: string; contentHashVersion: number;
-  snapshot: { hardRules?: StoredHardRule[]; softRules?: SoftRule[]; relationRules?: RelationRule[]; protocolRules?: ProtocolRule[] };
+  snapshot: { hardRules?: StoredHardRule[]; softRules?: SoftRule[]; relationRules?: RelationRule[]; protocolRules?: ProtocolRule[]; trendRules?: TrendRule[] };
   changes: unknown[]; summary: Record<string, number>; note: string | null; restoredFromRevision: string | null; actorId: string; savedAt: string;
 };
 const revisionOf = (row: RevisionRow) => ({
@@ -30,26 +31,40 @@ const revisionOf = (row: RevisionRow) => ({
   restoredFromRevision: row.restoredFromRevision === null ? null : Number(row.restoredFromRevision),
   note: row.note, changes: row.changes, summary: row.summary,
 });
-const counts = ({ hardRules, softRules, relationRules, protocolRules }: RuleSetSnapshot) => ({
+const counts = ({ hardRules, softRules, relationRules, protocolRules, trendRules }: RuleSetSnapshot) => ({
   hardEnabled: hardRules.filter((rule) => rule.enabled).length, hardTotal: hardRules.length,
   softEnabled: softRules.filter((rule) => rule.enabled).length, softTotal: softRules.length,
   relationEnabled: relationRules.filter((rule) => rule.enabled).length, relationTotal: relationRules.length,
   protocolEnabled: protocolRules.filter((rule) => rule.enabled).length, protocolTotal: protocolRules.length,
+  trendRuleEnabled: trendRules.filter((rule) => rule.enabled).length, trendRuleTotal: trendRules.length,
 });
 /**
- * v1·v2 행은 관계·프로토콜 항목·소프트룰 scope가 없다 → `[]`·`null`로 읽는다(rule-set.md v3.7, 행은 고치지 않음).
+ * v1·v2 행은 관계·프로토콜 항목·소프트룰 scope가 없다 → `[]`·`null`로 읽는다(rule-set.md v3.7, 행은 고치지 않음). v1~v3 행의 창 규칙은 `[]`(v4).
  * 응답은 v3 스냅샷 형식(소프트룰 scope 키 항상)으로 낸다.
  */
 const softRulesOf = (row: RevisionRow) => (row.snapshot.softRules ?? []).map((rule) => ({ ...rule, scope: rule.scope ?? null }));
 const currentSnapshot = (row: RevisionRow): RuleSetSnapshot => ({
   hardRules: projectHardRules(row.snapshot.hardRules ?? []), softRules: softRulesOf(row),
-  relationRules: row.snapshot.relationRules ?? [], protocolRules: row.snapshot.protocolRules ?? [],
+  relationRules: row.snapshot.relationRules ?? [], protocolRules: row.snapshot.protocolRules ?? [], trendRules: row.snapshot.trendRules ?? [],
 });
 /** 과거 스냅샷은 저장 내용 그대로 비교한다(내장 목록에서 사라진 규칙도 남긴다 — 되돌릴 때 hard_rule_unknown). 없는 배열만 빈 값으로 읽는다. */
 const storedSnapshot = (row: RevisionRow): StoredSnapshot => ({
   hardRules: row.snapshot.hardRules ?? [], softRules: softRulesOf(row),
-  relationRules: row.snapshot.relationRules ?? [], protocolRules: row.snapshot.protocolRules ?? [],
+  relationRules: row.snapshot.relationRules ?? [], protocolRules: row.snapshot.protocolRules ?? [], trendRules: row.snapshot.trendRules ?? [],
 });
+
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** 요청이 가리키는 창 규칙 기준값 행(있는 것만, rule-set.md v4 저장 검증). 형식이 틀린 id는 읽지 않는다(검증이 거절). */
+async function trendReferences(db: Queryable, request: RuleSetRequest): Promise<Map<string, TrendReferenceRef>> {
+  return referencesById(db, (request.trendRules ?? []).map((rule) => rule.referenceId));
+}
+async function referencesById(db: Queryable, given: string[]): Promise<Map<string, TrendReferenceRef>> {
+  const ids = [...new Set(given.filter((id) => UUID_TEXT.test(id)))];
+  if (!ids.length) return new Map();
+  const { rows } = await db.query<TrendReferenceRef>(`SELECT id::text AS id, source_id::text AS "sourceId", lookback_minutes AS "lookbackMinutes"
+    FROM ops_trend_rule_references WHERE id = ANY($1::uuid[])`, [ids]);
+  return new Map(rows.map((row) => [row.id, row]));
+}
 
 async function latest(db: Queryable): Promise<RevisionRow> {
   const { rows: [row] } = await db.query<RevisionRow>(`SELECT ${COLUMNS} FROM ops_rule_set_revisions r ORDER BY r.revision DESC LIMIT 1`);
@@ -110,9 +125,12 @@ export async function readRuleSet(db: Queryable, actor: ActorResolver) {
   const row = await latest(db);
   const snapshot = currentSnapshot(row);
   const { revision, contentHash, contentHashVersion, savedAt, restoredFromRevision, actorId } = revisionOf(row);
+  // 창 규칙 표시 값(저장값 아님, hash 밖): 기준값 행의 창 길이(분). 행을 읽지 못하면 null.
+  const references = await referencesById(db, snapshot.trendRules.map((rule) => rule.referenceId));
+  const trendRules = snapshot.trendRules.map((rule) => ({ ...rule, lookbackMinutes: references.get(rule.referenceId)?.lookbackMinutes ?? null }));
   return {
     contractVersion: RULE_SET_CONTRACT, revision, contentHash, contentHashVersion, savedAt,
-    savedBy: await actor(actorId), restoredFromRevision, catalogVersion: CATALOG_VERSION, counts: counts(snapshot), ...snapshot,
+    savedBy: await actor(actorId), restoredFromRevision, catalogVersion: CATALOG_VERSION, counts: counts(snapshot), ...snapshot, trendRules,
   };
 }
 
@@ -133,7 +151,7 @@ export async function previewRuleSet(db: Queryable, request: RuleSetRequest, act
   try {
     const plan = planRuleSetChange({
       request, current: currentSnapshot(row), restore: await restoreSource(db, request), activeModelCount: await activeModelCount(db),
-      nextRevision: Number(row.revision) + 1, assignId: () => null,
+      nextRevision: Number(row.revision) + 1, assignId: () => null, trendReferences: await trendReferences(db, request),
     });
     return { valid: true as const, changes: plan.changes, summary: plan.summary, hardDisabledAfterSave: plan.hardDisabledAfterSave, warnings: plan.warnings };
   } catch (error) {
@@ -142,7 +160,7 @@ export async function previewRuleSet(db: Queryable, request: RuleSetRequest, act
   }
 }
 
-/** 새 항목 id: `<prefix><소문자 hex 8자리>`(소프트룰 `soft:<field>-`, 관계 `hard:rel-`, 프로토콜 `hard:proto-`). 현재 스냅샷과 겹치면 다시 뽑는다(rule-set.md v3.4). */
+/** 새 항목 id: `<prefix><소문자 hex 8자리>`(소프트룰 `soft:<field>-`, 창 규칙 `soft:trend_robust_z-`, 관계 `hard:rel-`, 프로토콜 `hard:proto-`). 현재 스냅샷과 겹치면 다시 뽑는다(rule-set.md v3.4). */
 const newRuleId = (prefix: string, taken: Set<string>) => {
   for (;;) {
     const id = `${prefix}${crypto.randomBytes(4).toString('hex')}`;
@@ -160,7 +178,7 @@ export async function saveRuleSet(pool: Pool, request: RuleSetRequest, actorId: 
     const revision = Number(row.revision) + 1;
     const plan = planRuleSetChange({
       request, current: currentSnapshot(row), restore: await restoreSource(client, request), activeModelCount: await activeModelCount(client),
-      nextRevision: revision, assignId: newRuleId,
+      nextRevision: revision, assignId: newRuleId, trendReferences: await trendReferences(client, request),
     });
     const { rows: [saved] } = await client.query<{ appliedAt: string }>(`INSERT INTO ops_rule_set_revisions
         (revision,content_hash,content_hash_version,snapshot,changes,summary,note,restored_from_revision,saved_by_actor_id,saved_at)

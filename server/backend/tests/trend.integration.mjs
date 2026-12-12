@@ -1,5 +1,5 @@
 // 시계열 이상 구간 읽기·판정 연결·시계열 알림·운영 상태 집계 통합 시험(contracts/trend-decision.md, analysis-ui.md "시계열 이상 구간" 절, notifications.md 시계열 알림 절).
-// 로컬 새 QA DB(qa_analysis_trend*)에 001~035가 적용돼 있어야 한다. 실행 전 `npm run build`.
+// 로컬 새 QA DB(qa_analysis_trend*)에 001~039가 적용돼 있어야 한다(10절 창 변화 규칙 = 039). 실행 전 `npm run build`.
 // 확인: 인증·user 읽기, 목록(opened_at 역순·상태·기간·프로세스 필터·키셋 커서·openCount), 대상 목록, 상세(tick 범위·모델 버전·그래프 앞 칸 = 첫 tick bins),
 // PROCESS 판정 → tick_at = b + 1분(판정 전·판정·늦게 도착·원천 시각 없음), 시계열 알림(includeTrend·includeUnrated·읽음·모두 읽음 trendThrough·설정),
 // 운영 상태 시계열 집계 문장(TREND_STATUS_SQL), PROCESS 판정 mlModels에 시계열 없음, powercode_api 역할 SELECT만으로 동작·INSERT 거부, 400·404 code.
@@ -184,7 +184,7 @@ try {
   assert.deepEqual([list.total, list.openCount, list.items.map((e) => e.id)], [2, 1, [E.open, E.closed]]);
   assert.deepEqual(list.items[0], { id: E.open, sourceId, adapterType: 'HTTP', processId: 'P01', methodId: 'ml:trend-iforest', methodName: 'Isolation Forest',
     modelVersionId: list.items[0].modelVersionId, lookbackMinutes: W, openedAt: list.items[0].openedAt, firstTickAt: micros(30), lastAnomalousTickAt: micros(31),
-    status: 'open', closedAt: null, anomalousTicks: 2, notReadyMinutes: 0, maxScore: 0.9 });
+    status: 'open', closedAt: null, anomalousTicks: 2, notReadyMinutes: 0, maxScore: 0.9, ruleSetRevision: null, referenceId: null, severity: null });
   assert.deepEqual((await ok('/api/analysis/trend-episodes?status=closed')).items.map((e) => e.id), [E.closed]);
   assert.deepEqual((await ok('/api/analysis/trend-episodes?processId=P07&adapterType=MQ')).items.map((e) => e.id), [E.closed]);
   const first = await ok('/api/analysis/trend-episodes?limit=1');
@@ -365,10 +365,113 @@ try {
     'closed early: ends at the closed_at minute, other model version and the next episode\'s tick are left out');
   assert.deepEqual(await ticksOf(Y), [[micros(63), Y], [micros(64), null]], 'open: from its first tick to the last decision tick of the key');
 
-  console.log('trend API integration passed: list, detail (range edges), decision link, notifications (job + trend read rows), method status with an active trend model, SSE trend events, API role');
+  // 10) 창 변화 규칙(rule-set.md v4, trend-decision.md v2, 039): 기준 학습 작업 접수(API 역할) → 기준값 행·v4 룰 세트 → 같은 키·tick에 ML 행과 규칙 행이 함께 있고
+  //     (유일 키 = 키·tick·방법 가족), 판정 연결은 ML tick 그대로 + rules[], 구간 목록·상세는 규칙 이름·위험도, 운영 상태 시계열 집계는 규칙 행을 세지 않는다.
+  const admin = await login(environment.SEED_ADMIN_EMAIL, environment.SEED_ADMIN_PASSWORD);
+  const statBefore = (await api.query(TREND_STATUS_SQL, [new Date(T0 - MINUTE), new Date(Date.now() + MINUTE), [trendVersion]])).rows[0].stats;
+  const adminCall = (route, init) => request(base, route, admin, init);
+  const ruleSnapshot = id();
+  await pool.query(`INSERT INTO data_snapshots(id,source_id,status,observation_cutoff_at,selection_spec,split_spec,schema_version,created_by_actor_id,created_at,ready_at)
+    VALUES($1,$2,'ready',clock_timestamp(),'{}','{}','process-v1','trend-fixture',clock_timestamp(),clock_timestamp())`, [ruleSnapshot, sourceId]);
+  assert.equal((await request(base, '/api/rule-set/trend-references/jobs', user, { method: 'POST', body: JSON.stringify({ snapshotId: ruleSnapshot }) })).status, 403);
+  const enqueued = await adminCall('/api/rule-set/trend-references/jobs', { method: 'POST', body: JSON.stringify({ snapshotId: ruleSnapshot, lookbackMinutes: 15 }) });
+  assert.equal(enqueued.status, 201, JSON.stringify(enqueued.body));
+  const refJob = enqueued.body;
+  assert.deepEqual([refJob.kind, refJob.inputSpec], ['trend_rule_reference',
+    { kind: 'trend_rule_reference', snapshotId: ruleSnapshot, sourceId, lookbackMinutes: 15, alertBudgetPerDay: 6 }]);
+  assert.equal(Number((await pool.query(`SELECT count(*) AS n FROM powercode_queue.training_jobs WHERE payload->>'jobId'=$1`, [refJob.id])).rows[0].n), 1);
+  assert.equal((await adminCall('/api/rule-set/trend-references/jobs', { method: 'POST', body: JSON.stringify({ snapshotId: id() }) })).body.code, 'snapshot_not_ready');
+  const referenceId = id();
+  const recommendation = { policy: 'trend-rule-alert-budget-v1', alertBudgetPerDay: 6, threshold: 4.2,
+    percentiles: [{ name: 'p95', value: 2.1, tuningEpisodesPerDay: 120, heldOutEpisodesPerDay: 110 }, { name: 'p99', value: 3.0, tuningEpisodesPerDay: 50, heldOutEpisodesPerDay: 60 }] };
+  const trainer = new pg.Pool({ connectionString: url });
+  try {
+    const writer = await trainer.connect();
+    try {
+      await writer.query('SET ROLE powercode_trainer');
+      await writer.query(`INSERT INTO ops_trend_rule_references(id,source_id,job_id,snapshot_id,lookback_minutes,format_version,document,document_sha256)
+        VALUES($1,$2,$3,$4,15,'trend-rule-reference-v1',$5::jsonb,$6)`, [referenceId, sourceId, refJob.id, ruleSnapshot,
+        JSON.stringify({ recommendation, keyReference: {} }), sha('fixture')]);
+      await assert.rejects(writer.query(`UPDATE ops_trend_rule_references SET lookback_minutes=30 WHERE id=$1`, [referenceId]), /permission denied|immutable/);
+    } finally { writer.release(); }
+  } finally { await trainer.end(); }
+  await assert.rejects(pool.query(`UPDATE ops_trend_rule_references SET lookback_minutes=30 WHERE id=$1`, [referenceId]), /immutable|cannot/i, 'reference rows are immutable');
+  const reference = await adminCall(`/api/rule-set/trend-references/${referenceId}`);
+  assert.deepEqual([reference.status, reference.body.lookbackMinutes, reference.body.recommendation.threshold, reference.body.jobId], [200, 15, 4.2, refJob.id]);
+  assert.ok(!('keyReference' in reference.body));
+  assert.equal((await adminCall(`/api/rule-set/trend-references/${id()}`)).body.code, 'trend_reference_not_found');
+  // 룰 세트 v4 저장(API, 실제 저장 경로): 지금 규칙 그대로 + 창 규칙 1개.
+  const currentSet = (await adminCall('/api/rule-set')).body;
+  const asSoft = ({ id: softId, name, field, operator, threshold, severity, enabled, scope }) => ({ id: softId, name, field, operator, threshold, severity, enabled, scope });
+  const saved = await adminCall('/api/rule-set', { method: 'PUT', body: JSON.stringify({ expectedRevision: currentSet.revision,
+    hardRules: currentSet.hardRules.map(({ id: hardId, enabled, severity }) => ({ id: hardId, enabled, severity })), softRules: currentSet.softRules.map(asSoft),
+    relationRules: currentSet.relationRules.map(({ id: relId, kind, scope, from, to, match, severity, enabled }) => ({ id: relId, kind, scope, from, to, match, severity, enabled })),
+    protocolRules: currentSet.protocolRules.map(({ id: protoId, interfaceId, paths, severity, enabled }) => ({ id: protoId, interfaceId, paths: paths.map(({ channels }) => ({ channels })), severity, enabled })),
+    trendRules: [{ id: null, clientRef: 't', kind: 'robust_z', name: '창 변화 시험', threshold: 4.2, severity: 'critical', enabled: true, referenceId }] }) });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  const ruleId = saved.body.changes.find((change) => change.type === 'trend_rule_added').id;
+  assert.match(ruleId, /^soft:trend_robust_z-[0-9a-f]{8}$/);
+  const ruleRevision = saved.body.revision;
+  const stored = (await adminCall('/api/rule-set')).body;
+  assert.deepEqual([stored.contentHashVersion, stored.trendRules.map((rule) => [rule.id, rule.threshold, rule.referenceId, rule.lookbackMinutes]), stored.counts.trendRuleEnabled],
+    [4, [[ruleId, 4.2, referenceId, 15]], 1]);
+  const ruleCode = `SOFT_${ruleId.slice('soft:'.length).toUpperCase().replace(/-/g, '_')}`;
+  const ruleEvidence = { ...evidence(40), rule: { kind: 'robust_z', maxAbsZ: 6.5, threshold: 4.2, exceeded: [{ feature: 'arrivals_w', z: 6.5 }] } };
+  const { rows: [ruleEpisode] } = await pool.query(`INSERT INTO run_trend_episodes(source_id,adapter_type,process_id,method_id,model_version_id,rule_set_revision,reference_id,severity,
+      lookback_minutes,opened_at,first_tick_at,last_anomalous_tick_at,status,anomalous_ticks,max_score)
+    VALUES($1,'HTTP','P01',$2,NULL,$3,$4,'critical',$5,$6,$7,$7,'open',1,6.5) RETURNING id::text AS id`,
+  [sourceId, ruleId, ruleRevision, referenceId, W, new Date(tick(40).getTime() + 125_000), tick(40)]);
+  // 같은 키에 ML 열린 구간(E.open)과 규칙 열린 구간이 함께 열린다(열린 구간 유일 = 키·방법 가족).
+  const ruleDecide = (minutes, values = {}) => pool.query(`INSERT INTO run_trend_decisions(source_id,adapter_type,process_id,tick_at,lookback_minutes,method_id,
+      model_version_id,frame,active_model_set_revision,rule_set_revision,reference_id,status,anomalous,code,score,threshold,direction,episode_id,evidence,decided_at)
+    VALUES($1,'HTTP','P01',$2,$3,$4,$5,'trend',$6,$7,$8,'succeeded',true,$9,6.5,4.2,'higher_is_anomaly',$10,$11::jsonb,$12)`,
+  [sourceId, tick(minutes), W, values.methodId ?? ruleId, values.version ?? null, values.activeRevision ?? null, values.ruleRevision === undefined ? ruleRevision : values.ruleRevision,
+    values.reference === undefined ? referenceId : values.reference, values.code ?? ruleCode, ruleEpisode.id, JSON.stringify(ruleEvidence), new Date(tick(minutes).getTime() + 121_500)]);
+  await ruleDecide(40);
+  // 종류별 CHECK: 규칙 행에 모델 버전, 기준값 없음, ML 코드 → 거절. 같은 키·tick·규칙 두 번째 행 → 유일 키 위반.
+  const { rows: [{ rev: activeRevision }] } = await pool.query('SELECT max(revision) AS rev FROM ops_active_model_set_revisions');
+  await assert.rejects(ruleDecide(41, { version: trendVersion, activeRevision }), /run_trend_decisions_kind_check/);
+  await assert.rejects(ruleDecide(41, { reference: null }), /run_trend_decisions_kind_check/);
+  await assert.rejects(ruleDecide(41, { code: 'ML_TREND_IFOREST' }), /run_trend_decisions_kind_check/);
+  await assert.rejects(ruleDecide(40, { methodId: 'ml:trend-iforest', version: trendVersion, activeRevision, ruleRevision: null, reference: null, code: 'ML_TREND_IFOREST' }),
+    /run_trend_decisions_key/, 'ML family already has a row at this key and tick (D.normal tick 40)');
+  await assert.rejects(ruleDecide(40), /run_trend_decisions_key/);
+  await assert.rejects(pool.query(`INSERT INTO run_trend_episodes(source_id,adapter_type,process_id,method_id,rule_set_revision,reference_id,severity,lookback_minutes,first_tick_at,
+      last_anomalous_tick_at,status,anomalous_ticks,max_score) VALUES($1,'HTTP','P01',$2,$3,$4,'critical',$5,$6,$6,'open',1,5)`, [sourceId, ruleId, ruleRevision, referenceId, W, tick(41)]),
+  /run_trend_episodes_open_idx/);
+  await assert.rejects(pool.query(`INSERT INTO run_trend_episodes(source_id,adapter_type,process_id,method_id,model_version_id,lookback_minutes,first_tick_at,
+      last_anomalous_tick_at,status,anomalous_ticks,max_score) VALUES($1,'HTTP','P09',$2,$3,$4,$5,$5,'open',1,5)`, [sourceId, ruleId, trendVersion, W, tick(41)]),
+  /run_trend_episodes_kind_check/);
+  // 판정 연결: ML tick(0.4)은 그대로, 규칙 행은 rules[]로(이름·evidence.rule·구간).
+  const linked = await ok(`/api/analysis/decisions/${D.normal}/trend`);
+  assert.deepEqual([linked.state, linked.tick.score, linked.tick.methodId], ['decided', 0.4, 'ml:trend-iforest']);
+  assert.equal(linked.rules.length, 1);
+  assert.deepEqual([linked.rules[0].methodName, linked.rules[0].tick.methodId, linked.rules[0].tick.code, linked.rules[0].tick.referenceId, linked.rules[0].tick.evidence.rule.exceeded],
+    ['창 변화 시험', ruleId, ruleCode, referenceId, [{ feature: 'arrivals_w', z: 6.5 }]]);
+  assert.deepEqual([linked.rules[0].episode.id, linked.rules[0].episode.methodName, linked.rules[0].episode.severity], [ruleEpisode.id, '창 변화 시험', 'critical']);
+  // 구간 목록·상세: 규칙 구간은 규칙 이름·위험도, 상세 tick은 같은 규칙 행만(ML 행 tick 40은 빠진다).
+  const listed = (await ok('/api/analysis/trend-episodes')).items.find((item) => item.id === ruleEpisode.id);
+  assert.deepEqual([listed.methodId, listed.methodName, listed.severity, listed.ruleSetRevision, listed.referenceId], [ruleId, '창 변화 시험', 'critical', Number(ruleRevision), referenceId]);
+  const ruleDetail = await ok(`/api/analysis/trend-episodes/${ruleEpisode.id}`);
+  assert.deepEqual(ruleDetail.ticks.map((t) => [t.tickAt, t.methodId, t.score]), [[micros(40), ruleId, 6.5]]);
+  const mlDetail = await ok(`/api/analysis/trend-episodes/${E.open}`);
+  assert.ok(mlDetail.ticks.every((t) => t.methodId === 'ml:trend-iforest'), 'ML episode detail leaves rule rows out');
+  // 운영 상태 시계열 집계는 모델 버전으로 거르므로 규칙 행을 세지 않는다(6절 값 그대로).
+  const statAfter = (await api.query(TREND_STATUS_SQL, [new Date(T0 - MINUTE), new Date(Date.now() + MINUTE), [trendVersion]])).rows[0].stats;
+  assert.deepEqual(statAfter, statBefore, 'rule rows are not counted as trend model runs');
+  // 시계열 알림: 규칙 구간도 시계열 알림과 같은 경로(위험도 거름 없음, 관리자 읽기 모델 직접 호출).
+  const ruleNotes = await readNotifications(api, adminActor, adminSettings, { view: 'all', limit: 50, cursor: null, jobs: false, trend: true });
+  assert.ok(ruleNotes.items.some((item) => item.key === `trend:${ruleEpisode.id}`), 'rule episode notification');
+
+  console.log('trend API integration passed: list, detail (range edges), decision link, notifications (job + trend read rows), method status with an active trend model, SSE trend events, API role, window rules (039)');
 } finally {
-  child?.kill();
+  // Windows: API 프로세스가 끝나기 전에 임시 폴더를 지우면 EBUSY가 나고 그 오류가 앞선 단언 실패를 가린다. 종료를 기다린 뒤 지운다.
+  if (child && child.exitCode === null) {
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    child.kill();
+    await exited;
+  }
   await pool.end();
   await api.end();
-  await rm(temporary, { recursive: true, force: true });
+  await rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

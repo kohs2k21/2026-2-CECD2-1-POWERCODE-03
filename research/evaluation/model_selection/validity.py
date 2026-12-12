@@ -1709,6 +1709,24 @@ def subtype_cell_name(cell_id: str) -> str:
     return "/".join(parts[:2] + parts[3:])
 
 
+def subtype_cell_role(cell: Mapping, protocol: Mapping, fit_text: Mapping | None = None) -> str | None:
+    """The role a sub-type table reads for a result cell: the CURRENT protocol's, not the result file's (a file written
+    when the cell had another role must not count it); a cell whose (generator, type) is marked definitionFitUnconfirmed
+    is a reference cell whatever its variant or input. `fit_text`: the marked (generator, type) pairs (computed from the
+    protocol when not given)."""
+    if fit_text is None:
+        fit_text = {(e["generator"], e["type"]) for e in protocol["injection"]["cells"] if e.get("definitionFitUnconfirmed")}
+    if (cell.get("generator"), cell.get("type")) in fit_text:
+        return "reference"
+    # the catalog entry the cell was built from (generator, type, input, variant: `injection.cell_entry`), so the
+    # native-size reference cell of a type is not read as its main cell
+    entry = injection.cell_entry(injection.Cell(cell.get("generator"), cell.get("type"), cell.get("level") or "",
+                                                cell.get("input"), cell.get("variant") or "original"), protocol)
+    if entry is None:
+        return cell.get("role")
+    return "reference" if entry.get("definitionFitUnconfirmed") else entry.get("role")
+
+
 def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     """Per sub-type (protocol validity.subTypes): public_generator_pass when one cell of a public generator
     (modification other than 'custom') passes every judged point it has, custom_only_pass when only a custom cell does,
@@ -1737,19 +1755,8 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     # reference cells whose blocking checks pass but whose fit to the definition is not shown: listed, never counted
     fit_text = {(e["generator"], e["type"]): e.get("definitionFitText", "") for e in protocol["injection"]["cells"]
                 if e.get("definitionFitUnconfirmed")}
-    # the role comes from the CURRENT protocol, not from the result file (a file written when the cell had another
-    # role must not count it); a cell marked definitionFitUnconfirmed is a reference cell whatever is written anywhere
     def protocol_role(cell: Mapping) -> str | None:
-        # a (generator, type) marked definitionFitUnconfirmed is a reference cell whatever its variant or input
-        if (cell.get("generator"), cell.get("type")) in fit_text:
-            return "reference"
-        # the catalog entry the cell was built from (generator, type, input, variant: `injection.cell_entry`), so the
-        # native-size reference cell of a type is not read as its main cell
-        entry = injection.cell_entry(injection.Cell(cell.get("generator"), cell.get("type"), cell.get("level") or "",
-                                                    cell.get("input"), cell.get("variant") or "original"), protocol)
-        if entry is None:
-            return cell.get("role")
-        return "reference" if entry.get("definitionFitUnconfirmed") else entry.get("role")
+        return subtype_cell_role(cell, protocol, fit_text)
     groups: dict[tuple, list] = {}
     attempts_seen: dict[str, int] = {}
     role_changed: dict[str, list] = {}

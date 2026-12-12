@@ -243,6 +243,96 @@ def test_excluded_subtype_is_reported_as_excluded():
     assert [k for k, v in protocol["validity"]["subTypes"]["types"].items() if v.get("excluded")] == ["4-b"]
 
 
+def _protocol_with_roles(roles: dict) -> dict:
+    """The live protocol with the given (generator, type) roles fixed, so the cell-table tests do not depend on later
+    role changes in the catalog."""
+    copy = json.loads(json.dumps(_paths.load_protocol()))
+    for entry in copy["injection"]["cells"]:
+        if (entry["generator"], entry["type"]) in roles:
+            entry["role"] = roles[(entry["generator"], entry["type"])]
+    return copy
+
+
+def test_cell_table_keeps_reference_cells_with_a_reason(tmp_path, monkeypatch):
+    """User 2026-12-12: cells that fail or are not counted stay visible as reference cells with one line on why
+    (subtype_report.cell_table); the verdicts are unchanged."""
+    from research.evaluation.model_selection import subtype_report
+
+    fixed = _protocol_with_roles({
+        ("gutentag", "spike_amplitude"): "cross", ("numalogic", "sudden_spike_count"): "main",
+        ("numalogic", "sudden_spike_count_elapsed"): "main", ("adbench", "adbench_local"): "aux"})
+    monkeypatch.setattr(subtype_report._paths, "load_protocol", lambda: fixed)
+    g7 = lambda value, ok: {"applies": True, "pass": ok, "realizedOverTargetMedian": value}  # noqa: E731
+    cells = {}
+    for p in ("hard", "medium", "easy"):
+        cells[f"gutentag/spike_amplitude/{p}"] = {
+            "generator": "gutentag", "type": "spike_amplitude", "role": "cross", "status": "cross_check",
+            "statusIfUsed": "pass", "point": p, "modification": "parameters_only", "pointKind": "judge",
+            "blockingFailed": [], "checks": {"G7": g7(0.9, True)}}
+        cells[f"numalogic/sudden_spike_count/{p}"] = {
+            "generator": "numalogic", "type": "sudden_spike_count", "role": "main", "status": "pass", "point": p,
+            "modification": "parameters_only", "pointKind": "judge", "blockingFailed": [], "checks": {"G7": g7(1.0, True)}}
+        cells[f"numalogic/sudden_spike_count_elapsed/{p}"] = {
+            "generator": "numalogic", "type": "sudden_spike_count_elapsed", "role": "main", "point": p,
+            "status": "validity_failed" if p == "easy" else "pass", "modification": "parameters_only", "pointKind": "judge",
+            "blockingFailed": ["G7"] if p == "easy" else [], "checks": {"G7": g7(1.46 if p == "easy" else 1.0, p != "easy")}}
+        cells[f"adbench/adbench_local/{p}/B/log_space"] = {
+            "generator": "adbench", "type": "adbench_local", "input": "B", "role": "aux", "status": "validity_failed",
+            "point": p, "modification": "structure_change", "pointKind": "judge", "blockingFailed": ["GR"],
+            "checks": {"FM": {"pass": True}, "GR": {"applies": True, "pass": False, "inRangeShare": 0.582}}}
+    path = tmp_path / "validity.json"
+    path.write_text(json.dumps({"createdAt": "2026-12-12T23:00:00+09:00", "protocolVersion": "x", "cells": cells}),
+                    encoding="utf-8")
+    table = subtype_report.cell_table([path]).set_index("cell")
+    assert table.loc["gutentag/spike_amplitude", "use"] == "셈"
+    assert table.loc["numalogic/sudden_spike_count", "use"] == "참고 칸"
+    assert "구성상 1" in table.loc["numalogic/sudden_spike_count", "reasonNotUsed"]
+    assert table.loc["numalogic/sudden_spike_count_elapsed", "reasonNotUsed"] == "E: G7 1.46"
+    local = table.loc["adbench/adbench_local/B/log_space"]
+    assert local["subType"] == "4-b" and local["use"] == "참고 칸"
+    assert local["reasonNotUsed"].startswith("세부 유형 대상에서 제외(사용자 12/12)") and "GR 0.582" in local["reasonNotUsed"]
+    # the verdict table is unchanged by the cell table
+    summary = subtype_report.table([path]).set_index("subType")
+    assert summary.loc["1-a", "verdict"] == validity.PUBLIC_PASS and summary.loc["4-b", "verdict"] == validity.EXCLUDED
+
+
+def test_cell_table_fm_reason_names_the_rank_correlation_and_fit_unconfirmed(tmp_path, monkeypatch):
+    """An FM share above the line that fails on the rank-correlation condition is not shown as a bare share (it would
+    read as a pass): window FM (values at the top level) and row FM (values in pairs). A definitionFitUnconfirmed
+    reference cell gets the Korean reason and its protocol text in its own column."""
+    from research.evaluation.model_selection import subtype_report
+
+    fixed = _protocol_with_roles({("numalogic", "feature_mismatch_window"): "aux"})
+    monkeypatch.setattr(subtype_report._paths, "load_protocol", lambda: fixed)
+    window_fm = {"applies": True, "pass": False, "relationOutShare": 0.381, "rankCorrelationWeaker": False,
+                 "spearmanInjected": 0.996, "spearmanNormal": 0.991}
+    row_fm = {"applies": True, "pass": False, "rankCorrelationWeaker": False,
+              "pairs": {"log_elapsed+tx_start_offset_ms": {"relationOutShare": 0.2, "spearmanInjected": 0.5,
+                                                           "spearmanNormal": 0.4}}}
+    assert subtype_report.check_value("FM", window_fm) == "관계 밖 0.381(순위 상관이 약해지지 않음: 주입 0.996·정상 0.991)"
+    assert subtype_report.check_value("FM", row_fm) == "관계 밖 0.2(순위 상관이 약해지지 않음: 주입 0.5·정상 0.4)"
+    assert subtype_report.check_value("FM", {**window_fm, "rankCorrelationWeaker": True}) == "관계 밖 0.381"
+    assert subtype_report.check_value("G7", {"applies": False}) == "없음(행 칸)"
+    passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
+    cells = {"numalogic/feature_mismatch_window/medium": {
+        "generator": "numalogic", "type": "feature_mismatch_window", "role": "aux", "status": "validity_failed",
+        "point": "medium", "frame": "window", "modification": "structure_change", "pointKind": "judge",
+        "blockingFailed": ["FM"], "checks": {"FM": window_fm}}}
+    cells.update({f"gutentag/feature_mismatch_platform_low/{p}": {
+        "generator": "gutentag", "type": "feature_mismatch_platform_low", "role": "reference", "status": "reference_cell",
+        "statusIfUsed": "pass", "point": p, "modification": "structure_change", "pointKind": "judge",
+        "blockingFailed": [], "checks": passing} for p in ("hard", "medium", "easy")})
+    path = tmp_path / "validity.json"
+    path.write_text(json.dumps({"createdAt": "2026-12-12T23:00:00+09:00", "protocolVersion": "x", "cells": cells}),
+                    encoding="utf-8")
+    table = subtype_report.cell_table([path]).set_index("cell")
+    assert table.loc["numalogic/feature_mismatch_window", "reasonNotUsed"] == \
+        "M: FM 관계 밖 0.381(순위 상관이 약해지지 않음: 주입 0.996·정상 0.991)"
+    low = table.loc["gutentag/feature_mismatch_platform_low"]
+    assert low["use"] == "참고 칸" and "정의 적합 미확인(protocol 문구는 definitionFitText 열)" in low["reasonNotUsed"]
+    assert "not confirmed" in low["definitionFitText"] and "not confirmed" not in low["reasonNotUsed"]
+
+
 def test_subtype_summary_verdicts():
     protocol = _without_exclusion(_paths.load_protocol())  # the 4-b mechanics, 4-b is out of the goals now
     g7 = {"G7": {"applies": True, "pass": True}, "AB": {"pass": True}}  # 2-a / 2-b also need AB (v11)

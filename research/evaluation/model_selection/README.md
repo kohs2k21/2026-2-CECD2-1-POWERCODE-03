@@ -130,29 +130,30 @@
 - 바꾼 정도 표기 규칙(protocol `modificationLevels.rule`): 칸의 바꾼 정도 = 부분 중 가장 많이 바꾼 것. 시간 구간에 놓기, 행 복제·제거는 구조 변경. 그래서 창 목표를 행 복제·제거로 옮기는 Numalogic 칸과 행 시각으로 바꿔 놓는 ADBench 칸은 모두 구조 변경
 - 원인 맞음(`causeFit`, 원인 카드마다): `ok` | `weak`(사용자가 정한 짝은 그대로 두되, 원인이 생성된 모양과 일부만 맞음 — `spike_row_global`·`spike_row_local`(건수는 그대로, 처리시간이 양쪽으로 벗어남), `drift_row_cluster`(서서히가 아니라 계단 꼴 끝 상태), `fm_dependency`(원문 원인 열에서는 라우팅 오류만 쓰고 타임아웃·부분 유실은 뺌; "호출 순서가 어긋난 호출"은 원문에 없는 우리 해석 — 카드의 `reading` 칸), `fm_row_local`(양방향, 타임아웃과 약하게만 맞음)). `cells.csv`·`validity.json`에 따라가고, 그 칸의 결론 문장에 함께 적음
 
+- **결론 칸 = 검증한 세부 유형 세는 칸(protocol v14, 사용자 12/12 밤 승인)**: 1-a `gutentag/spike_amplitude`, 1-b `gutentag/elapsed_spike_amplitude`, 2-a `gutentag/zero_drop_platform`, 2-b `gutentag/sharp_drop_platform`, 3-a `numalogic/gradual_drift`(주)·`gutentag/drift_mean_creep`(보조), 3-b `gutentag/throughput_decline_amplitude`가 주·보조 칸. 그 밖의 값 칸(ADBench, 이전 Numalogic 주·보조·대체 칸, 4-a·4-b 칸)은 참고·교차·후보 칸으로 참고 표에만 나오고 판정에 쓰지 않음(칸마다 `roleChange`에 바뀐 내력). 판정 수치(쉬운 시험 0.9, 차이 0.2, 예산 24·48, 경보 상한 2×24, minMargin 0.05, highBaseline 0.95 등)는 v13 그대로. RQ 유형 목록: `rq1.types` = 구조상 행 틀이 못 보는 칸(1-a·2-a·2-b·3-b)을 뺀 1-b·3-a(주)·3-a(보조), `rq2.generators` = numalogic·gutentag, `rq5` 행 = 1-b·3-a, 창 = 6개 세부 유형. 목록의 짝 [생성기, 유형]의 둘째 값은 설계 유형 또는 칸 자신의 유형(2-a·2-b, 3-a·3-b가 설계 유형을 나눠 가지므로 세부 유형 칸은 자기 유형으로 적음, `aggregate.pair_mask`). 추천의 "유형별 최저 재현율"의 유형 = 칸의 세부 유형(`recommendation.typeKey: subType`). 4-c 경로 불일치는 프로토콜(서버 경로 규칙)이 맡는 이상이고 그 규칙으로 100% 탐지 — 값 모델 칸이 아님. 1-a H(1.5배)는 v13 규칙대로 참고 점(주장 안 함). **틀별 판정 범위**(`conclusionCells.frameSubTypes`, 총괄 결정 12/13): 건수형 세부 유형(1-a·2-a·2-b·3-b)은 창 틀로만 판정하고, 행 틀은 처리시간형(1-b·3-a)만 판정 — 건수형 칸은 거래를 통째로 복제·제거해 행 틀이 볼 바뀐 행이 없음(행 ML이 구성상 거의 0), 사용자 11/28 기본 구조(행 틀 + 시계열 틀). 행 틀의 건수형 숫자는 강도 곡선에 참고로 남김(`rowFrameUse = reference`). RQ1(행 쪽 값)·RQ2·RQ5 행·행 추천은 이 목록의 칸만 씀(`aggregate.frame_cells`). 키 기준 비율 처리시간·키별 점수 정규화처럼 모델 입력을 바꾸는 일은 제안으로만 둠
 - 참고 칸 원칙(사용자 2026-12-12 밤): 타당성 검사를 통과하지 못했거나 세지 않는 생성기 칸(ADBench Global·Local·Dependency, Numalogic zero_drop_global·partial_drop·causal, platform_low, PyGOD 4-b, DeepAlign rework·attribute, 4-b 칸 전부 등)은 지우거나 숨기지 않고 **참고 칸**으로 남겨 보여 줌. 세부 유형 표와 함께 칸별 표(`subtype_report --cells-csv`)가 칸마다 "셈"/"참고 칸"과 판정에 안 쓰는 이유 한 줄을 냄. 대상에서 뺀 세부 유형(4-b)도 칸은 참고 칸으로 남음(제외는 삭제가 아님)
 
 | 유형 | 칸(생성기/유형) | 틀 | 역할 | 강도 점 | 바꾼 정도 |
 |---|---|---|---|---|---|
-| Sudden Spike | numalogic/sudden_spike_count(global +, 건수) | 창 | 주 | x1_2·H(1.5배, 참고)·M·E | 구조 변경(거래 단위 복제) |
-| Sudden Spike | numalogic/sudden_spike_count_elapsed(collective +, 건수+처리시간) | 창 | 주 | x1_2·x1_5·H·M·E | 구조 변경(거래 단위 복제) |
+| Sudden Spike | numalogic/sudden_spike_count(global +, 건수) | 창 | 참고(v14, 이전 주) | x1_2·H(1.5배, 참고)·M·E | 구조 변경(거래 단위 복제) |
+| Sudden Spike | numalogic/sudden_spike_count_elapsed(collective +, 건수+처리시간) | 창 | 참고(v14, 이전 주) | x1_2·x1_5·H·M·E | 구조 변경(거래 단위 복제) |
 | Sudden Spike | 같은 칸 원래 크기(`native`) | 창 | 참고 | M | 구조 변경(거래 단위 복제) |
-| Sudden Spike | adbench/adbench_global_elapsed(로그 처리시간 공간) | 행 | 주 | 하나 | 구조 변경 |
-| Sudden Spike | adbench/adbench_local_elapsed(로그 처리시간 공간) | 행 | 보조 | 하나 | 구조 변경 |
-| Zero-Drop | numalogic/zero_drop_global(global −, 원래 크기, 0에서 자름) | 창 | 주 | H·M·E(3·10·30분) | 구조 변경(거래 단위 제거) |
-| Zero-Drop | numalogic/zero_drop(완전 중단, 자체) | 창 | 대체(주 칸이 G7 실패 시 그 점에 씀) | H·M·E | 자체 |
-| Gradual Drift | numalogic/gradual_drift(trend, 구간 안만) | 창 | 주 | x1_2·x1_5·H·M·E | 구조 변경(공개 원형 아님) |
-| Gradual Drift | adbench/adbench_cluster_elapsed(처리시간 ÷ 키 중앙값 공간, 끝 상태) | 행 | 보조 | 하나 | 구조 변경 |
-| Feature Mismatch | adbench/adbench_dependency(입력 Bx, 로그 처리시간 + 거래 시작 간격으로 맞추고 처리시간만 옮김, 2행 이상 거래의 첫 행이 아닌 행만) | 행 | 주 | 하나 | 구조 변경 |
-| Feature Mismatch | adbench/adbench_local(로그 처리시간 + 선행 간격) | 행 | 보조 | 하나 | 구조 변경 |
-| Feature Mismatch | numalogic/feature_mismatch_window(causal) | 창 | 보조 | M | 구조 변경(행으로 옮김) |
-| Sudden Spike | gutentag/spike_amplitude(amplitude, 배수 1.5·2·5, 처음·끝 분은 1배) | 창 | 교차(공개 원형) | H(1.5배, 참고)·M·E | 구조 변경(거래 단위 복제) |
-| Zero-Drop(먹통) | gutentag/zero_drop_platform(platform 0, 3·10·30분) | 창 | 교차(공개 원형; 주장 칸은 계속 대체 칸) | H·M·E | 구조 변경(거래 단위 제거) |
-| Zero-Drop(급감) | gutentag/sharp_drop_platform(platform = 키 중앙값 × 1/2·1/3·1/5, 10분) | 창 | 후보 | H·M·E | 구조 변경(거래 단위 제거) |
-| Gradual Drift | gutentag/drift_mean_creep(mean, 54분 상승 + 6분 평탄) | 창 | 후보 | H·M·E | 구조 변경(행 처리시간 늘림) |
-| Sudden Spike(1-b) | gutentag/elapsed_spike_amplitude(1-a amplitude 칸과 같은 종 모양 배수를 사건 구간 행 처리시간에 곱함, 분마다 p95를 목표에 맞추지 않음, 시도 3) | 창 | 후보 | H·M·E | 구조 변경(행 처리시간 늘림) |
+| Sudden Spike | adbench/adbench_global_elapsed(로그 처리시간 공간) | 행 | 참고(v14, 이전 주) | 하나 | 구조 변경 |
+| Sudden Spike | adbench/adbench_local_elapsed(로그 처리시간 공간) | 행 | 참고(v14, 이전 보조) | 하나 | 구조 변경 |
+| Zero-Drop | numalogic/zero_drop_global(global −, 원래 크기, 0에서 자름) | 창 | 참고(v14, 이전 주) | H·M·E(3·10·30분) | 구조 변경(거래 단위 제거) |
+| Zero-Drop | numalogic/zero_drop(완전 중단, 자체) | 창 | 참고(v14, 이전 대체) | H·M·E | 자체 |
+| Gradual Drift | numalogic/gradual_drift(trend, 구간 안만) | 창 | 주(3-a) | x1_2·x1_5·H·M·E | 구조 변경(공개 원형 아님) |
+| Gradual Drift | adbench/adbench_cluster_elapsed(처리시간 ÷ 키 중앙값 공간, 끝 상태) | 행 | 참고(v14, 이전 보조) | 하나 | 구조 변경 |
+| Feature Mismatch | adbench/adbench_dependency(입력 Bx, 로그 처리시간 + 거래 시작 간격으로 맞추고 처리시간만 옮김, 2행 이상 거래의 첫 행이 아닌 행만) | 행 | 참고(v14, 이전 주) | 하나 | 구조 변경 |
+| Feature Mismatch | adbench/adbench_local(로그 처리시간 + 선행 간격) | 행 | 참고(v14, 이전 보조) | 하나 | 구조 변경 |
+| Feature Mismatch | numalogic/feature_mismatch_window(causal) | 창 | 참고(v14, 이전 보조) | M | 구조 변경(행으로 옮김) |
+| Sudden Spike | gutentag/spike_amplitude(amplitude, 배수 1.5·2·5, 처음·끝 분은 1배) | 창 | 주(1-a, v14, 이전 교차) | H(1.5배, 참고)·M·E | 구조 변경(거래 단위 복제) |
+| Zero-Drop(먹통) | gutentag/zero_drop_platform(platform 0, 3·10·30분) | 창 | 주(2-a, v14, 이전 교차) | H·M·E | 구조 변경(거래 단위 제거) |
+| Zero-Drop(급감) | gutentag/sharp_drop_platform(platform = 키 중앙값 × 1/2·1/3·1/5, 10분) | 창 | 주(2-b, v14, 이전 후보) | H·M·E | 구조 변경(거래 단위 제거) |
+| Gradual Drift | gutentag/drift_mean_creep(mean, 54분 상승 + 6분 평탄) | 창 | 보조(3-a, v14, 이전 후보) | H·M·E | 구조 변경(행 처리시간 늘림) |
+| Sudden Spike(1-b) | gutentag/elapsed_spike_amplitude(1-a amplitude 칸과 같은 종 모양 배수를 사건 구간 행 처리시간에 곱함, 분마다 p95를 목표에 맞추지 않음, 시도 3) | 창 | 주(1-b, v14, 이전 후보) | H·M·E | 구조 변경(행 처리시간 늘림) |
 | Sudden Spike(1-b) | numalogic/sudden_spike_count_elapsed_mean(건수+처리시간 칸과 같은 collective, 처리시간 크기를 산술 평균 기준으로 맞춤 — 원형은 로그 공간, 시도 2) | 창 | 후보 | 1.2x·1.5x·H·M·E | 구조 변경(거래 단위 복제) |
-| Gradual Drift(3-b) | gutentag/throughput_decline_amplitude(amplitude 배수 1/2·1/3·1/5 + creeping 54/60, 곱하는 감소, 시도 2) | 창 | 후보 | H·M·E | 구조 변경(거래 단위 제거) |
+| Gradual Drift(3-b) | gutentag/throughput_decline_amplitude(amplitude 배수 1/2·1/3·1/5 + creeping 54/60, 곱하는 감소, 시도 2) | 창 | 주(3-b, v14, 이전 후보) | H·M·E | 구조 변경(거래 단위 제거) |
 | Feature Mismatch(4-a) | gutentag/completion_shortfall_platform(완료 열만 platform = 키 학습 완료의 p10·p5·p1, 유입 그대로) | 창 | 후보 | H·M·E | 구조 변경(완료 행 END를 사건 뒤로) |
 | Gradual Drift(3-b) | gutentag/throughput_decline_creep(mean 음의 offset, 54분 감소 + 6분 평탄, 끝 = 키 중앙값 × 1/2·1/3·1/5) | 창 | 후보 | H·M·E | 구조 변경(거래 단위 제거) |
 | Feature Mismatch | numalogic/feature_mismatch_window_elapsed(causal, 완료·처리시간 p95, 유입 그대로, 방향 고정) | 창 | 후보 | H·M·E | 구조 변경 |

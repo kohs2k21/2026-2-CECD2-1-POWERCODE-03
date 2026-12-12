@@ -11,6 +11,7 @@ import pytest
 from research.evaluation.model_selection import _paths, aggregate, data, dataset, fixed_rules, injection, metrics, models, run_eval, validity
 from research.evaluation.model_selection.external import common, rq34
 from research.evaluation.model_selection.tests.fixtures import process_frame
+from research.evaluation.model_selection.tests.rules_v13 import rq_rules_v13
 from research.evaluation.model_selection.tests.test_external import _write_external
 
 SPLIT = {"train": ["2000-01-03"], "tune": ["2000-01-04"], "eval": ["2000-01-05"]}
@@ -220,7 +221,7 @@ def test_conclusion_cells_need_claim_and_both_validity_statuses():
 
 
 def test_rq1_judges_the_lowest_non_easy_point():
-    rules = _paths.load_protocol()["rqRules"]
+    rules = rq_rules_v13()  # v13 type lists (Numalogic cells); the v14 sub-type lists: test_subtype_conclusion
     rows = []
     for point, rank, easy in (("x1_5", 1, False), ("hard", 2, False), ("medium", 3, False), ("easy", 4, True)):
         rows.append({"cell": f"numalogic/gradual_drift/{point}", "generator": "numalogic", "type": "gradual_drift",

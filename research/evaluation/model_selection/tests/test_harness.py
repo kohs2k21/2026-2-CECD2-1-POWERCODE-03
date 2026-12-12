@@ -12,6 +12,7 @@ import pytest
 from research.evaluation.model_selection import _paths, aggregate, data, dataset, difficulty, evaluate, injection, metrics, models, realize, run_eval, windows
 from research.evaluation.model_selection.generators import adbench, numalogic_gen
 from research.evaluation.model_selection.tests.fixtures import process_frame
+from research.evaluation.model_selection.tests.rules_v13 import rq_rules_v13
 
 _paths.ensure()
 import trend_aggregation as ta  # noqa: E402
@@ -392,7 +393,7 @@ def _fake_results(tmp_path):
 def test_rq_functions_on_hand_made_results(tmp_path):
     results = _fake_results(tmp_path)
     protocol = _paths.load_protocol()
-    rules = protocol["rqRules"]
+    rules = rq_rules_v13()  # v13 type lists: the hand-made events are Numalogic design-type cells
     one = aggregate.rq1(results, rules)
     verdicts = {t["design_type"]: t["winner"] for t in one["types"]}
     assert verdicts["feature_mismatch"] == "row" and verdicts["gradual_drift"] == "window" and one["answer"] == "yes"
@@ -621,7 +622,8 @@ def test_adbench_b_cell_rows_are_possible_and_match_a_full_recompute(tmp_path):
     realized.events = injection._event_frame(cell, 0, realized.events)
     assert {"rows", "rows_in_interval", "rows_capped", "max_rows_per_event", "role", "user_type", "modification",
             "cause_card"} <= set(realized.events.columns)
-    assert set(realized.events["role"]) == {"aux"} and set(realized.events["design_type"]) == {"feature_mismatch"}
+    # protocol v14: ADBench cells are reference cells (the conclusion cells are the sub-type counting cells)
+    assert set(realized.events["role"]) == {"reference"} and set(realized.events["design_type"]) == {"feature_mismatch"}
     patch = injection._patch(context, realized)
     assert set(patch.rows) == {"B"}
     _check_row_vectors_possible(base, patch.rows["B"])
@@ -750,7 +752,7 @@ def test_rq5_can_answer_yes_on_not_claimed_robustness_cells():
                                        hit or (model == "row_rule" and i == 0), i, claim=t == "adbench_local",
                                        cell_input="B") for i in range(5)]
     results = _results(records, configs)
-    out = pd.DataFrame(aggregate.rq5_tables(results, _paths.load_protocol()["rqRules"])["row"])
+    out = pd.DataFrame(aggregate.rq5_tables(results, rq_rules_v13())["row"])
     iforest = out[out["model"] == "iforest"]
     assert set(iforest["heldOut"]) == {"sudden_spike", "gradual_drift", "feature_mismatch"}
     assert len(iforest) == 3 and (iforest["verdict"] == "yes").all()
@@ -780,7 +782,7 @@ def test_rq5_window_uses_four_types_and_marks_the_other_generator():
                            claim=False)
             records.append({**below, "claim_reason": "d11_below_2x"})
     results = _results(records, configs)
-    window = pd.DataFrame(aggregate.rq5_tables(results, _paths.load_protocol()["rqRules"])["window"])
+    window = pd.DataFrame(aggregate.rq5_tables(results, rq_rules_v13())["window"])
     assert set(window["heldOut"]) == {"spike", "zero_drop", "gradual_drift", "feature_mismatch"}
     # v9: the window Feature Mismatch is the Numalogic window cell (the custom elapsed shift is a cross cell)
     assert dict(zip(window["heldOut"], window["generators"]))["feature_mismatch"] == "numalogic"
@@ -1182,7 +1184,7 @@ def test_rq5_window_leaves_out_reference_cells_of_a_real_injection(tmp_path):
                 **{f"detected_{p}{b}": row["type"] != "partial_drop" for p in ("budget", "evalBudget")
                    for b in (6, 12, 18, 24, 36, 48)}}
                for c in configs for segment in ("tune", "eval") for row in run_eval.event_table(events).to_dict("records")]
-    window = pd.DataFrame(aggregate.rq5_tables(_results(records, configs), _paths.load_protocol()["rqRules"])["window"])
+    window = pd.DataFrame(aggregate.rq5_tables(_results(records, configs), rq_rules_v13())["window"])
     custom = events[events["generator"] == "custom"]
     assert len(custom) and not custom["claim"].any() and set(custom["claim_reason"]) == {"cross_check_custom"}
     assert set(window["heldOut"]) == {"gradual_drift"}
@@ -1271,7 +1273,7 @@ def test_combine_answers():
 
 def test_rq1_and_rq2_turn_partial_when_the_evaluation_budget_disagrees(tmp_path):
     results = _fake_results(tmp_path)
-    rules = _paths.load_protocol()["rqRules"]
+    rules = rq_rules_v13()
     # at the evaluation-budget threshold the row model misses every feature-mismatch event: row wins nothing there
     events = results["eval"]
     row = events["config"].str.startswith("row") & (events["design_type"] == "feature_mismatch_window")
@@ -1398,7 +1400,7 @@ def _rq5_rule_results(rule_hit, dead_rule_seeds=(), rule_seeds=(11, 23, 37)):
     results = _results(records, configs)
     for column in ("noUsable_budget24", "noUsable_evalBudget24"):
         results["configs"][column] = [c[column] for c in configs]
-    out = pd.DataFrame(aggregate.rq5_tables(results, _paths.load_protocol()["rqRules"])["row"])
+    out = pd.DataFrame(aggregate.rq5_tables(results, rq_rules_v13())["row"])
     return out[out["model"] == "iforest"]
 
 

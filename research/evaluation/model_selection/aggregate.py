@@ -35,7 +35,7 @@ STRUCTURAL_DESIGN = ("zero_drop", "sudden_spike_count")
 # one both frames see; the main cell is ADBench Dependency in row input Bx, row frame only)
 MAIN_GENERATORS = {"sudden_spike_count": "numalogic", "sudden_spike_count_elapsed": "numalogic", "zero_drop": "numalogic",
                    "gradual_drift": "numalogic", "feature_mismatch": "adbench", "feature_mismatch_window": "numalogic"}
-CELL_COLUMNS = ["generator", "design_type", "level", "cell_input", "variant"]
+CELL_COLUMNS = ["generator", "type", "design_type", "level", "cell_input", "variant"]
 REFERENCE = "evalBudget24"  # rqRules.evalBudget: thresholds re-fitted on evaluation clean units (reference value only)
 
 
@@ -254,19 +254,40 @@ def _select(events: pd.DataFrame, *, claim_only: bool = True, generators: Sequen
         events = events[~events["cell"].isin(cells_out)]
     if cell_inputs is not None:
         column = "cell_input" if "cell_input" in events else "input"
-        events = events[events[column].isin(cell_inputs)] if column in events else events
+        if column in events:  # None in the list keeps the cells without a row input (window cells the row frame scores)
+            keep = events[column].isin([c for c in cell_inputs if c is not None])
+            events = events[keep | events[column].isna()] if None in cell_inputs else events[keep]
     if len(variants_out) and "variant" in events:
         events = events[~events["variant"].isin(variants_out)]
     if len(reasons_out) and "claim_reason" in events:
         events = events[~events["claim_reason"].isin(reasons_out)]
-    if pairs is not None:  # (generator, design_type) pairs
-        wanted = pd.MultiIndex.from_tuples(list(pairs), names=["generator", "design_type"]) if len(pairs) else None
-        keep = (pd.MultiIndex.from_frame(events[["generator", "design_type"]]).isin(wanted) if wanted is not None
-                else np.zeros(len(events), bool))
-        events = events[keep]
+    if pairs is not None:  # (generator, design type or the cell's own type) pairs
+        events = events[pair_mask(events, pairs)]
     if cells_in is not None:
         events = events[events["cell"].isin(list(cells_in))]
     return events
+
+
+def _own_types(table: pd.DataFrame) -> pd.Series:
+    """The cell's own (catalog) type: the `type` column, else the second part of the cell id."""
+    if "type" in table and table["type"].notna().all():
+        return table["type"]
+    return table["cell"].astype(str).str.split("/").str[1]
+
+
+def pair_mask(table: pd.DataFrame, pairs: Sequence) -> np.ndarray:
+    """Rows of `table` (events, cell table or strength curve) matching the [generator, type] pairs of an rqRules type
+    list (rq1.types, rq5.rowTypes / windowTypes). The second item is a design type (v9-v13 lists) or the cell's own
+    type (v14 sub-type lists: 2-a zero_drop_platform and 2-b sharp_drop_platform share the design type zero_drop, 3-a
+    drift_mean_creep and 3-b throughput_decline_amplitude share gradual_drift, so a sub-type names its own type)."""
+    wanted = {tuple(p) for p in pairs}
+    if not len(table) or not wanted:
+        return np.zeros(len(table), bool)
+    generators = table["generator"].to_numpy()
+    designs = (table["design_type"] if "design_type" in table
+               else _own_types(table).map(lambda t: injection.DESIGN_TYPES.get(t, t))).to_numpy()
+    own = _own_types(table).to_numpy()
+    return np.array([(g, d) in wanted or (g, t) in wanted for g, d, t in zip(generators, designs, own)], dtype=bool)
 
 
 # ---------------------------------------------------------------- setting and model choice (tuning only) — rqRules.settingChoice
@@ -367,10 +388,31 @@ def cell_table(results: dict, chosen: pd.DataFrame, *, threshold: str = MAIN, cl
         record["belowMinEvents"] = bool(group["events"].min() < minimum)
         records.append(record)
     table = pd.DataFrame(records)
+    if len(table):  # the catalog sub-type of the cell (rqRules.recommendation.typeKey)
+        table["subType"] = table["cell"].map(cell_sub_type)
     if "realized_multiple" in events and len(table):
         multiple = events.groupby(keys)["realized_multiple"].median()
         table = table.join(multiple.rename("realizedMultipleMedian"), on=keys)
     return table
+
+
+def cell_sub_type(cell_id: str) -> str | None:
+    """The catalog sub-type (protocol injection.cells[].subType) of a cell id; None when the catalog has none."""
+    return (injection.cell_entry(injection_cell(str(cell_id))) or {}).get("subType")
+
+
+def frame_sub_types(rules: Mapping | None, frame: str) -> list | None:
+    """rqRules.conclusionCells.frameSubTypes[frame]: the sub-types a frame judges (v14, coordinator 12/13: the count
+    sub-types 1-a / 2-a / 2-b / 3-b by the window frame only, the row frame judges 1-b / 3-a); None = no such rule
+    (every conclusion cell, older protocols)."""
+    spec = ((rules or {}).get("conclusionCells") or {}).get("frameSubTypes")
+    return list(spec[frame]) if isinstance(spec, Mapping) and frame in spec else None
+
+
+def frame_cells(cells: Sequence[str], rules: Mapping | None, frame: str) -> list:
+    """The cells of `cells` the frame judges (frame_sub_types); every cell when the protocol has no such rule."""
+    allowed = frame_sub_types(rules, frame)
+    return list(cells) if allowed is None else [c for c in cells if cell_sub_type(c) in allowed]
 
 
 def realized_multiple_by_cell(events: pd.DataFrame) -> pd.DataFrame:
@@ -452,7 +494,8 @@ def _rq1_pairs(rule: Mapping) -> dict[str, list[tuple[str, str]]]:
 
 
 def _rq1_once(results: dict, rule: Mapping, best: Mapping, random: Mapping, easy: set, threshold: str, *,
-              levels: Mapping[str, str | None] | None = None, cells_in: Sequence[str] | None = None) -> dict:
+              levels: Mapping[str, str | None] | None = None, cells_in: Sequence[str] | None = None,
+              frame_rules: Mapping | None = None) -> dict:
     """`levels`: per design type the strength point judged (rqRules.strengthPoints: the lowest non-easy point; None =
     no such point -> not judged); default rule["level"]. `cells_in`: conclusion cells only."""
     chosen = choose_settings(results)
@@ -467,10 +510,11 @@ def _rq1_once(results: dict, rule: Mapping, best: Mapping, random: Mapping, easy
                     target[frame] = None
                     continue
                 hit = table[(table["frame"] == frame) & (table["model"] == item["model"]) & (table["input"] == item["input"])
-                            & (table["level"] == level)
-                            & pd.MultiIndex.from_frame(table[["generator", "design_type"]]).isin(pairs)] \
+                            & (table["level"] == level) & pair_mask(table, pairs)] \
                     if len(table) and level is not None else table.iloc[0:0] if len(table) else table
                 target[frame] = hit.iloc[0].to_dict() if len(hit) else None
+            if values[frame] and not frame_cells([values[frame]["cell"]], frame_rules, frame):
+                values[frame] = None  # rqRules.conclusionCells.frameSubTypes: not a cell this frame judges
         cells = {v["cell"] for v in values.values() if v}
         verdict = "no_data"
         if cells & easy:
@@ -511,8 +555,9 @@ def rq1(results: dict, rules: Mapping, *, input_by_frame: Mapping[str, str] | No
     easy = _easy_set(results, rules) if easy is None else set(easy)
     random = {"row": _chosen_entry(chosen, "row", "row_random", inputs["row"]),
               "window": _chosen_entry(chosen, "window", "window_random", "W")}
-    main = _rq1_once(results, rule, best, random, easy, MAIN, levels=levels, cells_in=cells_in)
-    reference = _rq1_once(results, rule, best, random, easy, REFERENCE, levels=levels, cells_in=cells_in)
+    main = _rq1_once(results, rule, best, random, easy, MAIN, levels=levels, cells_in=cells_in, frame_rules=rules)
+    reference = _rq1_once(results, rule, best, random, easy, REFERENCE, levels=levels, cells_in=cells_in,
+                          frame_rules=rules)
     alerts = alerts_per_day(results, {"row": {**best["row"], "frame": "row"}, "window": {**best["window"], "frame": "window"},
                                       "rowRandom": random["row"] and {**random["row"], "frame": "row"},
                                       "windowRandom": random["window"] and {**random["window"], "frame": "window"}})
@@ -789,17 +834,24 @@ def rq5(results: dict, rules: Mapping, *, frame: str, kind: str, groups: Mapping
     return pd.DataFrame(records)
 
 
-def rq5_tables(results: dict, rules: Mapping, *, cells_in: Sequence[str] | None = None) -> dict:
+def rq5_tables(results: dict, rules: Mapping, *, cells_in: Sequence[str] | None = None,
+               frame_rules: Mapping | None = None) -> dict:
     """RQ5 for both frames as the protocol says (rqRules.rq5): row = ADBench types of the main row input (not-claimed
     robustness cells included), window = Spike / Zero-Drop / Gradual Drift / Feature Mismatch (Numalogic claim cells;
     Feature Mismatch = the Numalogic window cell, rq5.windowTypes)."""
     rule = rules["rq5"]
     kind = main_inputs(rules)["row"]
-    extra = {"cells_in": list(cells_in)} if cells_in is not None else {}
+    def extra(frame):  # `frame_rules`: only the cells the frame judges (rqRules.conclusionCells.frameSubTypes)
+        if cells_in is None:
+            return {}
+        return {"cells_in": frame_cells(cells_in, frame_rules, frame) if frame_rules is not None else list(cells_in)}
+
+    # row: the cells of the main row input; v14 sub-type cells are window cells without a row input (None), which
+    # every row input scores
     row = rq5(results, rules, frame="row", kind=kind, groups=rule["rowTypes"], rule_model="row_rule",
-              selection={"claim_only": cells_in is not None, "cell_inputs": [kind], **extra})
+              selection={"claim_only": cells_in is not None, "cell_inputs": [kind, None], **extra("row")})
     window = rq5(results, rules, frame="window", kind="W", groups=rule["windowTypes"], rule_model="window_rule",
-                 selection={"claim_only": True, **extra})
+                 selection={"claim_only": True, **extra("window")})
     return {"row": row.to_dict("records"), "window": window.to_dict("records")}
 
 
@@ -981,12 +1033,17 @@ def discarded_vectors(cache: Path | None) -> pd.DataFrame:
     return table[columns]
 
 
-def lowest_type_recall(table: pd.DataFrame) -> tuple[float | None, dict]:
-    """rqRules.recommendation "lowest per-type recall": mean over the cells of one design type, then the minimum over
-    types. Returns (lowest, {design_type: mean})."""
+def lowest_type_recall(table: pd.DataFrame, key: str = "design_type") -> tuple[float | None, dict]:
+    """rqRules.recommendation "lowest per-type recall": mean over the cells of one type, then the minimum over types.
+    A type = `key` (rqRules.recommendation.typeKey: v14 'subType' = the catalog sub-type; default the design type; a
+    cell without a sub-type keeps its design type). Returns (lowest, {type: mean})."""
     if not len(table):
         return None, {}
-    per_type = table.groupby("design_type")["recall_mean"].mean().dropna()
+    if key != "design_type" and key in table:
+        table = table.assign(**{key: table[key].fillna(table["design_type"])})
+    elif key != "design_type":
+        key = "design_type"
+    per_type = table.groupby(key)["recall_mean"].mean().dropna()
     return (float(per_type.min()) if len(per_type) else None), {k: float(v) for k, v in per_type.items()}
 
 
@@ -1021,6 +1078,7 @@ def recommend(results: dict, rules: Mapping, frame: str, *, threshold: str = MAI
     evaluation-budget threshold (reference)."""
     ensure_main(results, rules)
     rule = rules["recommendation"]
+    type_key = rule.get("typeKey", "design_type")
     kind = main_inputs(rules)[frame]
     chosen = choose_settings(results)
     chosen = chosen[(chosen["frame"] == frame) & (chosen["input"] == kind)]
@@ -1039,7 +1097,7 @@ def recommend(results: dict, rules: Mapping, frame: str, *, threshold: str = MAI
     for model, ids in live.items():
         subset = {**results, "configs": results["configs"][results["configs"]["id"].isin(ids)]}
         own = cell_table(subset, chosen[chosen["model"] == model], threshold=threshold, **selection)
-        baseline_values[model] = lowest_type_recall(own[own["model"] == model] if len(own) else own)[0]
+        baseline_values[model] = lowest_type_recall(own[own["model"] == model] if len(own) else own, type_key)[0]
     bar = max((v for v in baseline_values.values() if v is not None), default=None)
     # rqRules.recommendation.highBaseline (fixed before any result): when the best live baseline of the frame is already
     # above aboveRecall, "+ minMargin" cannot be met; a candidate then needs recall >= that baseline's AND non-injected
@@ -1092,9 +1150,9 @@ def recommend(results: dict, rules: Mapping, frame: str, *, threshold: str = MAI
         if cost is not None:
             cost_ok = (reference is None or cost <= rule["maxVsReference"] * reference) and (
                 frame != "row" or cost <= rule["rowMaxUsPerUnit"])
-        lowest, per_type = lowest_type_recall(own)
+        lowest, per_type = lowest_type_recall(own, type_key)
         lowest_ref, _ = lowest_type_recall(reference_table[reference_table["model"] == model] if len(reference_table)
-                                           else reference_table)
+                                           else reference_table, type_key)
         setting = chosen[chosen["model"] == model].iloc[0]["setting"]
         own_configs = _configs_of(results, frame, model, setting, kind)
         alerts = ((float(own_configs[alert_column].mean()) if alert_column in own_configs else None) if alerts_given
@@ -1633,6 +1691,9 @@ def strength_table(results: dict, cells: pd.DataFrame, fixed: pd.DataFrame, rule
     table["generator"], table["type"] = parts.str[0], parts.str[1]
     table["variantInput"] = parts.str[3:].str.join("/")
     table["rank"] = table["point"].fillna(parts.str[2]).map(lambda p: difficulty_rank(p))
+    for frame in ("row", "window"):  # rqRules.conclusionCells.frameSubTypes: is this a cell the frame judges
+        judged = set(frame_cells([c for c, ok in zip(table["cell"], table["conclusion"].astype(bool)) if ok], rules, frame))
+        table[f"{frame}FrameUse"] = np.where(table["cell"].isin(judged), "verdict", "reference")
     table["mRepresentative"] = json.dumps({f: f"{v['model']} {v['setting']} {v['input']}" for f, v in best.items()})
     return table.sort_values(["generator", "type", "variantInput", "rank"]).reset_index(drop=True)
 
@@ -1648,9 +1709,7 @@ def judged_points(table: pd.DataFrame, rules: Mapping) -> dict:
     and the point RQ1 judges = the lowest non-easy strength point (None when every point is easy or none passed)."""
     out = {}
     for design, pairs in _rq1_pairs(rules["rq1"]).items():
-        wanted = {(g, t) for g, t in pairs}
-        matches = np.array([(g, injection.DESIGN_TYPES.get(t, t)) in wanted
-                            for g, t in zip(table["generator"], table["type"])], dtype=bool)
+        matches = pair_mask(table.drop(columns=["design_type"], errors="ignore"), pairs)
         mine = table[matches & table["conclusion"].astype(bool).to_numpy()]
         easy_flag = mine["easy"].eq(True)
         points = mine[~easy_flag].sort_values("rank")
@@ -1730,6 +1789,8 @@ def final_report(runs: Path, plan: str, *, validity_runs: Path | None = None, al
     points = judged_points(table, rules)
     levels = {design: entry["judgedPoint"] for design, entry in points.items()}
     judged_cells = sorted({c for entry in points.values() for c in entry.get("judgedCells", [])})
+    # RQ2 needs both frames: only cells both frames judge (rqRules.conclusionCells.frameSubTypes)
+    judged_cells = [c for c in frame_cells(judged_cells, rules, "row") if c in frame_cells(judged_cells, rules, "window")]
     recommend_cells = [c for c in conclusion if c not in easy]
     report = {
         "plan": plan, "protocolSha256": sha,
@@ -1756,23 +1817,29 @@ def final_report(runs: Path, plan: str, *, validity_runs: Path | None = None, al
                                      rules, points, table),
         "rq2": {**rq2(results, rules, protocol, cells_in=conclusion, easy=easy, judged_cells=judged_cells),
                 "operational": operational_values(results, rules, judged_cells)},
-        "rq5": {**rq5_tables(results, rules, cells_in=conclusion),
+        "rq5": {**rq5_tables(results, rules, cells_in=conclusion, frame_rules=rules),
                 "operational": operational_values(results, rules, conclusion)},
-        "recommendation": {"row": recommend(results, rules, "row", cells_in=recommend_cells),
-                           "window": recommend(results, rules, "window", cells_in=recommend_cells),
+        "frameSubTypes": {"row": frame_sub_types(rules, "row"), "window": frame_sub_types(rules, "window"),
+                          "note": "the sub-types each frame judges (rqRules.conclusionCells.frameSubTypes); row-frame "
+                                  "values of the other cells are shown as reference only (strengthCurve rowFrameUse)"},
+        "recommendation": {"row": recommend(results, rules, "row", cells_in=frame_cells(recommend_cells, rules, "row")),
+                           "window": recommend(results, rules, "window",
+                                               cells_in=frame_cells(recommend_cells, rules, "window")),
                            "operational": operational_values(results, rules, recommend_cells)},
         "fixedRules": {"note": "outside the budget: fixed rules alert as they are; never ranked against the models",
                        "seeds": sorted(fixed["seed"].unique().tolist()) if len(fixed) else [],
                        "cleanAlerts": fixed_clean},
-        "sentences": conclusion_sentences(cells),
+        "sentences": conclusion_sentences(cells, rules),
     }
     return report
 
 
-def conclusion_sentences(cells: pd.DataFrame) -> list[str]:
-    """Plain notes attached to the conclusion cells (rqRules.conclusionCells.sentenceNotes)."""
+def conclusion_sentences(cells: pd.DataFrame, rules: Mapping | None = None) -> list[str]:
+    """Plain notes attached to the conclusion cells (rqRules.conclusionCells.sentenceNotes). The Feature Mismatch note
+    only when RQ1 has a feature_mismatch type (v9-v13; v14 sub-type lists have none)."""
     out = []
-    out.append("RQ1의 Feature Mismatch 판정은 보조 칸(Numalogic 창 칸) 기준")
+    if rules is None or "feature_mismatch" in _rq1_pairs(rules["rq1"]):
+        out.append("RQ1의 Feature Mismatch 판정은 보조 칸(Numalogic 창 칸) 기준")
     for row in cells.to_dict("records") if len(cells) else []:
         if row.get("conclusion") and row.get("causeFit") == "weak":
             out.append(f"{row['cell']}: 원인과 모양의 어울림 약함")

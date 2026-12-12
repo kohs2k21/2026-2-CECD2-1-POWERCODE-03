@@ -103,15 +103,17 @@ def test_gutentag_window_realize_uses_transaction_unit(monkeypatch):
 def test_new_cells_roles_and_catalog():
     protocol = _paths.load_protocol()
     entries = {(e["generator"], e["type"]): e for e in protocol["injection"]["cells"]}
-    assert entries[("gutentag", "sharp_drop_platform")]["role"] == "candidate"
-    assert entries[("gutentag", "zero_drop_platform")]["role"] == "cross"
+    # protocol v14 (user 12/12 night): the verified sub-type counting cells are conclusion cells
+    assert entries[("gutentag", "sharp_drop_platform")]["role"] == "main"
+    assert entries[("gutentag", "zero_drop_platform")]["role"] == "main"
     assert entries[("gutentag", "feature_mismatch_variance")]["role"] == "reference"
     for e in entries.values():
         assert e["causeCard"] in protocol["injection"]["causeCards"], e["type"]
         assert e["subType"] in protocol["validity"]["subTypes"]["types"], e["type"]
     assert entries[("numalogic", "zero_drop_global")]["subType"] == "2-a"  # not moved to 2-b
+    # v14: a main cell claims (v13: a candidate, never claimed)
     assert injection.claim_flags(injection.Cell("gutentag", "sharp_drop_platform", "medium", None, "parameters_only"),
-                                 protocol)[0] is False
+                                 None)[0] is True
     # zero_drop_global keeps its own G7 rule; the sharp drop rule has the Spike numbers
     g7 = protocol["validity"]["G7"]
     assert g7["sharp_drop"]["medianRatio"] == g7["sudden_spike"]["medianRatio"]
@@ -222,7 +224,7 @@ def _without_exclusion(protocol: dict) -> dict:
 def test_excluded_subtype_is_reported_as_excluded():
     """4-b is out of the goals (user 2026-12-12): even with cells of 4-b in the results that would pass, the verdict
     is `excluded` with the protocol words; the cells stay listed; other sub-types are unaffected."""
-    protocol = _paths.load_protocol()
+    protocol = _protocol_with_roles(V13_ROLES)  # ADBench Dependency as a main cell (v13), as the cells below say
     spec = protocol["validity"]["subTypes"]["types"]["4-b"]["excluded"]
     assert spec["decided"].startswith("user decision 2026-12-12") and spec["words"].startswith("대상에서 제외(사용자 12/12)")
     passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
@@ -241,6 +243,18 @@ def test_excluded_subtype_is_reported_as_excluded():
     # the same cells with the exclusion removed: 4-b would be a public-generator pass (the mark alone decides)
     assert validity.subtype_summary(cells, _without_exclusion(protocol))["4-b"]["verdict"] == validity.PUBLIC_PASS
     assert [k for k, v in protocol["validity"]["subTypes"]["types"].items() if v.get("excluded")] == ["4-b"]
+
+
+# protocol v13 roles of the cells whose role v14 changed (user 12/12 night: the verified sub-type counting cells became
+# the conclusion cells): the sub-type table mechanics below are tested on the v13 roles they were written for
+V13_ROLES = {("gutentag", "spike_amplitude"): "cross", ("gutentag", "elapsed_spike_amplitude"): "candidate",
+             ("gutentag", "zero_drop_platform"): "cross", ("gutentag", "sharp_drop_platform"): "candidate",
+             ("gutentag", "drift_mean_creep"): "candidate", ("gutentag", "throughput_decline_amplitude"): "candidate",
+             ("numalogic", "sudden_spike_count"): "main", ("numalogic", "sudden_spike_count_elapsed"): "main",
+             ("adbench", "adbench_global_elapsed"): "main", ("adbench", "adbench_local_elapsed"): "aux",
+             ("numalogic", "zero_drop_global"): "main", ("numalogic", "zero_drop"): "fallback",
+             ("adbench", "adbench_cluster_elapsed"): "aux", ("adbench", "adbench_dependency"): "main",
+             ("adbench", "adbench_local"): "aux", ("numalogic", "feature_mismatch_window"): "aux"}
 
 
 def _protocol_with_roles(roles: dict) -> dict:
@@ -334,7 +348,8 @@ def test_cell_table_fm_reason_names_the_rank_correlation_and_fit_unconfirmed(tmp
 
 
 def test_subtype_summary_verdicts():
-    protocol = _without_exclusion(_paths.load_protocol())  # the 4-b mechanics, 4-b is out of the goals now
+    # the 4-b mechanics (4-b is out of the goals now), on the v13 roles the cells below were written for
+    protocol = _without_exclusion(_protocol_with_roles(V13_ROLES))
     g7 = {"G7": {"applies": True, "pass": True}, "AB": {"pass": True}}  # 2-a / 2-b also need AB (v11)
     cells = {"gutentag/sharp_drop_platform/hard": {"generator": "gutentag", "type": "sharp_drop_platform", "status": "pass",
                                                    "modification": "structure_change", "pointKind": "judge", "checks": g7},
@@ -762,7 +777,7 @@ def test_partial_landing_record_counts_as_not_recorded(tmp_path):
 
 
 def test_by_construction_cells_are_listed_not_counted():
-    protocol = _paths.load_protocol()
+    protocol = _protocol_with_roles(V13_ROLES)  # v13 roles, as the cells below say (v14: test_subtype_conclusion)
     g7 = {"G7": {"applies": True, "pass": True}}
     base = {"status": "pass", "modification": "structure_change", "pointKind": "judge", "checks": g7}
     cells = {"numalogic/sudden_spike_count_elapsed_mean/hard": {**base, "generator": "numalogic",

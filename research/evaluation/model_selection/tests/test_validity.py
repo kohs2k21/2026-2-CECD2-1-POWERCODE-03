@@ -23,8 +23,11 @@ def test_every_catalog_cell_has_its_mapping_fields_and_cause_card():
         assert entry is not None, cell.id
         assert validity.check_g1(entry, protocol["injection"]["causeCards"], rules)["pass"], cell.id
         assert entry["role"] in injection.ROLES and entry["modification"] in injection.MODIFICATIONS
-    users = {injection.cell_entry(c, protocol)["userType"] for c in cells if injection.cell_entry(c, protocol)["role"] == "main"}
-    assert users == {"sudden_spike", "zero_drop", "gradual_drift", "feature_mismatch"}  # every type has a main cell
+    mains = [injection.cell_entry(c, protocol) for c in cells if injection.cell_entry(c, protocol)["role"] == "main"]
+    # protocol v14 (user 12/12): every verified sub-type (1-a ... 3-b) has a main cell; 4-a / 4-b have none (reference
+    # cells only) and 4-c is judged by the server path rules (not a value cell)
+    assert {e["subType"] for e in mains} == {"1-a", "1-b", "2-a", "2-b", "3-a", "3-b"}
+    assert {e["userType"] for e in mains} == {"sudden_spike", "zero_drop", "gradual_drift"}
     broken = {**injection.cell_entry(cells[0], protocol), "causeCard": "missing"}
     assert not validity.check_g1(broken, protocol["injection"]["causeCards"], rules)["pass"]
 
@@ -34,18 +37,25 @@ def test_claim_follows_the_role_and_the_strength_point():
     assert flags(injection.Cell("numalogic", "gradual_drift", "hard", variant="structure_change"), 2.0) == (True, "")
     assert flags(injection.Cell("numalogic", "gradual_drift", "x1_5", variant="structure_change"), 1.5) == (
         False, "strength_reference_point")
-    assert flags(injection.Cell("numalogic", "zero_drop", "hard", variant="custom"), None) == (False, "fallback_custom_pending")
+    zero = injection.Cell("numalogic", "zero_drop", "hard", variant="custom")
+    # a fallback cell (role decided by the catalog entry) never claims by itself; v14 has no fallback cell any more:
+    # the full-stop custom cell is a reference cell
+    assert flags(zero, None, {**injection.cell_entry(zero), "role": "fallback"}) == (False, "fallback_custom_pending")
+    assert flags(zero, None) == (False, "fixed_value_or_reference")
     assert flags(injection.Cell("custom", "feature_mismatch_elapsed", "easy", variant="custom"), 5.0) == (False, "cross_check_custom")
     assert flags(injection.Cell("numalogic", "sudden_spike_count_elapsed", "medium", variant="native"), 3.0) == (
         False, "public_generator_native")
     assert flags(injection.Cell("adbench", "adbench_global", "single", "B", "moving_only"), None) == (False, "not_in_catalog")
     # count-only spike: Hard is 1.5x (below 2x) -> recorded like a reference point, never claimed; 2x and 5x are judged
-    assert flags(injection.Cell("numalogic", "sudden_spike_count", "hard"), None) == (False, "strength_reference_point")
-    assert flags(injection.Cell("numalogic", "sudden_spike_count", "medium"), None) == (True, "")
+    count = injection.Cell("numalogic", "sudden_spike_count", "medium")
+    as_main = {**injection.cell_entry(count), "role": "main"}  # v13 role (v14: a reference cell, never claimed)
+    assert flags(injection.Cell("numalogic", "sudden_spike_count", "hard"), None, as_main) == (False, "strength_reference_point")
+    assert flags(count, None, as_main) == (True, "")
+    assert flags(count, None) == (False, "fixed_value_or_reference")
     assert difficulty.point_kind("hard", "sudden_spike_count") == "reference"
     assert difficulty.point_kind("hard", "sudden_spike_count_elapsed") == "judge"
     main = injection.default_cells(_paths.load_protocol(), roles=["main"])
-    assert {c.generator for c in main} == {"numalogic", "adbench"}
+    assert {c.generator for c in main} == {"numalogic", "gutentag"}  # v14: the sub-type counting cells (ADBench: reference)
 
 
 def test_strength_points_reference_multiples_and_rules():
@@ -446,6 +456,10 @@ def test_validity_run_on_window_cells_with_real_numalogic(tmp_path):
     base = dataset.load(None, split, "fx", frame=frame, inputs=("B", "Bx"))
     protocol = json.loads(json.dumps(_paths.load_protocol()))
     protocol["injection"]["minEventsPerCell"] = 2  # small: each batch is one generation-env subprocess
+    for entry in protocol["injection"]["cells"]:  # v13 roles (v14 made them reference cells): a main cell's status
+        if (entry["generator"], entry["type"]) in {("numalogic", "zero_drop_global"), ("numalogic", "sudden_spike_count"),
+                                                   ("adbench", "adbench_dependency")}:
+            entry["role"] = "main"
     cells = [injection.Cell("numalogic", "gradual_drift", "medium", variant="structure_change"),
              injection.Cell("numalogic", "zero_drop_global", "medium"),
              injection.Cell("numalogic", "sudden_spike_count", "easy"),

@@ -47,6 +47,28 @@ SOFT_RULE = {"displayName": CATEGORY_DISPLAY_NAMES["soft"],
              "operators": ["gte", "gt", "lte", "lt"], "severities": ["info", "warning", "critical"],
              "maxRules": 32, "thresholdSerialization": "fixed-decimal-string"}
 SOFT_OPERATORS = ("gte", "gt", "lte", "lt")
+# 이상 징후 규칙의 창 규칙 종류(창 변화 규칙 robust z, rule-set.md v4 · trend-decision.md v2). 값의 원본은 `trend_rules`·
+# `trend_aggregation`이고 여기서는 카탈로그 블록으로 옮기기만 한다. 판정선 추천 매개변수 이름은 시계열 IF 예산 정책
+# (`train-alert-budget-v1`)과 같은 `alertBudgetPerDay`(하루 경보 묶음 예산), 정책 이름은 창 규칙용으로 따로 둔다.
+_TREND_RULE_DEFAULT_LOOKBACK = 30  # = trend_aggregation.DEFAULT_LOOKBACK_MINUTES
+
+
+def _trend_rule_block() -> dict[str, Any]:
+    import trend_aggregation as ta
+    import trend_rules
+
+    return {"displayName": "창 변화 규칙(robust z)", "kind": trend_rules.KIND, "methodVersion": trend_rules.METHOD_VERSION,
+            "instanceIdPattern": trend_rules.ID_PATTERN.pattern, "severities": list(trend_rules.SEVERITIES),
+            "maxRules": trend_rules.MAX_RULES, "thresholdRange": {"exclusiveMinimum": 0, "maximum": int(trend_rules.THRESHOLD_MAX)},
+            "thresholdSerialization": "fixed-decimal-string", "featureRecipe": ta.FEATURE_RECIPE,
+            "featureNames": list(ta.FEATURE_NAMES), "lookbackMinutes": list(ta.LOOKBACK_CHOICES),
+            "defaultLookbackMinutes": _TREND_RULE_DEFAULT_LOOKBACK, "referenceFormat": trend_rules.FORMAT_VERSION,
+            "thresholdPolicy": trend_rules.THRESHOLD_POLICY,
+            "parameterSchema": {"type": "object", "additionalProperties": False, "properties": {
+                "alertBudgetPerDay": {"type": "integer", "minimum": trend_rules.ALERT_BUDGET_MIN,
+                                      "maximum": trend_rules.ALERT_BUDGET_MAX, "default": trend_rules.ALERT_BUDGET_DEFAULT},
+                "lookbackMinutes": {"enum": list(ta.LOOKBACK_CHOICES), "default": _TREND_RULE_DEFAULT_LOOKBACK}}},
+            "maxAlertShare": trend_rules.MAX_ALERT_SHARE, "percentiles": [name for name, _ in trend_rules.PERCENTILES]}
 MISSING_POLICIES = ("not_applicable", "unavailable")
 
 # 이상 ML 두 틀(method-catalog.md "틀·결과 코드·틀별 추천" 절). 틀은 입력 단위에서 1:1로 정해진다.
@@ -563,6 +585,7 @@ def build_catalog() -> dict[str, Any]:
         "hardRules": dict(HARD_RULES),
         "softRule": json.loads(json.dumps(SOFT_RULE)),
         "softRuleFields": [item.to_catalog() for item in SOFT_RULE_FIELDS],
+        "trendRule": _trend_rule_block(),
         "frames": json.loads(json.dumps(FRAME_ENTRIES)),
         "methods": [item.to_catalog() for item in ML_METHODS],
     }

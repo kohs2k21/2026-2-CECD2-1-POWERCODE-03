@@ -152,7 +152,7 @@ class RuleSetHash(unittest.TestCase):
 
     def test_unknown_version_and_malformed_snapshot_fail(self):
         with self.assertRaisesRegex(ValueError, "rule_set_hash_version_unknown"):
-            rule_set_content_hash(snapshot(), 4)
+            rule_set_content_hash(snapshot(), 5)
         for broken in ({"hardRules": [{"id": "hard:process-status"}], "softRules": []},
                        {"hardRules": [], "softRules": [{**SOFT, "threshold": "8000"}]},
                        {"hardRules": []}):

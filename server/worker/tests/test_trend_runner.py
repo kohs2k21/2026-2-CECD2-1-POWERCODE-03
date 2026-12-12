@@ -99,6 +99,9 @@ class FakeStore:
         self.source_rows = list(rows)
         self.lock = lock
         self.decisions = dict(decisions or {})
+        self.rule_decisions: dict = {}
+        self.references: dict = {}
+        self.saved_at: dict = {}
         self.episodes = {item.id: {"episode": item, "status": "open"} for item in episodes}
         self.next_id = 100 + len(self.episodes)
         self.calls: list[str] = []
@@ -109,7 +112,7 @@ class FakeStore:
         self._savepoints: list = []
 
     def _snapshot(self):
-        return copy.deepcopy((self.decisions, self.episodes, self.next_id))
+        return copy.deepcopy((self.decisions, self.episodes, self.next_id, self.rule_decisions))
 
     def _call(self, name):
         self.calls.append(name)
@@ -122,7 +125,7 @@ class FakeStore:
         self._savepoints = []
 
     def rollback(self):
-        self.decisions, self.episodes, self.next_id = copy.deepcopy(self._committed)
+        self.decisions, self.episodes, self.next_id, self.rule_decisions = copy.deepcopy(self._committed)
         self._savepoints = []
 
     def try_lock(self):
@@ -145,9 +148,52 @@ class FakeStore:
                 count += 1
         return count
 
+    def has_open_rule_episodes(self):
+        self._call("has_open_rule_episodes")
+        return any(item["status"] == "open" and item["episode"].method_id for item in self.episodes.values())
+
+    def close_rule_episodes(self, keep=()):
+        self._call("close_open_episodes")
+        keep = set(keep)
+        return self._close(lambda e: e.method_id is not None and (e.method_id, e.reference_id) not in keep)
+
+    def expire_rule_episodes(self, rule_id, through):
+        self._call("expire_open_episodes")
+        return self._close(lambda e: e.method_id == rule_id and e.last_anomalous_tick_at <= through)
+
+    def open_rule_episodes(self, source, rule_id):
+        self._call("open_episodes")
+        return {item["episode"].key: item["episode"] for item in self.episodes.values()
+                if item["status"] == "open" and item["episode"].method_id == rule_id}
+
+    def open_rule_episode(self, key, rule_id, reference_id, severity, revision, lookback, tick_at, score):
+        self._call("open_episode")
+        if any(item["status"] == "open" and item["episode"].key == key and item["episode"].method_id == rule_id
+               for item in self.episodes.values()):
+            raise AssertionError("open episode unique violation")
+        self.next_id += 1
+        self.episodes[self.next_id] = {"episode": Episode(self.next_id, key, None, lookback, tick_at, tick_at, 1, 0, score,
+                                                          rule_id, reference_id), "status": "open", "severity": severity}
+        return self.next_id
+
+    def last_rule_tick(self, source, rule_id, keys, lower, upper):
+        self._call("last_tick")
+        keys = set(keys)
+        found = [tick for (key, tick, family), value in self.rule_decisions.items()
+                 if family == rule_id and key in keys and lower <= tick <= upper]
+        return max(found, default=None)
+
+    def revision_saved_at(self, revision):
+        self._call("revision_saved_at")
+        return self.saved_at.get(revision)
+
+    def rule_reference(self, reference_id):
+        self._call("rule_reference")
+        return self.references.get(reference_id)
+
     def close_open_episodes(self, keep=None):
         self._call("close_open_episodes")
-        return self._close(lambda e: keep is None or (e.model_version_id, e.lookback_minutes) != keep)
+        return self._close(lambda e: e.method_id is None and (keep is None or (e.model_version_id, e.lookback_minutes) != keep))
 
     def expire_open_episodes(self, version, lookback, through):
         self._call("expire_open_episodes")
@@ -156,11 +202,13 @@ class FakeStore:
 
     def open_episodes(self, source):
         self._call("open_episodes")
-        return {item["episode"].key: item["episode"] for item in self.episodes.values() if item["status"] == "open"}
+        return {item["episode"].key: item["episode"] for item in self.episodes.values()
+                if item["status"] == "open" and item["episode"].method_id is None}
 
-    def count_not_ready(self, key, after, before):
+    def count_not_ready(self, key, after, before, method_id=None):
         self._call("count_not_ready")
-        return sum(1 for (k, tick), value in self.decisions.items()
+        table = self.decisions if method_id is None else {(k, t): v for (k, t, f), v in self.rule_decisions.items() if f == method_id}
+        return sum(1 for (k, tick), value in table.items()
                    if k == key and after < tick < before and value["status"] == "not_ready")
 
     def close_episode(self, episode_id):
@@ -184,7 +232,7 @@ class FakeStore:
         self._savepoints.append(self._snapshot())
 
     def rollback_to_savepoint(self):
-        self.decisions, self.episodes, self.next_id = copy.deepcopy(self._savepoints.pop())
+        self.decisions, self.episodes, self.next_id, self.rule_decisions = copy.deepcopy(self._savepoints.pop())
 
     def release_savepoint(self):
         self._savepoints.pop()
@@ -192,6 +240,13 @@ class FakeStore:
     def insert_decision(self, value):
         self._call("insert_decision")
         key = ((str(value["source_id"]), value["adapter_type"], value["process_id"]), value["tick_at"])
+        if value["method_id"].startswith("soft:"):
+            rule_key = (*key, value["method_id"])
+            if rule_key in self.rule_decisions:
+                return None
+            json.dumps(value["evidence"], allow_nan=False)
+            self.rule_decisions[rule_key] = dict(value)
+            return len(self.rule_decisions) + 10000
         if key in self.decisions:
             return None
         if value["status"] == "succeeded" and value["anomalous"]:
@@ -268,8 +323,8 @@ class NoTrendModelTest(unittest.TestCase):
             store = FakeStore()
             report = run(store, pinned(trend=trend))
             self.assertEqual(store.writes, [])
-            # 활성 상태 고정 1번(패치) + 열린 구간 존재 조회 1번만, 잠금도 잡지 않는다
-            self.assertEqual(store.calls, ["has_open_episodes"])
+            # 활성 상태 고정 1번(패치) + 열린 구간 존재 조회(ML·창 규칙 가족 각 1번)만, 잠금도 잡지 않는다
+            self.assertEqual(store.calls, ["has_open_episodes", "has_open_rule_episodes"])
             self.assertEqual((report.status, report.reason, report.ticks), ("idle", "no_trend_model", 0))
 
     def test_row_only_state_writes_nothing(self) -> None:
@@ -279,7 +334,7 @@ class NoTrendModelTest(unittest.TestCase):
         state.active_models = (ActiveModel(OTHER_VERSION, "iforest", "row"),)
         run(store, state)
         self.assertEqual(store.writes, [])
-        self.assertEqual(store.calls, ["has_open_episodes"])
+        self.assertEqual(store.calls, ["has_open_episodes", "has_open_rule_episodes"])
 
     def test_no_model_closes_open_episodes_only(self) -> None:
         episode = Episode(1, KEY, VERSION, 15, T0 - timedelta(minutes=3), T0 - timedelta(minutes=3), 1, 0, 0.9)
@@ -762,6 +817,116 @@ class SwitchTest(unittest.TestCase):
             loop.stop(timeout=5)
         self.assertFalse(loop.thread.is_alive())
         self.assertEqual(lines[0], {"event": "trend_round", "status": "failed", "reason": "RuntimeError"})
+
+
+
+# ---------------------------------------------------------------- 창 변화 규칙(rule-set.md v4, trend-decision.md v2)
+
+import trend_rules as trr
+from detector.operational_state import TrendRule
+from detector.trend_store import ReferenceRow
+
+RULE_REFERENCE = uuid.UUID("44444444-4444-4444-4444-444444444444")
+RULE = TrendRule("soft:trend_robust_z-0000000a", 3.0, "warning", RULE_REFERENCE, 5)
+
+
+def rule_model(**changes) -> tr.RoundModel:
+    base = dict(mode=tr.MODE_RUN, model=None, rule=RULE, revision=12, source_id=SOURCE, lookback=15,
+                history_start=T0 - timedelta(minutes=5), timezone_name="Asia/Seoul", timezone_assumed=True,
+                key_reference={ta.key_id("FILE", "P1"): reference()}, threshold=RULE.threshold, direction="higher_is_anomaly",
+                min_traffic=5, result_code=trr.rule_code(RULE.id))
+    base.update(changes)
+    return tr.RoundModel(**base)
+
+
+def rule_document(lookback=15, table=None):
+    document = {"formatVersion": trr.FORMAT_VERSION, "kind": trr.KIND, "sourceId": str(SOURCE), "snapshotId": str(uuid.UUID(int=1)),
+                "timezone": "Asia/Seoul", "timezoneAssumed": True, **trr.constants(lookback),
+                "keyReference": table or {ta.key_id("FILE", "P1"): reference()}, "sourceTimeSplit": None, "recommendation": {}}
+    return document
+
+
+def rule_state(rules=(RULE,), error=None):
+    return SimpleNamespace(trend_models=(), trend_frame_mismatch=(), trend_rules=tuple(rules), trend_rules_error=error,
+                           revisions=SimpleNamespace(active_model_set_revision=7, rule_set_revision=12))
+
+
+class TrendRuleTest(unittest.TestCase):
+    def judge(self, model, rows, tick=None):
+        tick = tick or ta.bin_of(T0)
+        return {item.key: item for item in tr.judge_tick(model, window_for(rows, tick, model.lookback), tick)}
+
+    def test_rule_scores_max_abs_z_and_records_exceeded_features(self) -> None:
+        # 기준값 중앙값 0·MAD 1 → z = 변환 값(log1p 등), 분당 3건이면 건수 특성 z가 판정선 3을 넘는다
+        found = self.judge(rule_model(), steady_rows())[KEY]
+        self.assertEqual((found.status, found.anomalous, found.code), ("succeeded", True, "SOFT_TREND_ROBUST_Z_0000000A"))
+        z = [found.evidence["features"]["values"][f"{name}_z"] for name in ta.FEATURE_NAMES]
+        self.assertAlmostEqual(found.score, max(abs(value) for value in z), places=3)  # evidence z는 round_evidence 값
+        rule = found.evidence["rule"]
+        self.assertEqual((rule["kind"], rule["threshold"]), ("robust_z", 3.0))
+        ranked = sorted((abs(value), -position) for position, value in enumerate(z) if abs(value) >= 3.0)
+        self.assertEqual([item["feature"] for item in rule["exceeded"]],
+                         [ta.FEATURE_NAMES[-position] for _, position in sorted(ranked, reverse=True)])
+        self.assertTrue(all(abs(item["z"]) >= 3.0 for item in rule["exceeded"]))
+        self.assertLess(tr.evidence_bytes(found.evidence), tr.EVIDENCE_SAFE_BYTES)
+        # 판정선을 높이면 같은 창이 정상(넘은 특성 없음), 이력 시작이 창보다 늦어도 window 사유 없이 점수를 낸다
+        calm = self.judge(rule_model(threshold=9.0, history_start=T0), steady_rows())[KEY]
+        self.assertEqual((calm.status, calm.anomalous, calm.code, calm.evidence["rule"]["exceeded"]), ("succeeded", False, None, []))
+
+    def test_not_ready_rule_rows_keep_rule_key_null(self) -> None:
+        rows = steady_rows((str(SOURCE), "NEW", "P9"), per_minute=1)
+        found = self.judge(rule_model(), rows)[(str(SOURCE), "NEW", "P9")]
+        self.assertEqual((found.status, found.cause, found.evidence["rule"]), ("not_ready", "new_key", None))
+
+    def test_decision_row_columns_for_rule(self) -> None:
+        found = self.judge(rule_model(), steady_rows())[KEY]
+        row = tr._decision_row(rule_model(), T0, found, 5)
+        self.assertEqual((row["method_id"], row["model_version_id"], row["active_model_set_revision"], row["rule_set_revision"],
+                          row["reference_id"], row["frame"]), (RULE.id, None, None, 12, RULE_REFERENCE, "trend"))
+
+    def test_resolve_rule_checks_reference(self) -> None:
+        store = FakeStore()
+        store.saved_at[5] = T0 - timedelta(days=1)
+        document = rule_document()
+        store.references[RULE_REFERENCE] = ReferenceRow(SOURCE, None, 15, document, trr.document_sha256(document))
+        model = tr.resolve_rule(store, RULE, 12)
+        self.assertEqual((model.mode, model.threshold, model.lookback, model.result_code), (tr.MODE_RUN, 3.0, 15, "SOFT_TREND_ROBUST_Z_0000000A"))
+        broken = {**document, "madFloor": {**document["madFloor"], "fail_rate_w": 0.5}}
+        store.references[RULE_REFERENCE] = ReferenceRow(SOURCE, None, 15, broken, trr.document_sha256(broken))
+        model = tr.resolve_rule(store, RULE, 12)
+        self.assertEqual((model.mode, model.failure_code), (tr.MODE_FAILED, "artifact_invalid"))
+        store.references[RULE_REFERENCE] = ReferenceRow(SOURCE, None, 15, document, "0" * 64)
+        self.assertEqual(tr.resolve_rule(store, RULE, 12).mode, tr.MODE_FAILED)
+        store.references.clear()
+        self.assertEqual(tr.resolve_rule(store, RULE, 12), "trend_rule_reference_unavailable")
+
+    def test_rule_round_runs_without_trend_model_and_keeps_ml_episodes(self) -> None:
+        ml_episode = Episode(1, KEY, VERSION, 15, T0 - timedelta(minutes=3), T0 - timedelta(minutes=3), 1, 0, 0.9)
+        store = FakeStore(now=T0 + timedelta(minutes=2, seconds=5), rows=steady_rows(until=T0 + timedelta(minutes=1)),
+                          episodes=(ml_episode,))
+        store.saved_at[5] = T0 - timedelta(minutes=1)
+        document = rule_document()
+        store.references[RULE_REFERENCE] = ReferenceRow(SOURCE, None, 15, document, trr.document_sha256(document))
+        report = run(store, rule_state())
+        self.assertEqual(report.reason, "no_trend_model")
+        self.assertEqual(report.rules[0]["ruleId"], RULE.id)
+        self.assertGreaterEqual(report.rules[0]["ticks"], 1)
+        rows = list(store.rule_decisions.values())
+        self.assertTrue(rows and all(row["method_id"] == RULE.id and row["model_version_id"] is None for row in rows))
+        opened = [item for item in store.episodes.values() if item["episode"].method_id == RULE.id]
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0]["severity"], "warning")
+        # 시계열 ML 구간은 ML 단계(no_trend_model)가 닫고, 규칙 단계는 ML 구간을 건드리지 않는다
+        self.assertEqual(store.episodes[1]["status"], "closed")
+
+    def test_disabled_rule_closes_its_episodes_and_error_writes_nothing(self) -> None:
+        rule_episode = Episode(1, KEY, None, 15, T0 - timedelta(minutes=3), T0 - timedelta(minutes=3), 1, 0, 4.0, RULE.id, RULE_REFERENCE)
+        store = FakeStore(episodes=(rule_episode,))
+        run(store, rule_state(error="invalid_trend_rule:soft:trend_robust_z-0000000a"))
+        self.assertEqual(store.episodes[1]["status"], "open")  # 판독 실패 회차는 쓰지 않는다
+        report = run(store, rule_state(rules=()))
+        self.assertEqual(store.episodes[1]["status"], "closed")
+        self.assertEqual(report.closed_episodes, 1)
 
 
 if __name__ == "__main__":

@@ -53,9 +53,23 @@ class PinnedState:
     trend_models: tuple[ActiveModel, ...] = ()
     # 스냅샷 frame=trend인데 카탈로그 frame이 다른 항목의 methodId. 시계열 틀만 멈출 대상이고 행 판정은 계속한다.
     trend_frame_mismatch: tuple[str, ...] = ()
+    # 켜진 창 변화 규칙(v4 행만, 저장 순, rule-set.md v4). PROCESS 행 판정 방법이 아니다 — 시계열 판정 작업만 쓴다.
+    trend_rules: tuple["TrendRule", ...] = ()
+    # 창 규칙 판독 실패 코드(`invalid_trend_rule:<id>` 등). 행 판정은 쓰지 않고, 시계열 판정의 규칙 단계만 멈춘다.
+    trend_rules_error: str | None = None
 
 
-HASH_VERSIONS = (1, 2, 3)
+@dataclass(frozen=True)
+class TrendRule:
+    """켜진 창 변화 규칙 1개(rule-set.md v4 `trendRules[]`). 판정선은 저장 고정소수를 float로 읽은 값."""
+    id: str
+    threshold: float
+    severity: str
+    reference_id: uuid.UUID
+    created_at_revision: int
+
+
+HASH_VERSIONS = (1, 2, 3, 4)
 # v3 전용 키가 v1·v2 행에 있으면 저장 검증을 거치지 않은 행이다(relation-rules.md 8절, protocol-rules.md 6절).
 _V3_ONLY_KEYS = {"relationRules": "relation_rules_require_v3", "protocolRules": "protocol_rules_require_v3"}
 _SOFT_SCOPE_KEYS = ("processId", "adapterType", "processHubId")  # 판정 키. interfaceId는 표시용이라 hash에서 뺀다
@@ -96,7 +110,7 @@ def _canonical_soft_scope(scope: Any) -> dict[str, Any] | None:
 def _canonical_soft_rule(item: Mapping[str, Any], version: int) -> dict[str, Any]:
     entry = {"id": item["id"], "field": item["field"], "operator": item["operator"],
              "threshold": fixed_decimal(item["threshold"]), "severity": item["severity"], "enabled": item["enabled"]}
-    return {**entry, "scope": _canonical_soft_scope(item.get("scope"))} if version == 3 else entry
+    return {**entry, "scope": _canonical_soft_scope(item.get("scope"))} if version >= 3 else entry
 
 
 def _step(value: Any) -> dict[str, Any] | None:
@@ -130,6 +144,12 @@ def _canonical_protocol_rule(item: Mapping[str, Any]) -> dict[str, Any]:
             "severity": item["severity"], "enabled": item["enabled"]}
 
 
+def _canonical_trend_rule(item: Mapping[str, Any]) -> dict[str, Any]:
+    """rule-set.md v4: 창 규칙은 id·kind·threshold(고정소수)·severity·enabled·referenceId. name·리비전 번호는 hash 밖."""
+    return {"id": item["id"], "kind": item["kind"], "threshold": fixed_decimal(item["threshold"]),
+            "severity": item["severity"], "enabled": item["enabled"], "referenceId": item["referenceId"]}
+
+
 def _by_id(items: Any) -> list[Mapping[str, Any]]:
     return sorted(items, key=lambda item: item["id"])
 
@@ -141,12 +161,15 @@ def rule_set_content_hash(snapshot: Mapping[str, Any], version: int) -> str:
     try:
         document = {"hardRules": [_canonical_hard_rule(item, version) for item in _by_id(snapshot["hardRules"])],
                     "softRules": [_canonical_soft_rule(item, version) for item in _by_id(snapshot["softRules"])]}
-        if version == 3:
+        if version >= 3:
             # v3 정규 객체는 네 키를 항상 둔다(스냅샷에 없으면 []).
             document["relationRules"] = [_canonical_relation_rule(item)
                                          for item in _by_id(snapshot.get("relationRules", []))]
             document["protocolRules"] = [_canonical_protocol_rule(item)
                                          for item in _by_id(snapshot.get("protocolRules", []))]
+        if version >= 4:
+            # v4 = v3 + trendRules(항상, 없으면 []).
+            document["trendRules"] = [_canonical_trend_rule(item) for item in _by_id(snapshot.get("trendRules", []))]
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("rule_set_hash_mismatch") from exc
     text = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -171,6 +194,8 @@ def check_rule_set_version(snapshot: Mapping[str, Any], version: int) -> None:
     soft_rules, hard_rules = snapshot.get("softRules"), snapshot.get("hardRules")
     if not isinstance(soft_rules, list) or not isinstance(hard_rules, list):
         raise ValueError("rule_set_hash_mismatch")
+    if version < 4 and "trendRules" in snapshot:
+        raise ValueError("trend_rules_require_v4")
     if version < 3:
         for key, code in _V3_ONLY_KEYS.items():
             if key in snapshot:
@@ -181,6 +206,35 @@ def check_rule_set_version(snapshot: Mapping[str, Any], version: int) -> None:
         return
     _enabled_ids(snapshot, "relationRules")
     _enabled_ids(snapshot, "protocolRules")
+
+
+def read_trend_rules(snapshot: Mapping[str, Any], version: int) -> tuple[TrendRule, ...]:
+    """켜진 창 변화 규칙(v4 행만). 저장 검증을 거치지 않은 모양이면 `invalid_trend_rule:<id>`(그 시계열 회차만 멈춘다)."""
+    if version < 4:
+        return ()
+    items = snapshot.get("trendRules", [])
+    if not isinstance(items, list):
+        raise ValueError("invalid_rule_set_snapshot:trendRules")
+    import trend_rules as tr
+    found = []
+    for item in items:
+        rule_id = item.get("id") if isinstance(item, Mapping) else None
+        if not isinstance(item, Mapping) or not isinstance(rule_id, str) or not tr.ID_PATTERN.fullmatch(rule_id) \
+                or item.get("kind") != tr.KIND or type(item.get("enabled")) is not bool or item.get("severity") not in tr.SEVERITIES \
+                or not tr.valid_threshold(item.get("threshold")):
+            raise ValueError(f"invalid_trend_rule:{rule_id}")
+        created = item.get("createdAtRevision")
+        try:
+            reference_id = uuid.UUID(str(item.get("referenceId")))
+        except ValueError as exc:
+            raise ValueError(f"invalid_trend_rule:{rule_id}") from exc
+        if type(created) is not int or created < 0:
+            raise ValueError(f"invalid_trend_rule:{rule_id}")
+        if item["enabled"]:
+            found.append(TrendRule(rule_id, float(item["threshold"]), item["severity"], reference_id, created))
+    if len(found) > tr.MAX_RULES or len({rule.id for rule in found}) != len(found):
+        raise ValueError("invalid_rule_set_snapshot:trendRules")
+    return tuple(found)
 
 
 def _policy(revision: int, value: Any) -> PolicyV2:
@@ -308,8 +362,8 @@ def pin_fixed_state(conn: Any, rule_set_revision: Any, rule_set_hash: Any, polic
     """
     snapshot, hash_version = read_rule_set_snapshot(conn, rule_set_revision, rule_set_hash, rule_set_hash_version)
     policy = _policy(policy_revision, policy_value)
-    relation_rules = read_relation_rules(snapshot.get("relationRules", [])) if hash_version == 3 else ()
-    protocol_rules = read_protocol_rules(snapshot.get("protocolRules", [])) if hash_version == 3 else ()
+    relation_rules = read_relation_rules(snapshot.get("relationRules", [])) if hash_version >= 3 else ()
+    protocol_rules = read_protocol_rules(snapshot.get("protocolRules", [])) if hash_version >= 3 else ()
     judged = tuple(rule for rule in relation_rules if rule.kind in JUDGMENT_KINDS)
     protocols = tuple(rule for rule in protocol_rules if rule.enabled)
     # 판정 규칙의 위험도를 하드룰 선택과 같은 객체에 고정한다(evidence 대조가 같은 값을 본다).
@@ -319,8 +373,13 @@ def pin_fixed_state(conn: Any, rule_set_revision: Any, rule_set_hash: Any, polic
     revisions = PinnedRevisions(rule_set_revision, rule_set_hash, policy_revision, active_model_set_revision)
     soft_rules = _soft_rules(snapshot["softRules"])
     row_models, trend_models, trend_mismatch = _split_frames(_active_models(active_models), active_model_set_revision)
+    # 창 변화 규칙은 시계열 판정만 쓴다. 판독 실패는 그 단계만 멈추도록 코드로 남기고 행 판정 고정은 계속한다(rule-set.md v4).
+    try:
+        trend_rules, trend_rules_error = read_trend_rules(snapshot, hash_version), None
+    except ValueError as exc:
+        trend_rules, trend_rules_error = (), str(exc)
     state = PinnedState(policy, revisions, hard_rules, soft_rules, row_models, relation_rules, protocol_rules,
-                        trend_models, trend_mismatch)
+                        trend_models, trend_mismatch, trend_rules, trend_rules_error)
     # "탐지 방법 0개"·k 검사는 행 판정 방법만 센다(n_ml = 행 틀 모델 수). 시계열 모델만 있고 룰이 0개면 방법 0개다.
     ensure_executable(policy, [*state.hard_rules.enabled_ids, *(rule.id for rule in judged),
                                *(rule.id for rule in protocols),

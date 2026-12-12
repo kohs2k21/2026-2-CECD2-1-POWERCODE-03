@@ -58,7 +58,7 @@ STATUSES = ("proposed", "request_evidence", "deferred", "no_applicable", "reject
 GENERATION_REASONS = frozenset({"invalid_generation_output", "expected_target_mismatch", "factual_review_failed"})
 # 룰 세트 contentHashVersion으로 받는 값(rule-set.md, Detector `HASH_VERSIONS`와 같은 집합). 워커는 hash를
 # 다시 계산하지 않고 값을 결과 `ruleSet`에 그대로 옮기므로 버전별 직렬화 차이를 알 필요가 없다.
-RULE_SET_HASH_VERSIONS = (1, 2, 3)
+RULE_SET_HASH_VERSIONS = (1, 2, 3, 4)
 _HASH = re.compile(r"[0-9a-f]{64}")
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,99}")
 

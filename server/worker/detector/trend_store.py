@@ -5,6 +5,8 @@
 - (키, tick) 하나의 구간 닫기·열기·갱신과 판정 INSERT는 savepoint 하나로 묶는다. 판정 INSERT가 `ON CONFLICT DO NOTHING`으로
   0행이면 그 savepoint로 되돌려 구간도 바꾸지 않는다(6절)
 - 구간 시각(`opened_at` DEFAULT·`closed_at`)은 `clock_timestamp()`(8절)
+- 방법 가족(trend-decision.md v2): 시계열 ML 행(`method_id` `ml:*`, 가족 'ml')과 창 변화 규칙 행(`soft:*`, 가족 = 규칙 id)이 같은 표에
+  있다. ML 메서드는 ML 가족만, `*_rule_*` 메서드는 그 규칙만 읽고 쓴다(유일 키·열린 구간 UNIQUE가 가족 단위)
 """
 from __future__ import annotations
 
@@ -34,6 +36,22 @@ class Episode:
     anomalous_ticks: int
     not_ready_minutes: int
     max_score: float
+    # 창 변화 규칙 구간만(ML 구간은 None): 규칙 id·기준값 id
+    method_id: str | None = None
+    reference_id: uuid.UUID | None = None
+
+
+@dataclass(frozen=True)
+class ReferenceRow:
+    """창 변화 규칙 기준값 행(`ops_trend_rule_references`)과 원본 시계 기준."""
+    source_id: uuid.UUID
+    clock_basis: Any
+    lookback_minutes: int
+    document: Any
+    document_sha256: str
+
+
+ML_FAMILY = "method_id LIKE 'ml:%%'"
 
 
 @dataclass(frozen=True)
@@ -157,42 +175,104 @@ class TrendStore:
             (adapters, processes, source_id, lower, upper, model_version_id, lookback))
         return rows[0][0] if rows else None
 
+    def last_rule_tick(self, source_id: uuid.UUID, rule_id: str, keys: Iterable[Key], lower: datetime,
+                       upper: datetime) -> datetime | None:
+        """그 규칙이 [lower, upper]에 만든 마지막 tick(유일 키 색인 — 가족 = 규칙 id)."""
+        adapters = [key[1] for key in keys]
+        processes = [key[2] for key in keys]
+        if not adapters:
+            return None
+        rows = self._rows(
+            """SELECT max(d.tick_at)
+                 FROM unnest(%s::text[], %s::text[]) AS k(adapter_type, process_id)
+                 CROSS JOIN LATERAL (
+                   SELECT t.tick_at FROM run_trend_decisions AS t
+                    WHERE t.source_id = %s AND t.adapter_type = k.adapter_type AND t.process_id = k.process_id
+                      AND t.method_family = %s AND t.tick_at BETWEEN %s AND %s
+                    ORDER BY t.tick_at DESC LIMIT 1) AS d""",
+            (adapters, processes, source_id, rule_id, lower, upper))
+        return rows[0][0] if rows else None
+
+    def revision_saved_at(self, revision: int) -> datetime | None:
+        """룰 세트 리비전의 저장 시각(창 규칙 이력 시작 = 규칙을 만든 리비전)."""
+        rows = self._rows("SELECT saved_at FROM ops_rule_set_revisions WHERE revision = %s", (revision,))
+        return rows[0][0] if rows else None
+
+    def rule_reference(self, reference_id: uuid.UUID) -> ReferenceRow | None:
+        rows = self._rows(
+            """SELECT r.source_id, s.clock_basis, r.lookback_minutes, r.document, r.document_sha256
+                 FROM ops_trend_rule_references AS r JOIN ops_sources AS s ON s.id = r.source_id
+                WHERE r.id = %s""", (reference_id,))
+        return ReferenceRow(*rows[0]) if rows else None
+
     # ---------- 구간 ----------
 
     def has_open_episodes(self) -> bool:
-        return bool(self._rows("SELECT EXISTS (SELECT 1 FROM run_trend_episodes WHERE status = 'open')")[0][0])
+        """시계열 ML 가족의 열린 구간이 있는가."""
+        return bool(self._rows(f"SELECT EXISTS (SELECT 1 FROM run_trend_episodes WHERE status = 'open' AND {ML_FAMILY})")[0][0])
 
     def close_open_episodes(self, keep: tuple[uuid.UUID, int] | None = None) -> int:
-        """열린 구간을 닫는다. `keep` = (버전, W)면 그 모델의 구간만 남긴다(4절·8절 (b))."""
+        """시계열 ML 가족의 열린 구간을 닫는다. `keep` = (버전, W)면 그 모델의 구간만 남긴다(4절·8절 (b))."""
         if keep is None:
-            return self._execute("""UPDATE run_trend_episodes SET status = 'closed', closed_at = clock_timestamp()
-                                     WHERE status = 'open'""")
+            return self._execute(f"""UPDATE run_trend_episodes SET status = 'closed', closed_at = clock_timestamp()
+                                      WHERE status = 'open' AND {ML_FAMILY}""")
+        return self._execute(f"""UPDATE run_trend_episodes SET status = 'closed', closed_at = clock_timestamp()
+                                  WHERE status = 'open' AND {ML_FAMILY}
+                                    AND NOT (model_version_id = %s AND lookback_minutes = %s)""", keep)
+
+    def has_open_rule_episodes(self) -> bool:
+        return bool(self._rows("SELECT EXISTS (SELECT 1 FROM run_trend_episodes WHERE status = 'open' AND method_id LIKE 'soft:%%')")[0][0])
+
+    def close_rule_episodes(self, keep: Sequence[tuple[str, uuid.UUID]] = ()) -> int:
+        """창 변화 규칙의 열린 구간 중 (규칙 id, 기준값 id)가 `keep`에 없는 것을 닫는다(규칙이 꺼짐·삭제·기준값 바뀜)."""
+        rule_ids = [item[0] for item in keep]
+        references = [item[1] for item in keep]
+        return self._execute(
+            """UPDATE run_trend_episodes AS e SET status = 'closed', closed_at = clock_timestamp()
+                WHERE e.status = 'open' AND e.method_id LIKE 'soft:%%'
+                  AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[], %s::uuid[]) AS k(method_id, reference_id)
+                                   WHERE k.method_id = e.method_id AND k.reference_id = e.reference_id)""",
+            (rule_ids, references))
+
+    def expire_rule_episodes(self, rule_id: str, through: datetime) -> int:
         return self._execute("""UPDATE run_trend_episodes SET status = 'closed', closed_at = clock_timestamp()
-                                 WHERE status = 'open' AND NOT (model_version_id = %s AND lookback_minutes = %s)""", keep)
+                                 WHERE status = 'open' AND method_id = %s AND last_anomalous_tick_at <= %s""", (rule_id, through))
 
     def expire_open_episodes(self, model_version_id: uuid.UUID, lookback: int, through: datetime) -> int:
         """그 모델의 열린 구간 중 마지막 T가 `through` 이하인 것을 닫는다(마지막 T 뒤로 11분 이상 — 8절)."""
         return self._execute("""UPDATE run_trend_episodes SET status = 'closed', closed_at = clock_timestamp()
                                  WHERE status = 'open' AND model_version_id = %s AND lookback_minutes = %s
-                                   AND last_anomalous_tick_at <= %s""", (model_version_id, lookback, through))
+                                   AND last_anomalous_tick_at <= %s AND method_id LIKE 'ml:%%'""", (model_version_id, lookback, through))
 
     def open_episodes(self, source_id: uuid.UUID) -> dict[Key, Episode]:
         rows = self._rows(
             """SELECT id, source_id, adapter_type, process_id, model_version_id, lookback_minutes, first_tick_at,
                       last_anomalous_tick_at, anomalous_ticks, not_ready_minutes, max_score
-                 FROM run_trend_episodes WHERE status = 'open' AND source_id = %s""", (source_id,))
+                 FROM run_trend_episodes WHERE status = 'open' AND source_id = %s AND method_id LIKE 'ml:%%'""", (source_id,))
         found = {}
         for row in rows:
             key = (str(row[1]), row[2], row[3])
             found[key] = Episode(row[0], key, row[4], row[5], row[6], row[7], row[8], row[9], row[10])
         return found
 
-    def count_not_ready(self, key: Key, after: datetime, before: datetime) -> int:
-        """키의 `not_ready` tick 수, after < tick_at < before(구간 안 미판정 분 — 8절)."""
+    def open_rule_episodes(self, source_id: uuid.UUID, rule_id: str) -> dict[Key, Episode]:
+        rows = self._rows(
+            """SELECT id, source_id, adapter_type, process_id, model_version_id, lookback_minutes, first_tick_at,
+                      last_anomalous_tick_at, anomalous_ticks, not_ready_minutes, max_score, method_id, reference_id
+                 FROM run_trend_episodes WHERE status = 'open' AND source_id = %s AND method_id = %s""", (source_id, rule_id))
+        found = {}
+        for row in rows:
+            key = (str(row[1]), row[2], row[3])
+            found[key] = Episode(row[0], key, *row[4:])
+        return found
+
+    def count_not_ready(self, key: Key, after: datetime, before: datetime, method_id: str | None = None) -> int:
+        """키의 `not_ready` tick 수, after < tick_at < before(구간 안 미판정 분 — 8절). 가족: ML(기본) 또는 그 규칙."""
+        family = "ml" if method_id is None else method_id
         return int(self._rows(
             """SELECT count(*) FROM run_trend_decisions
-                WHERE source_id = %s AND adapter_type = %s AND process_id = %s
-                  AND tick_at > %s AND tick_at < %s AND status = 'not_ready'""", (*key, after, before))[0][0])
+                WHERE source_id = %s AND adapter_type = %s AND process_id = %s AND method_family = %s
+                  AND tick_at > %s AND tick_at < %s AND status = 'not_ready'""", (*key, family, after, before))[0][0])
 
     def close_episode(self, episode_id: int) -> None:
         self._execute("""UPDATE run_trend_episodes SET status = 'closed', closed_at = clock_timestamp()
@@ -212,6 +292,15 @@ class TrendStore:
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'open', 1, %s) RETURNING id""",
             (*key, method_id, model_version_id, lookback, tick_at, tick_at, score))[0][0]
 
+    def open_rule_episode(self, key: Key, rule_id: str, reference_id: uuid.UUID, severity: str, rule_set_revision: int,
+                          lookback: int, tick_at: datetime, score: float) -> int:
+        return self._rows(
+            """INSERT INTO run_trend_episodes (source_id, adapter_type, process_id, method_id, model_version_id, rule_set_revision,
+                      reference_id, severity, lookback_minutes, first_tick_at, last_anomalous_tick_at, status, anomalous_ticks,
+                      max_score)
+               VALUES (%s, %s, %s, %s, NULL, %s, %s, %s, %s, %s, %s, 'open', 1, %s) RETURNING id""",
+            (*key, rule_id, rule_set_revision, reference_id, severity, lookback, tick_at, tick_at, score))[0][0]
+
     # ---------- 판정 ----------
 
     def savepoint(self) -> None:
@@ -228,11 +317,12 @@ class TrendStore:
         found = self._rows(
             """INSERT INTO run_trend_decisions (source_id, adapter_type, process_id, tick_at, lookback_minutes, method_id,
                       model_version_id, frame, active_model_set_revision, status, anomalous, code, cause, failure_code,
-                      score, threshold, direction, episode_id, evidence)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                      score, threshold, direction, episode_id, evidence, rule_set_revision, reference_id)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
                ON CONFLICT ON CONSTRAINT run_trend_decisions_key DO NOTHING RETURNING id""",
             (row["source_id"], row["adapter_type"], row["process_id"], row["tick_at"], row["lookback_minutes"],
              row["method_id"], row["model_version_id"], row["frame"], row["active_model_set_revision"], row["status"],
              row["anomalous"], row["code"], row["cause"], row["failure_code"], row["score"], row["threshold"],
-             row["direction"], row["episode_id"], json.dumps(row["evidence"], ensure_ascii=False, allow_nan=False)))
+             row["direction"], row["episode_id"], json.dumps(row["evidence"], ensure_ascii=False, allow_nan=False),
+             row.get("rule_set_revision"), row.get("reference_id")))
         return found[0][0] if found else None

@@ -37,8 +37,9 @@ from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 import trend_aggregation as ta
+import trend_rules as trr
 from detector.artifacts import verified_artifact_path
-from detector.operational_state import ActiveModel, pin_operational_state
+from detector.operational_state import ActiveModel, TrendRule, pin_operational_state
 from detector.trend_bins import BinWindow, TrendCapacityExceeded
 from detector.trend_store import Episode, Key, ModelRow, TrendStore
 from methods.registry import MlMethod, method_for_key
@@ -66,9 +67,11 @@ FAILURE_ARTIFACT, FAILURE_SCORE, FAILURE_EXCEPTION = "artifact_invalid", "invali
 
 @dataclass(frozen=True)
 class RoundModel:
-    """그 회차에 쓰는 시계열 모델(고정 리비전의 스냅샷 항목 1개)."""
+    """그 회차에 쓰는 시계열 모델(고정 리비전의 스냅샷 항목 1개) 또는 창 변화 규칙 1개(`rule`, trend-decision.md v2).
+
+    규칙이면 `model`은 None, `revision`은 고정한 룰 세트 리비전, 판정선은 규칙 값, 점수는 max |z|(`trend_rules.score`)다."""
     mode: str
-    model: ActiveModel
+    model: ActiveModel | None
     revision: int
     source_id: uuid.UUID
     lookback: int
@@ -83,10 +86,22 @@ class RoundModel:
     min_traffic: float = ta.MIN_TRAFFIC
     result_code: str | None = None
     scorer: Callable[[Mapping[str, str], Sequence[Sequence[float]]], list[float]] | None = None
+    rule: TrendRule | None = None
 
     @property
     def keep(self) -> tuple[uuid.UUID, int]:
+        """열린 구간을 이어 쓸 수 있는 소유자: ML = (버전, W), 규칙 = (기준값, W)."""
+        if self.rule is not None:
+            return self.rule.reference_id, self.lookback
         return self.model.config_version_id, self.lookback
+
+    @property
+    def method_id(self) -> str:
+        return self.rule.id if self.rule is not None else self.model.method_id
+
+    @property
+    def version_id(self) -> uuid.UUID | None:
+        return None if self.rule is not None else self.model.config_version_id
 
 
 def _number(value: Any) -> bool:
@@ -195,6 +210,30 @@ def resolve_model(store: TrendStore, root: Path | None, model: ActiveModel, revi
                       result_code=method.result_code, scorer=method.adapter.score, **base)
 
 
+def resolve_rule(store: TrendStore, rule: TrendRule, rule_set_revision: int) -> RoundModel | str:
+    """창 변화 규칙의 회차 모델. 기준값 행·이력 시작을 읽지 못하면 사유 문자열(그 규칙만 쓰기 없이 건너뜀).
+    기준값 문서가 형식·상수·hash 검사를 통과하지 못하면 MODE_FAILED(`artifact_invalid`) — 대상 키에 failed 행을 남긴다."""
+    row = store.rule_reference(rule.reference_id)
+    if row is None:
+        return "trend_rule_reference_unavailable"
+    history = store.revision_saved_at(rule.created_at_revision)
+    if history is None:
+        return "trend_rule_history_start_unavailable"
+    timezone_name, assumed = ta.source_timezone(row.clock_basis)
+    base = {"model": None, "rule": rule, "revision": rule_set_revision, "source_id": row.source_id, "history_start": history,
+            "timezone_name": timezone_name, "timezone_assumed": assumed, "lookback": row.lookback_minutes}
+    try:
+        document = trr.check_document(row.document, expected_sha256=row.document_sha256)
+        if document["lookbackMinutes"] != row.lookback_minutes or document["sourceId"] != str(row.source_id):
+            raise trr.ReferenceInvalid("trend_rule_reference_identity_mismatch")
+    except ValueError:
+        table = row.document.get("keyReference") if isinstance(row.document, Mapping) else None
+        return RoundModel(MODE_FAILED, failure_code=FAILURE_ARTIFACT,
+                          key_reference=table if isinstance(table, Mapping) else {}, **base)
+    return RoundModel(MODE_RUN, key_reference=document["keyReference"], threshold=rule.threshold, direction="higher_is_anomaly",
+                      min_traffic=document["minTraffic"], result_code=trr.rule_code(rule.id), **base)
+
+
 # ---------- evidence ----------
 
 def iso(moment: datetime) -> str:
@@ -289,7 +328,8 @@ def judge_tick(model: RoundModel, window: BinWindow, tick: int) -> list[Outcome]
     keys = target_keys(model, window, first, tick)
     if model.mode == MODE_MISMATCH:
         return [Outcome(key, STATUS_FAILED, evidence(frame), cause="frame_mismatch") for key in keys]
-    history_ok = ta.bin_start(first) >= model.history_start
+    # 규칙은 이력 시작의 창 검사를 하지 않는다(수집은 규칙과 무관하게 돌고 있었다 — trend-decision.md v2)
+    history_ok = model.rule is not None or ta.bin_start(first) >= model.history_start
     outcomes: dict[Key, Outcome] = {}
     ready: list[tuple[Key, list[float], dict[str, Any], Any, dict[str, Any], dict[str, Any], int]] = []
     for key in keys:
@@ -318,6 +358,9 @@ def judge_tick(model: RoundModel, window: BinWindow, tick: int) -> list[Outcome]
         except Exception:  # noqa: BLE001 - 창 변수·정규화 실패는 그 키만 exception
             outcomes[key] = failure_outcome(key, FAILURE_EXCEPTION, frame, summary, bins, last_bin, late)
             continue
+        if model.rule is not None:
+            outcomes[key] = rule_outcome(model, key, vector, frame, summary, bins, last_bin, features, late)
+            continue
         ready.append((key, vector, summary, bins, last_bin, features, late))
     for item, score in zip(ready, _scores(model, [entry[1] for entry in ready], TrendArtifactInvalid, TrendScoreInvalid)):
         key, _, summary, bins, last_bin, features, late = item
@@ -335,6 +378,8 @@ def judge_tick(model: RoundModel, window: BinWindow, tick: int) -> list[Outcome]
     result = []
     for key in keys:
         outcome = outcomes[key]
+        if model.rule is not None:
+            outcome.evidence.setdefault("rule", None)  # 규칙 행은 `rule` 키를 항상 둔다(점수 없으면 null)
         try:
             size = evidence_bytes(outcome.evidence)
         except ValueError:
@@ -344,6 +389,17 @@ def judge_tick(model: RoundModel, window: BinWindow, tick: int) -> list[Outcome]
             outcome = failure_outcome(key, FAILURE_EXCEPTION, frame, outcome.evidence.get("summary"), late=outcome.late_rows)
         result.append(outcome)
     return result
+
+
+def rule_outcome(model: RoundModel, key: Key, vector: list[float], frame: Mapping[str, Any], summary: Any, bins: Any,
+                 last_bin: Any, features: Any, late: int) -> Outcome:
+    """창 변화 규칙 점수(max |z|)·판정(≥ 판정선)·evidence `rule`(넘은 특성)."""
+    score = trr.score(vector)
+    anomalous = score >= model.threshold
+    body = evidence(frame, summary=summary, bins=bins, last_bin=last_bin, features=features)
+    body["rule"] = trr.rule_evidence(vector, model.threshold)
+    return Outcome(key, STATUS_SUCCEEDED, body, anomalous=anomalous, score=score, threshold=model.threshold,
+                   direction="higher_is_anomaly", code=model.result_code if anomalous else None, late_rows=late)
 
 
 def _scores(model: RoundModel, vectors: list[list[float]], artifact_error: type, score_error: type) -> list[float | str]:
@@ -383,20 +439,25 @@ MINUTE = timedelta(minutes=1)
 
 
 def _decision_row(model: RoundModel, tick_at: datetime, outcome: Outcome, episode_id: int | None) -> dict[str, Any]:
+    rule = model.rule
+    body = outcome.evidence if rule is None or "rule" in outcome.evidence else {**outcome.evidence, "rule": None}
     return {"source_id": model.source_id, "adapter_type": outcome.key[1], "process_id": outcome.key[2], "tick_at": tick_at,
-            "lookback_minutes": model.lookback, "method_id": model.model.method_id,
-            "model_version_id": model.model.config_version_id, "frame": model.model.frame,
-            "active_model_set_revision": model.revision, "status": outcome.status, "anomalous": outcome.anomalous,
+            "lookback_minutes": model.lookback, "method_id": model.method_id,
+            "model_version_id": model.version_id, "frame": FRAME,
+            "active_model_set_revision": None if rule else model.revision, "status": outcome.status, "anomalous": outcome.anomalous,
             "code": outcome.code, "cause": outcome.cause, "failure_code": outcome.failure_code, "score": outcome.score,
             "threshold": outcome.threshold, "direction": outcome.direction, "episode_id": episode_id,
-            "evidence": outcome.evidence}
+            "evidence": body, "rule_set_revision": model.revision if rule else None,
+            "reference_id": rule.reference_id if rule else None}
 
 
 def episode_step(store: TrendStore, model: RoundModel, episode: Episode | None, tick_at: datetime,
                  outcome: Outcome) -> tuple[int | None, Episode | None]:
     """그 키의 tick 하나로 구간을 닫기·열기·갱신한다(8절). (판정 행 episode_id, 이 tick 뒤 열린 구간)."""
     gap = ta.EPISODE_GAP_MINUTES
-    if episode is not None and (episode.model_version_id, episode.lookback_minutes) != model.keep:
+    rule = model.rule
+    owner = None if episode is None else episode.reference_id if rule is not None else episode.model_version_id
+    if episode is not None and (owner, episode.lookback_minutes) != model.keep:
         store.close_episode(episode.id)  # 회차 처음 정리 뒤에 남은 다른 모델의 구간(방어)
         episode = None
     if outcome.anomalous:
@@ -405,7 +466,8 @@ def episode_step(store: TrendStore, model: RoundModel, episode: Episode | None, 
                               anomalous_ticks=episode.anomalous_ticks + 1, max_score=max(episode.max_score, outcome.score))
             store.update_episode(episode)
         elif episode is not None and (tick_at - episode.last_anomalous_tick_at) // MINUTE - 1 <= gap:
-            between = store.count_not_ready(outcome.key, episode.last_anomalous_tick_at, tick_at)
+            between = store.count_not_ready(outcome.key, episode.last_anomalous_tick_at, tick_at) if rule is None else \
+                store.count_not_ready(outcome.key, episode.last_anomalous_tick_at, tick_at, method_id=rule.id)
             episode = replace(episode, last_anomalous_tick_at=tick_at, anomalous_ticks=episode.anomalous_ticks + 1,
                               not_ready_minutes=episode.not_ready_minutes + between,
                               max_score=max(episode.max_score, outcome.score))
@@ -413,10 +475,16 @@ def episode_step(store: TrendStore, model: RoundModel, episode: Episode | None, 
         else:
             if episode is not None:
                 store.close_episode(episode.id)  # (a) 틈 > 10: 같은 트랜잭션에서 앞 구간을 먼저 닫고 새 구간을 연다
-            episode_id = store.open_episode(outcome.key, model.model.method_id, model.model.config_version_id,
-                                            model.lookback, tick_at, outcome.score)
-            episode = Episode(episode_id, outcome.key, model.model.config_version_id, model.lookback, tick_at, tick_at,
-                              1, 0, outcome.score)
+            if rule is None:
+                episode_id = store.open_episode(outcome.key, model.model.method_id, model.model.config_version_id,
+                                                model.lookback, tick_at, outcome.score)
+                episode = Episode(episode_id, outcome.key, model.model.config_version_id, model.lookback, tick_at, tick_at,
+                                  1, 0, outcome.score)
+            else:
+                episode_id = store.open_rule_episode(outcome.key, rule.id, rule.reference_id, rule.severity, model.revision,
+                                                     model.lookback, tick_at, outcome.score)
+                episode = Episode(episode_id, outcome.key, None, model.lookback, tick_at, tick_at, 1, 0, outcome.score,
+                                  rule.id, rule.reference_id)
         return episode.id, episode
     if episode is not None and tick_at - episode.last_anomalous_tick_at >= (gap + 1) * MINUTE:
         store.close_episode(episode.id)
@@ -427,7 +495,8 @@ def episode_step(store: TrendStore, model: RoundModel, episode: Episode | None, 
 def write_tick(store: TrendStore, model: RoundModel, tick: int, outcomes: Sequence[Outcome]) -> int:
     """tick 하나를 쓴다(호출자가 잠금을 잡은 트랜잭션 안). 실제로 들어간 판정 행 수."""
     tick_at = ta.bin_start(tick)
-    episodes = store.open_episodes(model.source_id)
+    episodes = store.open_episodes(model.source_id) if model.rule is None else \
+        store.open_rule_episodes(model.source_id, model.rule.id)
     inserted = 0
     for outcome in outcomes:
         store.savepoint()
@@ -483,11 +552,16 @@ class RoundReport:
     rows_read: int = 0
     elapsed_ms: float = 0.0
     wait_seconds: float = ROUND_SECONDS
+    # 창 변화 규칙 단계(규칙마다 1개, 없으면 빈 목록 — 로그 줄에 키를 두지 않음)
+    rules: list[dict[str, Any]] = field(default_factory=list)
 
     def line(self) -> dict[str, Any]:
-        return {"event": "trend_round", "status": self.status, "reason": self.reason, "keys": self.keys,
+        line = {"event": "trend_round", "status": self.status, "reason": self.reason, "keys": self.keys,
                 "ticks": self.ticks, "decisions": self.decisions, "lateRows": self.late_rows,
                 "closedEpisodes": self.closed_episodes, "rowsRead": self.rows_read, "elapsedMs": round(self.elapsed_ms, 1)}
+        if self.rules:
+            line["rules"] = self.rules
+        return line
 
 
 def _reason(exc: BaseException) -> str:
@@ -500,6 +574,7 @@ class TrendRunner:
         self.root = root
         self.store = store or TrendStore(conn)
         self.state: TickState | None = None
+        self.rule_states: dict[str, TickState] = {}
 
     def run_round(self) -> RoundReport:
         started = time.monotonic()
@@ -510,6 +585,7 @@ class TrendRunner:
             # 열린 칸 행이 메모리 상한을 넘음: OOM 대신 그 회차를 실패로 남기고 상태를 버린다(쓰기 없음 — 그 tick 트랜잭션은 되돌림)
             self.store.rollback()
             self.state = None
+            self.rule_states.clear()
             report.status, report.reason = "failed", str(exc)
         finally:
             report.elapsed_ms = (time.monotonic() - started) * 1000
@@ -523,6 +599,10 @@ class TrendRunner:
             self.store.rollback()
             report.status, report.reason = "failed", "pin:" + _reason(exc)
             return
+        self._model_round(state, report)
+        self._rule_round(state, report)
+
+    def _model_round(self, state: Any, report: RoundReport) -> None:
         models = state.trend_models
         if not models:
             return self._close_only(report, "no_trend_model")
@@ -543,6 +623,42 @@ class TrendRunner:
             report.reason = resolved.mode if resolved.mode == MODE_MISMATCH else f"{MODE_FAILED}:{resolved.failure_code}"
         self._ticks(resolved, report)
 
+    def _rule_round(self, state: Any, report: RoundReport) -> None:
+        """창 변화 규칙 단계(trend-decision.md v2). 시계열 ML과 독립 — 모델이 없어도 켜진 규칙마다 tick을 만든다.
+        규칙이 없으면 열린 규칙 구간만 닫는다(없으면 조회 1번). 판독 실패(`trend_rules_error`)면 쓰지 않고 다음 회차에 다시 본다."""
+        error = getattr(state, "trend_rules_error", None)
+        if error:
+            report.rules.append({"status": "failed", "reason": error})
+            return
+        rules = tuple(getattr(state, "trend_rules", ()))
+        store = self.store
+        resolved: list[RoundModel] = []
+        for rule in rules:
+            model = resolve_rule(store, rule, state.revisions.rule_set_revision)
+            store.commit()
+            if isinstance(model, str):
+                report.rules.append({"ruleId": rule.id, "status": "failed", "reason": model})
+                continue
+            resolved.append(model)
+        for gone in set(self.rule_states) - {model.rule.id for model in resolved}:
+            del self.rule_states[gone]
+        if store.has_open_rule_episodes():
+            if not store.try_lock():
+                store.rollback()
+                report.rules.append({"status": "skipped"})
+                return
+            report.closed_episodes += store.close_rule_episodes([(model.rule.id, model.rule.reference_id) for model in resolved])
+        store.commit()
+        for model in resolved:
+            part = RoundReport()
+            self._ticks(model, part)
+            report.rules.append({"ruleId": model.rule.id, "status": part.status, "reason": None if model.mode == MODE_RUN
+                                 else f"{MODE_FAILED}:{model.failure_code}", "ticks": part.ticks, "decisions": part.decisions})
+            report.closed_episodes += part.closed_episodes
+            report.rows_read += part.rows_read
+            report.late_rows += part.late_rows
+            report.wait_seconds = min(report.wait_seconds, part.wait_seconds)
+
     def _close_only(self, report: RoundReport, reason: str) -> None:
         """4절: 판정 행 없이 열린 구간만 닫는다. 열린 구간이 없으면 조회 1번으로 끝(쓰기 0건)."""
         report.reason = reason
@@ -559,11 +675,15 @@ class TrendRunner:
 
     def _tick_state(self, model: RoundModel, lower: int) -> TickState:
         """모델(버전·W·원본·시간대)이 같고 커서가 따라잡기 범위 안이면 기존 상태, 아니면 `lower`에서 새로 시작한다."""
-        identity = (model.model.config_version_id, model.lookback, model.source_id, model.timezone_name)
-        state = self.state
+        identity = (*model.keep, model.source_id, model.timezone_name)
+        state = self.state if model.rule is None else self.rule_states.get(model.rule.id)
         if state is None or state.identity != identity or state.next_tick < lower:
             keep = max(model.lookback, ta.SHORT_WINDOW_BINS)
-            state = self.state = TickState(identity, BinWindow(model.source_id, model.timezone_name, keep, lower - keep), lower)
+            state = TickState(identity, BinWindow(model.source_id, model.timezone_name, keep, lower - keep), lower)
+            if model.rule is None:
+                self.state = state
+            else:
+                self.rule_states[model.rule.id] = state
         return state
 
     def _ticks(self, model: RoundModel, report: RoundReport) -> None:
@@ -574,7 +694,9 @@ class TrendRunner:
             return
         now, now_clock = store.now(), time.monotonic()
         # 8절 (b): 그 회차 모델(버전·W)과 다른 열린 구간을 닫는다. 불일치 회차는 실행 불가와 같이 모두 닫는다.
-        report.closed_episodes += store.close_open_episodes(None if model.mode == MODE_MISMATCH else model.keep)
+        # 규칙의 다른 기준값 구간은 규칙 단계 처음(close_rule_episodes)이 닫는다.
+        if model.rule is None:
+            report.closed_episodes += store.close_open_episodes(None if model.mode == MODE_MISMATCH else model.keep)
         t_max = math.floor((now.timestamp() - ta.ALLOWED_LATENESS_SEC) / 60)
         lower = max(math.ceil(model.history_start.timestamp() / 60), t_max - CATCHUP_TICKS_MAX + 1)
         if lower > t_max:
@@ -590,8 +712,10 @@ class TrendRunner:
             # 앞서 만든 tick이 있으면 그 뒤로 옮긴다(같은 tick을 다시 쓰지 않게 — 다시 써도 ON CONFLICT로 바뀌지 않는다).
             # 닫을 수 있는 칸은 서버 시각으로 닫힌 칸(t_max − 1)까지다 — 그 뒤 칸은 아직 행이 더 올 수 있다
             window.advance(store, min(state.next_tick, t_max) - 1)
-            last = store.last_tick(model.source_id, model.model.config_version_id, model.lookback,
-                                   _reference_keys(model) | window.keys(), ta.bin_start(lower), ta.bin_start(t_max))
+            keys = _reference_keys(model) | window.keys()
+            last = store.last_tick(model.source_id, model.model.config_version_id, model.lookback, keys,
+                                   ta.bin_start(lower), ta.bin_start(t_max)) if model.rule is None else \
+                store.last_rule_tick(model.source_id, model.rule.id, keys, ta.bin_start(lower), ta.bin_start(t_max))
             if last is not None:
                 state.next_tick = max(state.next_tick, ta.bin_of(last) + 1)
             in_transaction = True
@@ -606,8 +730,7 @@ class TrendRunner:
                 window.advance(store, tick - 1)
                 outcomes = judge_tick(model, window, tick)
                 inserted = write_tick(store, model, tick, outcomes)
-                report.closed_episodes += store.expire_open_episodes(
-                    *model.keep, ta.bin_start(tick - ta.EPISODE_GAP_MINUTES - 1))
+                report.closed_episodes += _expire(store, model, ta.bin_start(tick - ta.EPISODE_GAP_MINUTES - 1))
                 store.commit()
                 in_transaction = False
                 # 판정 행이 0건인 tick(대상 키 0개)도 진행으로 친다
@@ -619,13 +742,18 @@ class TrendRunner:
                 report.late_rows += sum(item.late_rows for item in outcomes)
             if in_transaction:
                 # 새 tick이 없는 회차: 마지막 tick 기준 끝 정리(tick이 없는 키의 열린 구간)
-                report.closed_episodes += store.expire_open_episodes(
-                    *model.keep, ta.bin_start(state.next_tick - 1 - ta.EPISODE_GAP_MINUTES - 1))
+                report.closed_episodes += _expire(store, model, ta.bin_start(state.next_tick - 1 - ta.EPISODE_GAP_MINUTES - 1))
                 store.commit()
         finally:
             report.rows_read += window.rows_read - read_before
         # 대기: 실제로 남은 tick이 있을 때만 곧바로 다음 회차(운영 상태를 다시 고정). 잠금을 잃었으면 보통 간격.
         report.wait_seconds = 0.0 if state.next_tick <= t_max and not lock_lost else _wait(t_max, now, now_clock)
+
+
+def _expire(store: TrendStore, model: RoundModel, through: datetime) -> int:
+    if model.rule is None:
+        return store.expire_open_episodes(*model.keep, through)
+    return store.expire_rule_episodes(model.rule.id, through)
 
 
 def _wait(t_max: int, now: datetime, now_clock: float) -> float:

@@ -88,7 +88,7 @@ def _claim_job(conn: Any, message: ClaimedMessage, worker_id: str) -> tuple[dict
             if cur.fetchone() is None:
                 raise RuntimeError("job_queue_ownership_lost")
             if row[1] in ("recommend_thresholds", "recommend_relations", "train", "evaluate", "import_csv",
-                          "evaluation_set", "compare", "explain_protocol") and row[8] != "admin":
+                          "evaluation_set", "compare", "explain_protocol", "trend_rule_reference") and row[8] != "admin":
                 raise ValueError("job_role_not_authorized")
             if row[2] in ("succeeded", "failed"):
                 if not acknowledge(conn, message.queue, message):
@@ -301,6 +301,15 @@ def _execute(conn: Any, job: dict[str, Any], attempt_id: uuid.UUID,
         # 실험 기능: 층 B 관계·처리 시간 후보. 스냅샷을 읽기만 하고 결과 JSON만 남긴다.
         from trainer.relation_candidates import execute as execute_relations
         return execute_relations(conn, job)
+    if kind == "trend_rule_reference":
+        # 창 변화 규칙 기준 학습(trainer-service.md). 기준값 행은 이 트랜잭션에 넣고 run()이 커밋한다.
+        from trainer.trend_rule_reference import TrendRuleReferenceError, execute as execute_trend_rule_reference
+        try:
+            return execute_trend_rule_reference(conn, job)
+        except TrendRuleReferenceError as failed:
+            conn.rollback()
+            _finish(conn, message, job, attempt_id, attempt_token, None, str(failed), True, failure_summary=failed.summary)
+            return {"_finalized": True}
     if kind == "explain":
         from explanation import explain
         return explain(job)
@@ -986,7 +995,7 @@ def run(*, once: bool = False, poll_seconds: float = 1.0, role: str = "trainer")
         while True:
             if role == "trainer":
                 message = claim(conn, "training", lease_seconds=60, job_kinds=("train", "evaluate", "import_csv", "recommend_relations",
-                                                                          "evaluation_set", "compare"))
+                                                                          "evaluation_set", "compare", "trend_rule_reference"))
             elif role == "llm":
                 message = None
                 # A bounded rotation prevents explanation starvation under recommendation load.

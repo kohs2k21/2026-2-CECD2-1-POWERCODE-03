@@ -37,7 +37,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import trend_aggregation as ta
 import trend_model
 from detector import trend_runner as tr
+from detector.operational_state import rule_set_content_hash
 from detector.trend_store import TrendStore
+import trend_rules as trr
+from trainer import trend_rule_reference as trend_reference
 
 INFRA = Path(__file__).resolve().parents[2] / "infra"
 DATABASE = "qa_trend_decision"
@@ -171,6 +174,102 @@ def seed_observations(conn, source_id, now):
                            VALUES (%s,%s,%s,%s,%s,%s)""", processes)
     conn.commit()
     return len(observations), revisions
+
+
+def rule_section(admin, conn, dsn, root, source_id, now):
+    """창 변화 규칙(039, rule-set.md v4, trend-decision.md v2)을 실제 DB로: 기준값 행(Trainer 역할) → v4 룰 세트 → Detector 역할 회차.
+    ML 모델이 빠진 뒤에도 규칙은 돈다. 같은 키·tick에 ML 행과 규칙 행이 함께 있고(유일 키 = 키·tick·방법 가족), 규칙을 끄면 규칙 구간만 닫힌다."""
+    rng = random.Random(35)
+    start = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    aggregation = ta.aggregate_rows(_rows(start, TRAIN_MINUTES, rng), source_id=str(source_id), apply_lateness=False)
+    coverage = ta.training_coverage(aggregation)
+    snapshot_id, job_id, reference_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    with patch.object(trend_reference, "MIN_TUNING_TICKS", 100):
+        document, extra = trend_reference.build_reference(aggregation, coverage, lookback_minutes=15, budget_per_day=48,
+                                                          source_id=str(source_id), snapshot_id=str(snapshot_id))
+    print(f"rule reference recommendation {json.dumps(extra['recommendation'])[:400]}", flush=True)
+    admin.execute("""INSERT INTO data_snapshots(id,source_id,status,observation_cutoff_at,selection_spec,split_spec,schema_version,
+                            created_by_actor_id,created_at,ready_at)
+                     VALUES (%s,%s,'ready',clock_timestamp(),'{}','{}','process-v1','integration',clock_timestamp(),clock_timestamp())""",
+                  (snapshot_id, source_id))
+    admin.execute("""INSERT INTO run_jobs(id,kind,status,requested_by_actor_id,requester_role,idempotency_key,request_hash,input_snapshot_id,
+                            input_spec,max_attempts,attempt_count,next_run_at,created_at,contract_version,queue,producer_kind,producer_key)
+                     VALUES (%s,'trend_rule_reference','queued','integration','admin',%s,%s,%s,'{}'::jsonb,3,0,clock_timestamp(),
+                             clock_timestamp(),'v03','training','user','integration')""",
+                  (job_id, str(job_id), hashlib.sha256(str(job_id).encode()).hexdigest(), snapshot_id))
+    admin.commit()
+    with psycopg.connect(dsn) as trainer:
+        trainer.execute("SET ROLE powercode_trainer")
+        trainer.execute("""INSERT INTO ops_trend_rule_references(id,source_id,job_id,snapshot_id,lookback_minutes,format_version,document,
+                                  document_sha256) VALUES (%s,%s,%s,%s,15,%s,%s::jsonb,%s)""",
+                        (reference_id, source_id, job_id, snapshot_id, trr.FORMAT_VERSION, json.dumps(document), trr.document_sha256(document)))
+        trainer.commit()
+    current = admin.execute("SELECT revision, snapshot FROM ops_rule_set_revisions ORDER BY revision DESC LIMIT 1").fetchone()
+    admin.commit()
+
+    def save_rules(revision, enabled, saved_at):
+        rule = {"id": "soft:trend_robust_z-0000a0b1", "kind": "robust_z", "name": "창 변화 통합", "threshold": 8.0, "severity": "warning",
+                "enabled": enabled, "referenceId": str(reference_id), "createdAtRevision": current[0] + 1, "updatedAtRevision": revision}
+        snapshot = {**current[1], "relationRules": current[1].get("relationRules", []), "protocolRules": current[1].get("protocolRules", []),
+                    "trendRules": [rule]}
+        admin.execute("""INSERT INTO ops_rule_set_revisions(revision,content_hash,content_hash_version,snapshot,changes,summary,saved_by_actor_id,saved_at)
+                         VALUES (%s,%s,4,%s::jsonb,'[]','{}','integration',%s)""",
+                      (revision, rule_set_content_hash(snapshot, 4), json.dumps(snapshot), saved_at))
+        admin.commit()
+        return rule["id"]
+
+    rule_id = save_rules(current[0] + 1, True, now - timedelta(minutes=30))
+    ml_rows = admin.execute("SELECT count(*) FROM run_trend_decisions WHERE method_family = 'ml'").fetchone()[0]
+    admin.commit()
+    runner = tr.TrendRunner(conn, root)
+    # report.ticks는 ML 단계 tick만 센다. 규칙 단계는 회차마다 최대 15 tick이라 규칙 tick이 0이 될 때까지 돈다.
+    reports = []
+    for _ in range(8):
+        report = runner.run_round()
+        reports.append(report)
+        print(json.dumps(report.line()), flush=True)
+        assert report.status in ("completed", "idle"), report.line()
+        if not any(item.get("ticks") for item in report.rules):
+            break
+    assert any(item.rules for item in reports), [item.line() for item in reports]
+    rows = admin.execute(
+        """SELECT adapter_type, tick_at, status, anomalous, score, threshold, code, model_version_id, active_model_set_revision,
+                  rule_set_revision, reference_id, method_family, evidence, episode_id
+             FROM run_trend_decisions WHERE source_id = %s AND method_id = %s ORDER BY tick_at, adapter_type""",
+        (source_id, rule_id)).fetchall()
+    admin.commit()
+    assert rows, "rule decisions"
+    assert {(row[7], row[8], row[9], row[10], row[11]) for row in rows} == {(None, None, current[0] + 1, reference_id, rule_id)}
+    scored = [row for row in rows if row[2] == "succeeded"]
+    # evidence 숫자는 소수 넷째 자리로 반올림해 싣는다(trend-decision.md 7절), 표의 score는 계산값 그대로.
+    assert scored and all(row[5] == 8.0 and ta.round_evidence(row[4]) == row[12]["rule"]["maxAbsZ"] and (row[4] >= 8.0) == row[3]
+                          for row in scored), [(row[4], row[5], row[12]["rule"]) for row in scored if ta.round_evidence(row[4]) != row[12]["rule"]["maxAbsZ"]][:3]
+    assert all(bool(row[12]["rule"]["exceeded"]) == row[3] for row in scored)
+    assert all(row[12]["rule"] is None for row in rows if row[2] != "succeeded")
+    anomalies = [row for row in scored if row[3]]
+    print(f"rule ticks {len({row[1] for row in rows})}, scored {len(scored)}, anomalies "
+          f"{[(row[0], row[1].isoformat(), row[12]['rule']['exceeded'][:2]) for row in anomalies]}", flush=True)
+    assert "DB" in {row[0] for row in anomalies}, "burst key alerts under the rule"
+    assert all(row[6] == trr.rule_code(rule_id) and row[13] is not None for row in anomalies)
+    assert admin.execute("SELECT count(*) FROM run_trend_decisions WHERE method_family = 'ml'").fetchone()[0] == ml_rows, "ML rows untouched"
+    overlap = admin.execute(
+        """SELECT count(*) FROM run_trend_decisions r JOIN run_trend_decisions m
+              ON m.source_id = r.source_id AND m.adapter_type = r.adapter_type AND m.process_id = r.process_id AND m.tick_at = r.tick_at
+             AND m.method_family = 'ml' WHERE r.method_id = %s""", (rule_id,)).fetchone()[0]
+    episodes = admin.execute("""SELECT adapter_type, status, severity, rule_set_revision, reference_id, model_version_id, method_family
+                                  FROM run_trend_episodes WHERE method_id = %s""", (rule_id,)).fetchall()
+    admin.commit()
+    assert overlap > 0, "ML row and rule row at the same key and tick"
+    assert episodes and {row[0] for row in episodes} >= {"DB"} and all(
+        (row[2], row[3], row[4], row[5], row[6]) == ("warning", current[0] + 1, reference_id, None, rule_id) for row in episodes), episodes
+    # 재처리 0행·잠금 건너뜀은 ML 경로와 같은 함수(write_tick·try_lock) — 위에서 봤다. 규칙을 끄면 규칙 구간만 닫힌다.
+    save_rules(current[0] + 2, False, now)
+    report = runner.run_round()
+    print(json.dumps({**report.line(), "note": "rule disabled"}), flush=True)
+    still_open = admin.execute("SELECT count(*) FROM run_trend_episodes WHERE method_id = %s AND status = 'open'", (rule_id,)).fetchone()[0]
+    admin.commit()
+    assert still_open == 0
+    return len(rows), len(anomalies), overlap
 
 
 def migration_files() -> list[str]:
@@ -358,9 +457,11 @@ def main():
             assert closed
             print(f"rounds {[item.line() for item in reports]}", flush=True)
             print(f"elapsed since lock check {time.monotonic() - started:.2f}s", flush=True)
+            made_rules, rule_anomalies, overlap = rule_section(admin, conn, dsn, root, source_id, now)
+            print(f"window rule rows {made_rules}, anomalies {rule_anomalies}, same key·tick as ML rows {overlap}", flush=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    print("trend decision integration passed: ticks, reasons, threshold, evidence, episodes, replay, lock, model removal")
+    print("trend decision integration passed: ticks, reasons, threshold, evidence, episodes, replay, lock, model removal, window rules")
 
 
 if __name__ == "__main__":

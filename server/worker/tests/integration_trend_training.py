@@ -23,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import trend_model
+import trend_rules
+from trainer import trend_rule_reference
 from integration_model_version_v3 import finish, submit, succeeded
 from integration_research_pipeline import observe, source
 from trainer.model_version import content_hash
@@ -134,6 +136,32 @@ def verify_evaluate(conn, spec, version, fit):
     assert gate == 1
 
 
+def verify_rule_reference(conn, spec, version):
+    """창 변화 규칙 기준 학습(trend_rule_reference, 039): 같은 스냅샷으로 큐 작업 → ops_trend_rule_references 1행(Trainer 역할 INSERT),
+    문서 hash = document_sha256, 결과 요약 = 추천(p95·p99 함께). 최소 튜닝 tick(500) 미만이면 종료 실패 + 요약."""
+    request = {"kind": "trend_rule_reference", "snapshotId": version["snapshotId"], "sourceId": spec["sourceId"], "lookbackMinutes": 15,
+               "alertBudgetPerDay": 48}
+    status, code, summary = finish(conn, submit(conn, request, snapshot=version["snapshotId"]))
+    assert (status, code) == ("failed", "insufficient_trend_rule_ticks"), (status, code, summary)
+    assert summary["tuningTicks"] < trend_rule_reference.MIN_TUNING_TICKS, summary
+    assert conn.execute("SELECT count(*) FROM ops_trend_rule_references").fetchone()[0] == 0
+    conn.commit()
+    with patch.object(trend_rule_reference, "MIN_TUNING_TICKS", 50):
+        result = succeeded(conn, request, snapshot=version["snapshotId"])
+    row = conn.execute("""SELECT source_id::text, snapshot_id::text, lookback_minutes, format_version, document, document_sha256, job_id::text
+                            FROM ops_trend_rule_references WHERE id=%s""", (result["referenceId"],)).fetchone()
+    conn.commit()
+    assert row[:4] == (spec["sourceId"], version["snapshotId"], 15, "trend-rule-reference-v1"), row[:4]
+    document = trend_rules.check_document(row[4], expected_sha256=row[5])
+    assert len(document["keyReference"]) == 3 and document["recommendation"] == result["recommendation"]
+    recommendation = result["recommendation"]
+    assert [item["name"] for item in recommendation["percentiles"]] == ["p95", "p99"], recommendation
+    assert recommendation["policy"] == "trend-rule-alert-budget-v1" and recommendation["alertBudgetPerDay"] == 48
+    print(f"rule reference threshold {recommendation['threshold']} stoppedBy {recommendation['stoppedBy']} "
+          f"tuning {recommendation['tuning']} heldOut {recommendation['heldOut']}", flush=True)
+    return result
+
+
 def main():
     dsn = os.environ["PIPELINE_TEST_DATABASE_URL"]
     parsed = urlsplit(dsn)
@@ -146,8 +174,9 @@ def main():
             verify_insufficient(conn, spec)
             version, fit = verify_train(conn, spec, artifact_root, rows)
             verify_evaluate(conn, spec, version, fit)
+            verify_rule_reference(conn, spec, version)
     print("trend model integration passed: train (NULL feature set, .json fit, trend settings, source-time split), insufficient ticks, "
-          "key-tick validation evaluation on the same source-time part")
+          "key-tick validation evaluation on the same source-time part, window-rule reference job")
 
 
 if __name__ == "__main__":

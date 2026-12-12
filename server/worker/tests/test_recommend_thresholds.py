@@ -311,14 +311,14 @@ class ParseJobTests(unittest.TestCase):
             recommendation.parse_job(job_spec(*[rule("elapsed_ms", 1, f"{index:08x}") for index in range(65)]), LLM_SPEC)
 
     def test_rule_set_reference_is_required(self):
-        for changes in ({"ruleSetContentHash": "9c40"}, {"ruleSetContentHashVersion": 4}, {"ruleSetContentHashVersion": 0},
+        for changes in ({"ruleSetContentHash": "9c40"}, {"ruleSetContentHashVersion": 5}, {"ruleSetContentHashVersion": 0},
                         {"ruleSetContentHashVersion": True}, {"ruleSetContentHashVersion": 3.0},
                         {"ruleSetContentHashVersion": None}, {"ruleSetRevision": True}):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "^invalid_rule_set_reference$"):
                 recommendation.parse_job(job_spec(rule("elapsed_ms"), **changes), LLM_SPEC)
 
     def test_rule_set_hash_versions_pass_through(self):
-        for version in (1, 2, 3):
+        for version in (1, 2, 3, 4):
             with self.subTest(version=version):
                 plan = recommendation.parse_job(job_spec(rule("elapsed_ms"), ruleSetContentHashVersion=version), LLM_SPEC)
                 self.assertEqual(plan.rule_set, {"revision": 13, "contentHash": HASH, "contentHashVersion": version})

@@ -26,7 +26,9 @@ results, `runs/report/<plan>/rq34.json`) and `validity` (synthetic validity chec
 segment by default, cells of roles main / aux / fallback; `--segment eval` re-checks G2 / G3 / G7 only;
 `--attempt` = 1..3, recorded; results under `runs/validity/<plan>/<segment>/s<seed>/a<attempt>/`; the same attempt run
 again retries the failed batches only), `fixed-rules` (hard-rule and rule-recommendation p95 baselines on the same
-injection cache, `fixed_rules.py`, `runs/fixed/<plan>/`) and `aggregate` (conclusion cells from the validity results,
+injection cache, `fixed_rules.py`, `runs/fixed/<plan>/`), `rule-thresholds` (the p95 rule's number made stricter —
+p99 / p99.5 / p99.9 / max x k — on the same cache, analysis only, `rule_thresholds.py`,
+`runs/rule_thresholds/<plan>/summary.json`) and `aggregate` (conclusion cells from the validity results,
 strength-curve table and RQ answers, `aggregate.final_report`, `runs/report/<plan>/final.json`).
 Row and window runs need `--transactions` (TRANSACTION.csv: rows of transactions failed by the server rule leave
 scoring like non-S rows); `--inputs` defaults to A B Bx (Bx configurations score the Feature Mismatch main cell only).
@@ -811,7 +813,8 @@ def ensure_injections(base: dataset.Base, protocol: Mapping, plan: str, seeds: S
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bundle", choices=("row", "window", "cross", "rq2", "external", "rq34", "speed-row",
-                                             "speed-window", "validity", "fixed-rules", "aggregate"), required=True)
+                                             "speed-window", "validity", "fixed-rules", "rule-thresholds", "aggregate"),
+                        required=True)
     parser.add_argument("--plan", default="main", help="split plan name in --splits (main | later)")
     parser.add_argument("--process", type=Path)
     parser.add_argument("--splits", type=Path)
@@ -930,6 +933,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.bundle == "fixed-rules":
         try:
             summary = run_fixed_rules(args, protocol)
+        except (SettingsMismatch, ValueError) as error:
+            parser.exit(2, f"{error}\n")
+        print(json.dumps(summary, ensure_ascii=False, default=str))
+        return
+    if args.bundle == "rule-thresholds":
+        from . import rule_thresholds
+
+        try:
+            summary = rule_thresholds.run_rule_thresholds(args, protocol)
         except (SettingsMismatch, ValueError) as error:
             parser.exit(2, f"{error}\n")
         print(json.dumps(summary, ensure_ascii=False, default=str))
@@ -1075,8 +1087,10 @@ def write_unit_ids(source: UnitSource, bundle: str, inputs: Sequence[str], folde
                 if path.exists():
                     continue
                 units = source.window(segment, sequence)
-                units.table[["adapter", "process", "tick"]].assign(checksum=unit_checksum(units.table)).to_parquet(
-                    path, index=False)
+                # `excluded` (real-failure windows): thresholds can be re-fitted later with the same mask
+                # (budget_compare)
+                units.table[["adapter", "process", "tick", "excluded"]].assign(
+                    checksum=unit_checksum(units.table)).to_parquet(path, index=False)
 
 
 def run_fixed_rules(args, protocol: Mapping, *, log=print) -> dict:

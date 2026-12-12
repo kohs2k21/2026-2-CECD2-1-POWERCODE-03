@@ -244,6 +244,11 @@
 - **예산 밖**: 고정 규칙은 제품처럼 울리는 그대로라 하루 경보 예산을 맞추지 않음. 사건 재현율·비주입 경보 수/일을 "예산 밖" 열로 따로 싣고 모델 순위에 넣지 않음
 - 실행: `run_eval --bundle fixed-rules --plan main --process <PROCESS.csv> --transactions <TRANSACTION.csv> --splits <splits.json> --gen-python <생성 환경 python> [--seeds ...]` → `runs/fixed/<안>/s<시드>.json`(+ `.tune_events.parquet`·`.eval_events.parquet`). 주입 캐시는 모델 실행과 같은 것을 씀
 
+### 분석 표(판정에 안 씀) — 규칙 문턱 올리기·같은 경보 수 비교
+
+- **규칙 문턱 올리기**(`rule_thresholds.py`, `run_eval --bundle rule-thresholds`, 인자는 `fixed-rules`와 같음): 규칙 추천 문턱은 **p95와 p99를 늘 나란히** 보임(p95만 보지 않음; 나머지 문턱은 보조). p95 규칙과 같은 나눔·범위·최소 개수·표시 자릿수·서버 판정으로 숫자만 바꿈 — p99·p99.5·p99.9(서버 분위 정의 (n-1)p, Decimal 50자리; p=0.95면 `rule_v3_capture.p95`와 같음), 키 최댓값 × 1·1.2·1.5·2·3(`fixed_rules.fit_elapsed_rules`, `fit_p95`는 그 p95 경우). 평가 구간 비주입 경보(행·묶음, 실제 실패 창 안·밖, 채점 날당)와 칸별 사건 재현율(주장 사건·모든 사건·주입 행) → `runs/rule_thresholds/<안>/summary.json`(수만, 키 이름 없음; 행 기록 없이 건너뛴 주입 묶음 수 `batches.<시드>.batchesWithoutRowRecord`)
+- **같은 경보 수 비교**(`budget_compare.py`, `python -m research.evaluation.model_selection.budget_compare --runs <runs> --plan <안> --out <폴더>`): 저장된 창 결과(깨끗한 점수 `.clean_scores.npz`, 사건 tick, `_units`의 `excluded` 열)로 하루 예산 6·12·24·48·96·192에서 판정선을 다시 맞춤(예산 규칙·1% 상한·자정 보호 구간 그대로). 두 방법: `tune` = 튜닝 구간에서 맞춤(배포에서 할 수 있는 방법, 24는 창 주 판정선 guardRefit24와 같음 — `reproducesMain`으로 확인), `eval` = 평가 구간에서 맞춤(평가 정보를 쓰는 참고값, 모델마다 평가 날 경보 수가 같아짐). `alerts_<안>.csv`·`cells_<안>.csv`·`summary_<안>.json`
+
 ### 채점 제외·경보 수
 
 - **실제 실패 제외**(`scoring.exclusion`): S가 아닌 행이 걸친 창에 더해, 거래 실패 규칙에 걸린 거래의 행(STATUS가 S여도)도 실제 실패로 봄 — 그 행은 행 틀 채점에서 빠지고, 그 행이 걸친 창은 창 틀 채점에서 빠짐. 제외 표시는 주입 전 깨끗한 자료로 정하므로 **주입한 F 행은 계속 채점함**(시험). 수는 결과 `cleanUnits`·`excludedRowsByTransactionOnly`·`dataInfo.transactionFailure`(거래 실패만으로 빠진 tick 수 `ticksExcludedByTransactionOnly`)

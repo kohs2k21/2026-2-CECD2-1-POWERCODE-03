@@ -272,6 +272,15 @@ def fit_p95(train_rows: pd.DataFrame, keys: Iterable[tuple[str, str]], *, source
     """The product's p95 number per key without the LLM. `train_rows`: prepared rows of the training segment (every
     status; the product's own filter keeps S rows). The split runs once on all training rows (as the product splits
     the snapshot once); each key's scope then filters the normalized rows."""
+    return fit_elapsed_rules(train_rows, keys, {"p95": None}, source_tz=source_tz)["p95"]
+
+
+def fit_elapsed_rules(train_rows: pd.DataFrame, keys: Iterable[tuple[str, str]],
+                      statistics: Mapping[str, Any], *, source_tz: str | None = None) -> dict[str, P95Rules]:
+    """`fit_p95` with other numbers on the same reference values: {name: statistic} where a statistic takes the key's
+    valid reference values (Decimal) and returns the threshold number (None = the server p95,
+    `rule_v3_capture.p95`). Same split, scope, minimum-N / constant / current-side checks and threshold text as the
+    p95 rule; only the number changes. Returns {name: P95Rules} (every rule keeps the id P95_RULE_ID)."""
     import rule_v3_capture as capture
     import threshold_recommendation as recommendation
     from methods.registry import SOFT_RULE_FIELDS_BY_ID
@@ -301,13 +310,14 @@ def fit_p95(train_rows: pd.DataFrame, keys: Iterable[tuple[str, str]], *, source
         for row in rows_side:
             bucket.setdefault(tuple(row.get(k) for k in scope_keys), []).append(capture.field_value("elapsed_ms", row))
         del rows_side
-    out = P95Rules(info={"referenceRows": counts["reference"], "currentRows": counts["current"],
-                         "rowsHandedOver": int(len(keep)), "rowsNotS": int(len(train_rows) - len(keep)),
-                         # the server's held-window rule: when the training days overlap its held window, one side of
-                         # it is kept and the rows on the other side are left out (shown, never silent)
-                         "heldWindowExcludedRows": (exclusion or {}).get("excludedRows", 0),
-                         "heldWindowExclusion": exclusion,
-                         "minimumN": recommendation.MINIMUM_N_V3, "quantile": "linear_(n-1)*p (server p95)"})
+    info = {"referenceRows": counts["reference"], "currentRows": counts["current"],
+            "rowsHandedOver": int(len(keep)), "rowsNotS": int(len(train_rows) - len(keep)),
+            # the server's held-window rule: when the training days overlap its held window, one side of
+            # it is kept and the rows on the other side are left out (shown, never silent)
+            "heldWindowExcludedRows": (exclusion or {}).get("excludedRows", 0),
+            "heldWindowExclusion": exclusion,
+            "minimumN": recommendation.MINIMUM_N_V3, "quantile": "linear_(n-1)*p (server p95)"}
+    outs = {name: P95Rules(info=dict(info)) for name in statistics}
     for adapter, process in sorted(set(keys)):
         rule = {"scope": _scope(adapter, process)}
         sides = {}
@@ -319,26 +329,30 @@ def fit_p95(train_rows: pd.DataFrame, keys: Iterable[tuple[str, str]], *, source
             sides[side] = values
         valid = [v for v in sides["reference"] if v is not None]
         current_n = sum(v is not None for v in sides["current"])
-        if len(valid) < recommendation.MINIMUM_N_V3:
-            out.reasons[(adapter, process)] = "too_few_values"
-            continue
-        if len(set(valid)) == 1:
-            out.reasons[(adapter, process)] = "constant_reference"
-            continue
-        if current_n == 0:
-            out.reasons[(adapter, process)] = "no_current_values"
-            continue
-        value = capture.p95(valid)
-        out.rules[(adapter, process)] = {
-            "id": P95_RULE_ID, "field": "elapsed_ms", "operator": "gt", "unit": field_.unit, "severity": "warning",
-            "enabled": True, "scope": rule["scope"],
-            # the recommendation's threshold text, stored in the rule set as a JSON number (as a user applying it saves it)
-            "threshold": json.loads(fixed_threshold(value, field_.value_type, field_.display_precision,
-                                                    field_.display_precision_mode))}
-    out.info["keysWithRule"] = len(out.rules)
-    out.info["keysWithoutRule"] = {reason: sum(1 for r in out.reasons.values() if r == reason)
-                                   for reason in sorted(set(out.reasons.values()))}
-    return out
+        reason = ("too_few_values" if len(valid) < recommendation.MINIMUM_N_V3 else
+                  "constant_reference" if len(set(valid)) == 1 else "no_current_values" if current_n == 0 else None)
+        for name, statistic in statistics.items():
+            out = outs[name]
+            if reason is not None:
+                out.reasons[(adapter, process)] = reason
+                continue
+            value = capture.p95(valid) if statistic is None else statistic(valid)
+            out.rules[(adapter, process)] = {
+                # one rule id for every number (the server accepts only its own id form; the id never changes a
+                # decision)
+                "id": P95_RULE_ID, "field": "elapsed_ms",
+                "operator": "gt", "unit": field_.unit, "severity": "warning", "enabled": True, "scope": rule["scope"],
+                # the recommendation's threshold text, stored in the rule set as a JSON number (as a user applying it
+                # saves it)
+                "threshold": json.loads(fixed_threshold(value, field_.value_type, field_.display_precision,
+                                                        field_.display_precision_mode))}
+    for name, out in outs.items():
+        if statistics[name] is not None:
+            out.info["quantile"] = f"{name} (rule_thresholds statistic; not the server p95)"
+        out.info["keysWithRule"] = len(out.rules)
+        out.info["keysWithoutRule"] = {reason: sum(1 for r in out.reasons.values() if r == reason)
+                                       for reason in sorted(set(out.reasons.values()))}
+    return outs
 
 
 def p95_hits(rows: pd.DataFrame, rules: P95Rules) -> np.ndarray:

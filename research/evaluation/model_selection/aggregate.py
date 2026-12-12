@@ -1740,7 +1740,8 @@ def operational_values(results: dict, rules: Mapping, cells: Sequence[str]) -> d
 
 def _rq1_with_operational(rq: dict, results: dict, rules: Mapping, points: Mapping, table: pd.DataFrame) -> dict:
     """RQ1 types with the M-운영 column; the Feature Mismatch line shows (a) the main cell (ADBench Dependency, input
-    Bx: row frame only) and (b) the aux cell both frames score (Numalogic window cell) — its verdict is the aux cell's."""
+    Bx: row frame only) and (b) the aux cell both frames score (Numalogic window cell) — its verdict is the aux cell's.
+    `featureMismatchSentence` only when RQ1 has a feature_mismatch type."""
     for entry in rq.get("types", []):
         design = entry["design_type"]
         cells = (points.get(design) or {}).get("judgedCells") or [v["cell"] for v in (entry.get("row"), entry.get("window"))
@@ -1758,7 +1759,10 @@ def _rq1_with_operational(rq: dict, results: dict, rules: Mapping, points: Mappi
             if len(main) else [],
             "windowFrame": f"시계열 틀 채점 안 함(행 최대 {injection.ADBENCH_MAX_ROWS_PER_EVENT}개만 바뀌는 칸)",
             "note": "주 칸(ADBench Dependency, 입력 Bx): 행 틀 값만"}
-    rq["featureMismatchSentence"] = "RQ1의 Feature Mismatch 판정은 보조 칸(Numalogic 창 칸) 기준"
+    # the sentence only when RQ1 has a feature_mismatch type (v9-v13; v14 sub-type lists have none), as
+    # conclusion_sentences
+    if "feature_mismatch" in _rq1_pairs(rules["rq1"]):
+        rq["featureMismatchSentence"] = "RQ1의 Feature Mismatch 판정은 보조 칸(Numalogic 창 칸) 기준"
     return rq
 
 

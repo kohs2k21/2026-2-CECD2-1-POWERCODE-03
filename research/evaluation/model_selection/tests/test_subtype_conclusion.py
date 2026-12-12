@@ -138,6 +138,16 @@ def test_feature_mismatch_sentence_only_with_a_feature_mismatch_rq1_type():
     assert any("Feature Mismatch" in s for s in aggregate.conclusion_sentences(cells))  # older call: kept
 
 
+def test_rq1_feature_mismatch_sentence_only_with_a_feature_mismatch_rq1_type():
+    from research.evaluation.model_selection.tests.rules_v13 import rq_rules_v13
+
+    empty = pd.DataFrame()
+    v14 = aggregate._rq1_with_operational({"types": []}, {}, _protocol()["rqRules"], {}, empty)
+    assert "featureMismatchSentence" not in v14
+    v13 = aggregate._rq1_with_operational({"types": []}, {}, rq_rules_v13(), {}, empty)
+    assert "Feature Mismatch" in v13["featureMismatchSentence"]
+
+
 def test_count_sub_types_are_judged_by_the_window_frame_only():
     """Coordinator decision 12/13: 1-a / 2-a / 2-b / 3-b (count cells: whole transactions cloned or removed, the row
     frame gets no changed row) are judged by the window frame only; the row frame judges 1-b / 3-a."""

@@ -220,6 +220,19 @@ def test_4c_insert_counts_by_definition_with_gr_and_server_rules():
     assert got["verdict"] == validity.NOT_MADE and got["passingByConstruction"] == ["deepalign/path_rework"]
 
 
+def test_counted_by_construction_matches_the_sub_type_check():
+    """Every protocol cell counted as shape by definition names the extra check its sub-type's `_shape_checked` uses:
+    AB for the abrupt sub-types (2-a / 2-b), GR plus the server rules for the path sub-type (4-c); no other sub-type
+    has a counted by-construction cell, and a counted cell is always marked by construction."""
+    expected = {**{sub: "AB" for sub in validity.ABRUPT_SUBTYPES},
+                **{sub: "GR+serverRules" for sub in validity.PATH_SUBTYPES}}
+    counted = [e for e in _paths.load_protocol()["injection"]["cells"] if e.get("byConstructionCounted")]
+    assert counted
+    for entry in counted:
+        assert entry.get("shapeCheckByConstruction") is True, entry["type"]
+        assert expected.get(entry.get("subType")) == entry["byConstructionCounted"], (entry["type"], entry.get("subType"))
+
+
 def test_deepalign_definitions_equal_upstream():
     """The upstream files (kept outside Git; folder in DEEPALIGN_UPSTREAM_DIR, pinned hashes) run in memory —
     `anomaly.py` with its `Case` / `Event` / `Class` imports and `attribute_generator.py` — give the same cases as the

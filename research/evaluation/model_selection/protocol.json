@@ -1,5 +1,5 @@
 {
-  "version": "model-selection-protocol-v9",
+  "version": "model-selection-protocol-v10",
   "note": "No customer values here. Data paths and split dates are passed on the command line (--process, --transaction, --splits).",
   "splitsFileExample": {
     "note": "Fictitious dates; the real file lives outside Git and is passed with --splits. Plans: main (default) and later (sensitivity); the old plan with whole-system zero-traffic tuning days is not used",
@@ -1543,7 +1543,7 @@
         "appliesTo": "zero_drop_global and gutentag/zero_drop_platform (the full stop reaches 0 by definition: midnight check only)"
       },
       "gradual_drift": {
-        "text": "Spearman of minute index vs realized elapsed p95 inside the interval (event median); median over the last endMinutes minutes of realized / target p95 (event median)",
+        "text": "Spearman of minute index vs realized elapsed p95 inside the interval (event median); median over the last endMinutes minutes of realized p95 / the constant end target k x key elapsed p95 median (event column g7_target_elapsed, as 3-b; protocol v10, coordinator review 4), event median. An event without that column (cross-check cells) keeps the generator's per-minute target (counted in eventsGeneratorEndTarget)",
         "minSpearman": 0.8,
         "endRatio": [
           0.75,
@@ -1553,7 +1553,7 @@
         "endMinutesNote": "endMinutes (6) is not a design number: added by the builder so that one minute does not decide the end ratio; reported as a difference from the design"
       },
       "gradual_decline": {
-        "text": "3-b throughput decline (gutentag/throughput_decline_creep, attempt 2 gutentag/throughput_decline_amplitude): the 3-a drift shape in the falling direction. Spearman of minute index vs realized arrivals inside the interval (event median) <= -minSpearman; mean realized arrivals of the last endMinutes minutes / target end (fraction x key median, event column g7_target_arrivals), event median, inside endRatio. Recorded beside it (not a pass condition): keysMedianBelow3PerMinute / eventsMedianBelow3PerMinute and endRatioNote — on a key below 3 arrivals per minute the end ratio moves in whole-row steps of 1/3 or more, so it is a weak check there",
+        "text": "3-b throughput decline (gutentag/throughput_decline_creep, attempt 2 gutentag/throughput_decline_amplitude): the 3-a drift shape in the falling direction. Spearman of minute index vs realized arrivals inside the interval (event median) <= -minSpearman; mean realized arrivals of the last endMinutes minutes / target end (fraction x key median, event column g7_target_arrivals), event median, inside endRatio. Recorded beside it (not a pass condition): keysEndTargetBelow3PerMinute / eventsEndTargetBelow3PerMinute and endRatioNote — with an end target (fraction x key median) below 3 arrivals per minute the end ratio moves in whole-row steps of 1/3 or more, so it is a weak check there",
         "minSpearman": 0.8,
         "endRatio": [
           0.75,

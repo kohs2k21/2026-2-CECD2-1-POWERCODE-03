@@ -67,6 +67,7 @@ def test_drift_mean_creep_reaches_point_at_end():
     assert len(values) == 60 and values[0] == pytest.approx(100.0)
     assert np.all(np.diff(values[:54]) > 0) and np.allclose(values[53:], values[-1])
     assert values[-1] == pytest.approx(np.expm1(np.log1p(100.0) + 3 * 0.2))
+    assert event["g7_target_elapsed"] == pytest.approx(np.expm1(np.log1p(100.0) + 3 * 0.2))  # constant G7 end target
 
 
 def test_transaction_unit_covers_gutentag_count_cells():
@@ -473,14 +474,16 @@ def test_ratio_g7_counts_targeted_minutes_without_value():
     assert out["pass"] and out["targetedMinutes"] == 10 and out["targetedMinutesNoValue"] == 2
 
 
-def test_decline_g7_records_low_median_keys():
+def test_decline_g7_records_low_end_target_events():
+    """Review 4: the weak-check record counts END TARGETS (fraction x key median) below 3, not key medians: E0 (median
+    8, target 2.5) counts, E1 (median 2.5 but target given as 4) does not."""
     rules = _paths.load_protocol()["validity"]["G7"]
     events = pd.DataFrame({"event_id": ["E0", "E1"], "adapter": ["A", "B"], "process": ["p", "q"],
-                           "g7_target_arrivals": [1.0, 4.0], "count_median": [2.0, 8.0]})
+                           "g7_target_arrivals": [2.5, 4.0], "count_median": [8.0, 2.5]})
     bins = pd.concat([pd.DataFrame({"event_id": e, "bin": np.arange(60),
-                                    "arrivals": np.linspace(m, t, 60).round()}) for e, m, t in (("E0", 2, 1), ("E1", 8, 4))])
+                                    "arrivals": np.linspace(m, t, 60).round()}) for e, m, t in (("E0", 8, 2.5), ("E1", 8, 4))])
     out = validity.check_g7(_cell_data("throughput_decline_amplitude", events, bins), rules, 0)
-    assert out["keysMedianBelow3PerMinute"] == 1 and out["eventsMedianBelow3PerMinute"] == 1 and out["keys"] == 2
+    assert out["keysEndTargetBelow3PerMinute"] == 1 and out["eventsEndTargetBelow3PerMinute"] == 1 and out["keys"] == 2
     assert "weak check" in out["endRatioNote"]
 
 
@@ -588,13 +591,31 @@ def test_subtype_report_does_not_depend_on_file_order(tmp_path):
     pd.testing.assert_frame_equal(one, two)
     row = one.set_index("subType").loc["4-a"]
     assert row["verdict"] == validity.NOT_MADE and row["notPassing"] == "gutentag/completion_shortfall_platform"
-    # without createdAt the file time decides (older file written first)
+    assert row["sources"] == f"gutentag/completion_shortfall_platform <- {b}"
+    # without createdAt the file time decides (older file written first), with a warning
     del older["createdAt"], newer["createdAt"]
     a.write_text(json.dumps(older), encoding="utf-8")
     import os
     os.utime(a, (1_000_000, 1_000_000))
     b.write_text(json.dumps(newer), encoding="utf-8")
-    pd.testing.assert_frame_equal(subtype_report.table([a, b]), subtype_report.table([b, a]))
+    with pytest.warns(subtype_report.SubtypeMergeWarning, match="no createdAt"):
+        one = subtype_report.table([a, b])
+    with pytest.warns(subtype_report.SubtypeMergeWarning):
+        two = subtype_report.table([b, a])
+    pd.testing.assert_frame_equal(one, two)
+
+
+def test_subtype_report_warns_on_mixed_protocol_versions(tmp_path):
+    from research.evaluation.model_selection import subtype_report
+
+    cell = {"gutentag/completion_shortfall_platform/hard": _window_gr_cell(recorded=True)}
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_text(json.dumps({"createdAt": "2026-12-12T15:00:00+09:00", "protocolVersion": "v9", "cells": cell}), encoding="utf-8")
+    b.write_text(json.dumps({"createdAt": "2026-12-12T16:00:00+09:00", "protocolVersion": "v10", "cells": {}}),
+                 encoding="utf-8")
+    with pytest.warns(subtype_report.SubtypeMergeWarning, match="protocol versions differ"):
+        out = subtype_report.table([a, b])
+    assert out.set_index("subType").loc["4-a", "sources"] == f"gutentag/completion_shortfall_platform <- {a}"
 
 
 def test_partial_landing_record_counts_as_not_recorded(tmp_path):
@@ -646,3 +667,17 @@ def test_elapsed_amplitude_event_uses_the_upstream_bell_and_constant_target():
     assert rows["factor"].iloc[0] == pytest.approx(1.0) and rows["factor"].max() == pytest.approx(k)
     assert np.allclose(rows["elapsed_p95"].to_numpy(), 100.0 * rows["factor"].to_numpy())
     assert rows["arrivals"].isna().all()  # arrivals untouched
+
+
+def test_drift_g7_end_uses_the_constant_target():
+    """Review 4: the 3-a end ratio = realized tail p95 / g7_target_elapsed (k x key median), not the per-minute target."""
+    rules = _paths.load_protocol()["validity"]["G7"]
+    ramp = np.linspace(100, 300, 60)
+    bins = pd.DataFrame({"event_id": "E0", "bin": np.arange(60), "elapsed_p95": ramp, "target_elapsed_p95": ramp * 2})
+    events = pd.DataFrame({"event_id": ["E0"], "g7_target_elapsed": [300.0]})
+    out = validity.check_g7(_cell_data("drift_mean_creep", events, bins), rules, 0)
+    assert out["pass"] and out["endRatioEventMedian"] == pytest.approx(np.median(ramp[-6:]) / 300.0)
+    assert out["eventsConstantEndTarget"] == 1 and out["eventsGeneratorEndTarget"] == 0
+    # without the column (cross-check cells): the generator's per-minute target, counted apart
+    out = validity.check_g7(_cell_data("drift_mean_creep", events.drop(columns="g7_target_elapsed"), bins), rules, 0)
+    assert out["eventsGeneratorEndTarget"] == 1 and out["endRatioEventMedian"] == pytest.approx(0.5)

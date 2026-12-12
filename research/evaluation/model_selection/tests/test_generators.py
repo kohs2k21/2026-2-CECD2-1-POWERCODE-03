@@ -273,6 +273,10 @@ def test_elapsed_mode_and_per_plan_native_magnitude():
         assert abs(multiple.loc[event_id, "x_median_elapsed"] - 2.0) < 1e-6 and multiple.loc[event_id, "target_sigma"] > 2.0
         assert multiple.loc[event_id, "elapsed_mode"] == "sigma_or_multiple"
     assert sigma.loc["D2", "magnitude"] == "native" and not sigma.loc["D2", "scaled"]
+    # 3-a G7 end target (protocol v10): the constant k x key median, recorded on the drift event
+    drift = sigma.loc["D1"]
+    assert np.isfinite(drift["g7_target_elapsed"]) and drift["g7_target_elapsed"] > 0
+    assert np.isnan(sigma.loc["D2", "g7_target_elapsed"]) or sigma.loc["D2", "g7_target_elapsed"] > 0
 
 
 @pytest.mark.generation_env

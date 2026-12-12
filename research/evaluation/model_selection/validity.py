@@ -63,7 +63,7 @@ DECLINE_TYPES = frozenset({"throughput_decline_creep", "throughput_decline_ampli
 STRENGTH_TARGET_TYPES = frozenset({"spike_amplitude", "sharp_drop_platform"})
 # 1-b window cell: G7 on the elapsed multiple (protocol validity.G7.sudden_spike_elapsed, event column g7_target_elapsed)
 ELAPSED_SPIKE_TYPES = frozenset({"sudden_spike_count_elapsed", "sudden_spike_count_elapsed_mean", "elapsed_spike_amplitude"})
-LOW_MEDIAN_PER_MINUTE = 3  # 3-b record only: keys whose median is below this many arrivals per minute
+LOW_END_TARGET_PER_MINUTE = 3  # 3-b record only: events whose end target (fraction x key median) is below this
 FM_MAIN = ("adbench", "adbench_dependency")
 # row relation check (protocol validity.FM): the FM main cell; window relation check (validity.FM.window, user decision
 # 2026-12-12): the window FM cells
@@ -779,15 +779,28 @@ def check_g7(data: CellData, rules: Mapping, midnight_guard: int) -> dict:
         from scipy.stats import spearmanr
 
         rule = rules["gradual_drift"]
+        # end target (coordinator review 4, as 3-b): the constant k x key elapsed p95 median of the event
+        # (g7_target_elapsed); an event without it (e.g. the cross-check gradual_degradation) keeps the generator's own
+        # per-minute target
+        goal = (dict(zip(data.events["event_id"], pd.to_numeric(data.events["g7_target_elapsed"], errors="coerce")))
+                if "g7_target_elapsed" in data.events else {})
         rhos, ends = [], []
-        for _, group in bins.groupby("event_id"):
+        constant = per_minute = 0
+        for event_id, group in bins.groupby("event_id"):
             group = group.sort_values("bin")
             got = group["elapsed_p95"].to_numpy(dtype="float64")
             ok = np.isfinite(got)
             if ok.sum() >= 3 and np.ptp(got[ok]) > 0:
                 rhos.append(float(spearmanr(np.arange(len(got))[ok], got[ok]).statistic))
             tail = group.tail(rule["endMinutes"])
-            want, have = tail["target_elapsed_p95"].to_numpy(dtype="float64"), tail["elapsed_p95"].to_numpy(dtype="float64")
+            have = tail["elapsed_p95"].to_numpy(dtype="float64")
+            fixed = goal.get(event_id, np.nan)
+            if np.isfinite(fixed) and fixed > 0:
+                want = np.full(len(have), fixed)
+                constant += 1
+            else:
+                want = tail["target_elapsed_p95"].to_numpy(dtype="float64")
+                per_minute += 1
             good = np.isfinite(want) & np.isfinite(have) & (want > 0)
             if good.any():
                 ends.append(float(np.median(have[good] / want[good])))
@@ -796,7 +809,9 @@ def check_g7(data: CellData, rules: Mapping, midnight_guard: int) -> dict:
         rho, end = float(np.median(rhos)), float(np.median(ends))
         low, high = rule["endRatio"]
         return {"applies": True, "pass": bool(rho >= rule["minSpearman"] and low <= end <= high),
-                "spearmanEventMedian": rho, "endRatioEventMedian": end, "events": int(len(rhos))}
+                "spearmanEventMedian": rho, "endRatioEventMedian": end, "events": int(len(rhos)),
+                "endTarget": "k x key elapsed p95 median (event column g7_target_elapsed)",
+                "eventsConstantEndTarget": int(constant), "eventsGeneratorEndTarget": int(per_minute)}
     if cell.type in DECLINE_TYPES:
         from scipy.stats import spearmanr
 
@@ -815,21 +830,22 @@ def check_g7(data: CellData, rules: Mapping, midnight_guard: int) -> dict:
             return {"applies": True, "pass": False, "reason": "too_few_minutes_with_rows"}
         rho, end = float(np.median(rhos)), float(np.median(ends))
         low, high = rule["endRatio"]
-        medians = pd.to_numeric(data.events.get("count_median"), errors="coerce") if "count_median" in data.events \
+        # weak-check record (coordinator review 4): the END TARGET (fraction x key median) below 3 per minute
+        targets = pd.to_numeric(data.events["g7_target_arrivals"], errors="coerce") if "g7_target_arrivals" in data.events \
             else pd.Series(np.nan, index=data.events.index)
         ev = data.events
         key_list = (list(zip(ev["adapter"], ev["process"])) if {"adapter", "process"} <= set(ev.columns)
                     else list(ev["event_id"]))
-        low_keys = {k for k, m in zip(key_list, medians) if np.isfinite(m) and m < LOW_MEDIAN_PER_MINUTE}
+        low_keys = {k for k, m in zip(key_list, targets) if np.isfinite(m) and m < LOW_END_TARGET_PER_MINUTE}
         return {"applies": True, "pass": bool(rho <= -rule["minSpearman"] and low <= end <= high),
                 "spearmanEventMedian": rho, "endRatioEventMedian": end, "events": int(len(rhos)),
                 "target": "end = fraction x key median (event column g7_target_arrivals)",
-                "keysMedianBelow3PerMinute": int(len(low_keys)),
-                "eventsMedianBelow3PerMinute": int(np.sum(np.isfinite(medians) & (medians < LOW_MEDIAN_PER_MINUTE))),
+                "keysEndTargetBelow3PerMinute": int(len(low_keys)),
+                "eventsEndTargetBelow3PerMinute": int(np.sum(np.isfinite(targets) & (targets < LOW_END_TARGET_PER_MINUTE))),
                 "keys": int(len(set(key_list))),
-                "endRatioNote": "weak check on low-count keys: the end target and the realized counts are whole rows, so "
-                                "with a key median below 3 per minute the end ratio moves in steps of 1/3 or more and "
-                                "rounding alone can put it inside or outside endRatio"}
+                "endRatioNote": "weak check on low-count events: the realized counts are whole rows, so with an end "
+                                "target (fraction x key median) below 3 per minute the end ratio moves in steps of 1/3 "
+                                "or more and rounding alone can put it inside or outside endRatio"}
     return {"applies": False, "pass": None, "reason": "not_applicable"}
 
 
@@ -1406,6 +1422,12 @@ def _shape_checked(cell: Mapping) -> bool:
     return bool(g7.get("applies")) and g7.get("pass") is True
 
 
+def subtype_cell_name(cell_id: str) -> str:
+    """The cell without its strength point (input / variant / native kept): the sub-type table's unit."""
+    parts = cell_id.split("/")
+    return "/".join(parts[:2] + parts[3:])
+
+
 def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     """Per sub-type (protocol validity.subTypes): public_generator_pass when one cell of a public generator
     (modification other than 'custom') passes every judged point it has, custom_only_pass when only a custom cell does,
@@ -1429,8 +1451,7 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
                 "byConstruction": key in construction}
         if not cell.get("subType") or cell.get("pointKind") == "reference":
             continue
-        parts = cell_id.split("/")
-        name = "/".join(parts[:2] + parts[3:])  # the cell without its strength point (input / variant / native kept)
+        name = subtype_cell_name(cell_id)
         groups.setdefault((cell["subType"], name, cell.get("modification"), cell.get("role")), []).append(cell)
         attempts_seen[name] = attempt_of.get((cell.get("generator"), cell.get("type")), 1)
     out = {}

@@ -307,6 +307,7 @@ def make_window_event(series: pd.DataFrame, plan: dict, basis: dict, elapsed_mod
             event["x_median_elapsed"] = difficulty.multiple_of_median(scale, steps)
             offset = float(np.expm1(scale.center + steps * scale.sigma) - np.expm1(scale.center))
             event["upstream_parameter"] = offset
+            event["g7_target_elapsed"] = float(np.expm1(scale.center + steps * scale.sigma))  # G7 end: k x key median
             values = mean(base["elapsed_p95"].to_numpy(dtype="float64"), start, end, offset,
                           min(int(recipe["creepingLength"]), end - start))
             target.loc[mask, "elapsed_p95"] = np.clip(values, 0, None)

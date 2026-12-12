@@ -363,6 +363,7 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
             event["x_median_elapsed"] = difficulty.multiple_of_median(scale, steps)
             # slope (ms per minute) so that the last minute is (end target - median) above where it was
             reach = float(np.expm1(scale.center + steps * scale.sigma) - np.expm1(scale.center))
+            event["g7_target_elapsed"] = float(np.expm1(scale.center + steps * scale.sigma))  # G7 end: k x key median
             count = int(mask.sum())
             slope = reach / max(count - 1, 1)
             trend = numalogic_trend(count, slope, int(plan["seed"]))

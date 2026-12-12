@@ -1,6 +1,6 @@
 {
-  "version": "feature-set-hash-vectors-v1",
-  "fieldsVersion": "ml-feature-fields-v1",
+  "version": "feature-set-hash-vectors-v2",
+  "fieldsVersion": "ml-feature-fields-v2",
   "generatedBy": "python -m trainer.feature_fields --write",
   "definitionKind": "operator_defined",
   "rules": {
@@ -66,7 +66,7 @@
         "success_count",
         "error_count",
         "retry_count",
-        "elapsed_ms",
+        "elapsed_key_ratio",
         "error_ratio"
       ],
       "definitions": [
@@ -99,30 +99,39 @@
           }
         },
         {
-          "name": "elapsed_ms",
+          "name": "elapsed_key_ratio",
           "expression": {
-            "op": "derived",
-            "ast": {
-              "op": "datetime_diff",
+            "op": "group_ratio",
+            "groupBy": [
+              "P.adapter_type",
+              "P.process_id"
+            ],
+            "fallbackGroupBy": "P.adapter_type",
+            "minDenominator": "1",
+            "value": {
+              "op": "derived",
+              "ast": {
+                "op": "datetime_diff",
+                "unit": "ms",
+                "args": [
+                  {
+                    "op": "column",
+                    "table": "EC_PROCESS_MONITORING",
+                    "column": "END_TIME"
+                  },
+                  {
+                    "op": "column",
+                    "table": "EC_PROCESS_MONITORING",
+                    "column": "START_TIME"
+                  }
+                ]
+              },
+              "outputType": "number",
               "unit": "ms",
-              "args": [
-                {
-                  "op": "column",
-                  "table": "EC_PROCESS_MONITORING",
-                  "column": "END_TIME"
-                },
-                {
-                  "op": "column",
-                  "table": "EC_PROCESS_MONITORING",
-                  "column": "START_TIME"
-                }
-              ]
-            },
-            "outputType": "number",
-            "unit": "ms",
-            "provenance": {
-              "source": "ml-feature-fields-v1",
-              "field": "elapsed_ms"
+              "provenance": {
+                "source": "ml-feature-fields-v2",
+                "field": "elapsed_key_ratio"
+              }
             }
           }
         },
@@ -154,8 +163,8 @@
           }
         }
       ],
-      "canonicalDefinitionsJson": "[{\"expression\":{\"field\":\"P.total_count\",\"op\":\"field\"},\"name\":\"total_count\"},{\"expression\":{\"field\":\"P.success_count\",\"op\":\"field\"},\"name\":\"success_count\"},{\"expression\":{\"field\":\"P.error_count\",\"op\":\"field\"},\"name\":\"error_count\"},{\"expression\":{\"field\":\"P.retry_count\",\"op\":\"field\"},\"name\":\"retry_count\"},{\"expression\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_ms\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ms\"},\"name\":\"elapsed_ms\"},{\"expression\":{\"ast\":{\"args\":[{\"column\":\"ERROR_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"TOTAL_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"divide\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"error_ratio\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ratio\"},\"name\":\"error_ratio\"}]",
-      "contentHash": "4a34bbfe81323afc89b6df344a393ebf9a115fdf1b1acfe2221244446fcc2a69",
+      "canonicalDefinitionsJson": "[{\"expression\":{\"field\":\"P.total_count\",\"op\":\"field\"},\"name\":\"total_count\"},{\"expression\":{\"field\":\"P.success_count\",\"op\":\"field\"},\"name\":\"success_count\"},{\"expression\":{\"field\":\"P.error_count\",\"op\":\"field\"},\"name\":\"error_count\"},{\"expression\":{\"field\":\"P.retry_count\",\"op\":\"field\"},\"name\":\"retry_count\"},{\"expression\":{\"fallbackGroupBy\":\"P.adapter_type\",\"groupBy\":[\"P.adapter_type\",\"P.process_id\"],\"minDenominator\":\"1\",\"op\":\"group_ratio\",\"value\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_key_ratio\",\"source\":\"ml-feature-fields-v2\"},\"unit\":\"ms\"}},\"name\":\"elapsed_key_ratio\"},{\"expression\":{\"ast\":{\"args\":[{\"column\":\"ERROR_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"TOTAL_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"divide\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"error_ratio\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ratio\"},\"name\":\"error_ratio\"}]",
+      "contentHash": "1259a91352d5a444cdea9a233d9a240ac9b630c8982a396f6a19c950842fc666",
       "featureSet": {
         "schema_version": "numeric-process-v2",
         "transform_version": "safe-dsl-v2",
@@ -164,7 +173,7 @@
           "success_count",
           "error_count",
           "retry_count",
-          "elapsed_ms",
+          "elapsed_key_ratio",
           "error_ratio"
         ]
       },
@@ -262,14 +271,14 @@
           "transform_settings": {}
         },
         {
-          "name": "elapsed_ms",
-          "canonicalExpressionJson": "{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_ms\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ms\"}",
-          "expressionHash": "8f64ebbf0a58ddd3ef8564e447285561cc8d5f41986de8fc03c098970cf02b78",
-          "definition_key": "elapsed_ms",
-          "display_name": "elapsed_ms",
+          "name": "elapsed_key_ratio",
+          "canonicalExpressionJson": "{\"fallbackGroupBy\":\"P.adapter_type\",\"groupBy\":[\"P.adapter_type\",\"P.process_id\"],\"minDenominator\":\"1\",\"op\":\"group_ratio\",\"value\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_key_ratio\",\"source\":\"ml-feature-fields-v2\"},\"unit\":\"ms\"}}",
+          "expressionHash": "df6ff454a45983b2f1946bda34c9cadebd6a2620ea5b4a8db33235006dd5b687",
+          "definition_key": "elapsed_key_ratio",
+          "display_name": "elapsed_key_ratio",
           "definition_kind": "operator_defined",
-          "output_type": "number",
-          "output_unit": "ms",
+          "output_type": "decimal",
+          "output_unit": null,
           "value_policy": {
             "missing": "null",
             "zeroDivision": "null"
@@ -278,10 +287,10 @@
             "layer": "P",
             "asOf": "observation"
           },
-          "requires_fit": false,
+          "requires_fit": true,
           "model_input": true,
           "output_position": 4,
-          "output_name": "elapsed_ms",
+          "output_name": "elapsed_key_ratio",
           "transform_settings": {}
         },
         {
@@ -314,7 +323,7 @@
       "fields": [
         "error_ratio",
         "total_count",
-        "elapsed_ms"
+        "elapsed_key_ratio"
       ],
       "definitions": [
         {
@@ -325,30 +334,39 @@
           }
         },
         {
-          "name": "elapsed_ms",
+          "name": "elapsed_key_ratio",
           "expression": {
-            "op": "derived",
-            "ast": {
-              "op": "datetime_diff",
+            "op": "group_ratio",
+            "groupBy": [
+              "P.adapter_type",
+              "P.process_id"
+            ],
+            "fallbackGroupBy": "P.adapter_type",
+            "minDenominator": "1",
+            "value": {
+              "op": "derived",
+              "ast": {
+                "op": "datetime_diff",
+                "unit": "ms",
+                "args": [
+                  {
+                    "op": "column",
+                    "table": "EC_PROCESS_MONITORING",
+                    "column": "END_TIME"
+                  },
+                  {
+                    "op": "column",
+                    "table": "EC_PROCESS_MONITORING",
+                    "column": "START_TIME"
+                  }
+                ]
+              },
+              "outputType": "number",
               "unit": "ms",
-              "args": [
-                {
-                  "op": "column",
-                  "table": "EC_PROCESS_MONITORING",
-                  "column": "END_TIME"
-                },
-                {
-                  "op": "column",
-                  "table": "EC_PROCESS_MONITORING",
-                  "column": "START_TIME"
-                }
-              ]
-            },
-            "outputType": "number",
-            "unit": "ms",
-            "provenance": {
-              "source": "ml-feature-fields-v1",
-              "field": "elapsed_ms"
+              "provenance": {
+                "source": "ml-feature-fields-v2",
+                "field": "elapsed_key_ratio"
+              }
             }
           }
         },
@@ -380,14 +398,14 @@
           }
         }
       ],
-      "canonicalDefinitionsJson": "[{\"expression\":{\"field\":\"P.total_count\",\"op\":\"field\"},\"name\":\"total_count\"},{\"expression\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_ms\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ms\"},\"name\":\"elapsed_ms\"},{\"expression\":{\"ast\":{\"args\":[{\"column\":\"ERROR_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"TOTAL_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"divide\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"error_ratio\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ratio\"},\"name\":\"error_ratio\"}]",
-      "contentHash": "a67b03038fa0cfe90cbd03917caaa6c5b3ef26c17b036bcea572075b27cb19f4",
+      "canonicalDefinitionsJson": "[{\"expression\":{\"field\":\"P.total_count\",\"op\":\"field\"},\"name\":\"total_count\"},{\"expression\":{\"fallbackGroupBy\":\"P.adapter_type\",\"groupBy\":[\"P.adapter_type\",\"P.process_id\"],\"minDenominator\":\"1\",\"op\":\"group_ratio\",\"value\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_key_ratio\",\"source\":\"ml-feature-fields-v2\"},\"unit\":\"ms\"}},\"name\":\"elapsed_key_ratio\"},{\"expression\":{\"ast\":{\"args\":[{\"column\":\"ERROR_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"TOTAL_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"divide\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"error_ratio\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ratio\"},\"name\":\"error_ratio\"}]",
+      "contentHash": "d823b40baabc88a2136801595a29f7a575998dc14c0e8750dc5fae4b82208295",
       "featureSet": {
         "schema_version": "numeric-process-v2",
         "transform_version": "safe-dsl-v2",
         "output_schema": [
           "total_count",
-          "elapsed_ms",
+          "elapsed_key_ratio",
           "error_ratio"
         ]
       },
@@ -416,14 +434,14 @@
           "transform_settings": {}
         },
         {
-          "name": "elapsed_ms",
-          "canonicalExpressionJson": "{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_ms\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ms\"}",
-          "expressionHash": "8f64ebbf0a58ddd3ef8564e447285561cc8d5f41986de8fc03c098970cf02b78",
-          "definition_key": "elapsed_ms",
-          "display_name": "elapsed_ms",
+          "name": "elapsed_key_ratio",
+          "canonicalExpressionJson": "{\"fallbackGroupBy\":\"P.adapter_type\",\"groupBy\":[\"P.adapter_type\",\"P.process_id\"],\"minDenominator\":\"1\",\"op\":\"group_ratio\",\"value\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_key_ratio\",\"source\":\"ml-feature-fields-v2\"},\"unit\":\"ms\"}}",
+          "expressionHash": "df6ff454a45983b2f1946bda34c9cadebd6a2620ea5b4a8db33235006dd5b687",
+          "definition_key": "elapsed_key_ratio",
+          "display_name": "elapsed_key_ratio",
           "definition_kind": "operator_defined",
-          "output_type": "number",
-          "output_unit": "ms",
+          "output_type": "decimal",
+          "output_unit": null,
           "value_policy": {
             "missing": "null",
             "zeroDivision": "null"
@@ -432,10 +450,10 @@
             "layer": "P",
             "asOf": "observation"
           },
-          "requires_fit": false,
+          "requires_fit": true,
           "model_input": true,
           "output_position": 1,
-          "output_name": "elapsed_ms",
+          "output_name": "elapsed_key_ratio",
           "transform_settings": {}
         },
         {
@@ -467,34 +485,43 @@
       "id": "derived_only",
       "fields": [
         "error_ratio",
-        "elapsed_ms"
+        "elapsed_key_ratio"
       ],
       "definitions": [
         {
-          "name": "elapsed_ms",
+          "name": "elapsed_key_ratio",
           "expression": {
-            "op": "derived",
-            "ast": {
-              "op": "datetime_diff",
+            "op": "group_ratio",
+            "groupBy": [
+              "P.adapter_type",
+              "P.process_id"
+            ],
+            "fallbackGroupBy": "P.adapter_type",
+            "minDenominator": "1",
+            "value": {
+              "op": "derived",
+              "ast": {
+                "op": "datetime_diff",
+                "unit": "ms",
+                "args": [
+                  {
+                    "op": "column",
+                    "table": "EC_PROCESS_MONITORING",
+                    "column": "END_TIME"
+                  },
+                  {
+                    "op": "column",
+                    "table": "EC_PROCESS_MONITORING",
+                    "column": "START_TIME"
+                  }
+                ]
+              },
+              "outputType": "number",
               "unit": "ms",
-              "args": [
-                {
-                  "op": "column",
-                  "table": "EC_PROCESS_MONITORING",
-                  "column": "END_TIME"
-                },
-                {
-                  "op": "column",
-                  "table": "EC_PROCESS_MONITORING",
-                  "column": "START_TIME"
-                }
-              ]
-            },
-            "outputType": "number",
-            "unit": "ms",
-            "provenance": {
-              "source": "ml-feature-fields-v1",
-              "field": "elapsed_ms"
+              "provenance": {
+                "source": "ml-feature-fields-v2",
+                "field": "elapsed_key_ratio"
+              }
             }
           }
         },
@@ -526,26 +553,26 @@
           }
         }
       ],
-      "canonicalDefinitionsJson": "[{\"expression\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_ms\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ms\"},\"name\":\"elapsed_ms\"},{\"expression\":{\"ast\":{\"args\":[{\"column\":\"ERROR_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"TOTAL_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"divide\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"error_ratio\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ratio\"},\"name\":\"error_ratio\"}]",
-      "contentHash": "258105351e37170ed6cdbe9a354dde39fe709b95a5eacbba399ae4cafd11552e",
+      "canonicalDefinitionsJson": "[{\"expression\":{\"fallbackGroupBy\":\"P.adapter_type\",\"groupBy\":[\"P.adapter_type\",\"P.process_id\"],\"minDenominator\":\"1\",\"op\":\"group_ratio\",\"value\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_key_ratio\",\"source\":\"ml-feature-fields-v2\"},\"unit\":\"ms\"}},\"name\":\"elapsed_key_ratio\"},{\"expression\":{\"ast\":{\"args\":[{\"column\":\"ERROR_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"TOTAL_COUNT\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"divide\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"error_ratio\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ratio\"},\"name\":\"error_ratio\"}]",
+      "contentHash": "eeeb68969b279087726b0fff39353a20b3d9ceeddebd3b01c59462aa01098a28",
       "featureSet": {
         "schema_version": "numeric-process-v2",
         "transform_version": "safe-dsl-v2",
         "output_schema": [
-          "elapsed_ms",
+          "elapsed_key_ratio",
           "error_ratio"
         ]
       },
       "members": [
         {
-          "name": "elapsed_ms",
-          "canonicalExpressionJson": "{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_ms\",\"source\":\"ml-feature-fields-v1\"},\"unit\":\"ms\"}",
-          "expressionHash": "8f64ebbf0a58ddd3ef8564e447285561cc8d5f41986de8fc03c098970cf02b78",
-          "definition_key": "elapsed_ms",
-          "display_name": "elapsed_ms",
+          "name": "elapsed_key_ratio",
+          "canonicalExpressionJson": "{\"fallbackGroupBy\":\"P.adapter_type\",\"groupBy\":[\"P.adapter_type\",\"P.process_id\"],\"minDenominator\":\"1\",\"op\":\"group_ratio\",\"value\":{\"ast\":{\"args\":[{\"column\":\"END_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"},{\"column\":\"START_TIME\",\"op\":\"column\",\"table\":\"EC_PROCESS_MONITORING\"}],\"op\":\"datetime_diff\",\"unit\":\"ms\"},\"op\":\"derived\",\"outputType\":\"number\",\"provenance\":{\"field\":\"elapsed_key_ratio\",\"source\":\"ml-feature-fields-v2\"},\"unit\":\"ms\"}}",
+          "expressionHash": "df6ff454a45983b2f1946bda34c9cadebd6a2620ea5b4a8db33235006dd5b687",
+          "definition_key": "elapsed_key_ratio",
+          "display_name": "elapsed_key_ratio",
           "definition_kind": "operator_defined",
-          "output_type": "number",
-          "output_unit": "ms",
+          "output_type": "decimal",
+          "output_unit": null,
           "value_policy": {
             "missing": "null",
             "zeroDivision": "null"
@@ -554,10 +581,10 @@
             "layer": "P",
             "asOf": "observation"
           },
-          "requires_fit": false,
+          "requires_fit": true,
           "model_input": true,
           "output_position": 0,
-          "output_name": "elapsed_ms",
+          "output_name": "elapsed_key_ratio",
           "transform_settings": {}
         },
         {
@@ -609,6 +636,12 @@
         "error_count"
       ],
       "error": "duplicate_feature_field"
+    },
+    {
+      "fields": [
+        "elapsed_ms"
+      ],
+      "error": "unknown_feature_field"
     }
   ]
 }

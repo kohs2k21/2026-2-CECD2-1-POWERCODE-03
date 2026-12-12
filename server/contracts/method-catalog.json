@@ -281,9 +281,45 @@
             "minimum": 0
           },
           "thresholdPolicy": {
-            "const": "train-internal-p99-v1"
+            "enum": [
+              "train-internal-p99-v1",
+              "train-alert-budget-v1"
+            ]
+          },
+          "alertBudgetPerDay": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1440
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "thresholdPolicy": {
+                  "const": "train-alert-budget-v1"
+                }
+              },
+              "required": [
+                "thresholdPolicy"
+              ]
+            },
+            "then": {
+              "properties": {
+                "alertBudgetPerDay": {
+                  "default": 24
+                }
+              }
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "alertBudgetPerDay"
+                ]
+              }
+            }
+          }
+        ]
       },
       "parameterSchemaStatus": "verified",
       "defaults": {
@@ -302,7 +338,8 @@
         "minTrainRows": 600,
         "fitOperations": [
           "group_median",
-          "group_centered"
+          "group_centered",
+          "group_ratio"
         ]
       },
       "sourceRef": {

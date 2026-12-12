@@ -14,6 +14,9 @@ import { useAuthSession } from "@/services/auth/AuthSessionProvider";
 import { cn } from "@/lib/utils";
 import { readFeatureFields, readFeatureSets, registerFeatureSet, type RegisteredFeatureSet } from "./modelsApi";
 
+/** 처리 시간 안내 문구를 붙이는 필드(목록 v1 `elapsed_ms`, v2 `elapsed_key_ratio`). */
+const ELAPSED_FIELDS = ["elapsed_ms", "elapsed_key_ratio"];
+
 const SETS_QUERY = "train-feature-sets";
 export const useFeatureSets = (sourceId: string) =>
   useAccountQuery({ name: SETS_QUERY, params: [sourceId], adminOnly: true, enabled: Boolean(sourceId), read: (signal) => readFeatureSets(sourceId, signal) });
@@ -67,8 +70,8 @@ const FieldPicker = ({ sourceId, onSelect }: { sourceId: string; onSelect: (id: 
           ))}
         </TableBody>
       </Table>
-      {/* 사용자 승인 문구(11/13). 처리 시간 필드가 목록에 있을 때만 보인다(결측 행 학습 제외 규칙, trainer-service.md 등록 규칙). */}
-      {items.some((field) => field.key === "elapsed_ms") && (
+      {/* 사용자 승인 문구(11/13). 처리 시간 필드(목록 v2는 키 대비 배수 elapsed_key_ratio)가 목록에 있을 때만 보인다(결측 행 학습 제외 규칙, trainer-service.md 등록 규칙). */}
+      {items.some((field) => ELAPSED_FIELDS.includes(field.key)) && (
         <p className="text-xs text-muted-foreground" data-feature-note="elapsed_ms">처리 시간: 종료 시각(END_TIME)이 없는 행은 학습에서 제외됩니다.</p>
       )}
       <div className="flex flex-wrap items-center gap-2">

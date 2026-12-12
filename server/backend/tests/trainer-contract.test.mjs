@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { featureSetCapability, TRAINER_CAPABILITIES } from '../dist/routes/trainerContract.js';
 
 const field = { op: 'field', field: 'P.total_count' };
+const ratio = () => ({ op: 'group_ratio', groupBy: ['P.adapter_type', 'P.process_id'], fallbackGroupBy: 'P.adapter_type', minDenominator: '1', value: field });
 const member = (expression = field, requiresFit = false) => ({ name: 'count_value', position: 0, expression, requiresFit });
 const accepted = value => assert.equal(featureSetCapability([value]).supported, true);
 const rejected = value => assert.equal(featureSetCapability([value]).supported, false);
@@ -16,6 +17,7 @@ test('plain, arithmetic, fitted, and typed derived expressions are discoverable'
   accepted(member());
   accepted(member({ op: 'ratio', left: field, right: field }));
   for (const op of ['group_median', 'group_centered']) accepted(member({ op, groupBy: 'P.adapter_type', value: field }, true));
+  accepted(member(ratio(), true));
   accepted(member({ op: 'derived', outputType: 'boolean', unit: 'boolean', provenance: {},
     ast: { op: 'is_missing', args: [{ op: 'column', table: 'EC_PROCESS_MONITORING', column: 'END_TIME' }] } }));
 });
@@ -39,6 +41,20 @@ test('invalid source, AST, group, and requiresFit never claim support', () => {
   ]) rejected(member(expression, expression.op.startsWith('group_')));
   rejected(member(field, true));
   rejected(member({ op: 'group_median', groupBy: 'P.adapter_type', value: field }, false));
+  rejected(member(ratio(), false));
+});
+test('group_ratio accepts only the fixed key, fallback and denominator (same as Python GROUP_RATIO_FIXED)', () => {
+  for (const change of [{ groupBy: ['P.process_id', 'P.adapter_type'] }, { groupBy: ['P.adapter_type'] }, { groupBy: 'P.adapter_type' },
+    { fallbackGroupBy: 'P.process_id' }, { minDenominator: '2' }, { minDenominator: 1 }, { unit: 'ratio' },
+    { value: { op: 'group_centered', groupBy: 'P.adapter_type', value: field } }, { value: ratio() }]) {
+    rejected(member({ ...ratio(), ...change }, true));
+  }
+  const { fallbackGroupBy, ...missing } = ratio();
+  rejected(member(missing, true));
+  rejected(member({ op: 'group_centered', groupBy: 'P.adapter_type', value: ratio() }, true));
+  assert.deepEqual(TRAINER_CAPABILITIES.fittedFeatures.operations, ['group_median', 'group_centered', 'group_ratio']);
+  assert.deepEqual(TRAINER_CAPABILITIES.fittedFeatures.ratio, { operation: 'group_ratio', groupBy: ['P.adapter_type', 'P.process_id'],
+    fallbackGroupBy: 'P.adapter_type', minDenominator: '1', unknownKey: 'adapter_fallback' });
 });
 test('invalid feature ordering, duplicate output names, empty and oversized sets reject', () => {
   for (const members of [[], [{ ...member(), position: 1 }], [{ ...member(), name: 'bad-name' }], [{ ...member(), name: 'valid_name\n' }],

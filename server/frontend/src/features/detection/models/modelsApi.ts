@@ -11,6 +11,11 @@ export type ParameterRule = {
   exclusiveMinimum?: number;
   exclusiveMaximum?: number;
 };
+export type ParameterCondition = {
+  if?: { properties?: Record<string, { const?: unknown }>; required?: string[] };
+  then?: { properties?: Record<string, { default?: unknown }> };
+  else?: unknown;
+};
 export type CatalogMethod = {
   methodId: string;
   displayName: string;
@@ -19,7 +24,8 @@ export type CatalogMethod = {
   /** `trend`: 시계열 틀 학습 가능(method-catalog.md — 행 단위는 `process`). */
   executable: { process: boolean; window: boolean; trend?: boolean };
   executableReason?: { process?: string; window?: string; trend?: string };
-  parameterSchema: { required?: string[]; properties: Record<string, ParameterRule> };
+  /** `allOf`: 조건부 키 규칙(method-catalog.md — 판정선 기준이 하루 경보 예산일 때만 `alertBudgetPerDay`). */
+  parameterSchema: { required?: string[]; properties: Record<string, ParameterRule>; allOf?: ParameterCondition[] };
   parameterSchemaStatus: string;
   defaults: Record<string, unknown> | null;
   inputRequirements: { unit?: string; featureSet?: string; maxFeatures?: number; minTrainRows?: number; numericOnly?: boolean; fields?: unknown; window?: unknown };

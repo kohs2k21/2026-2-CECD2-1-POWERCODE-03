@@ -1,5 +1,5 @@
 Created: 2026-10-17T01:49:42+09:00
-Updated: 2026-11-15T19:40:40+09:00
+Updated: 2026-12-13T18:00:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: current
 
@@ -35,16 +35,16 @@ Status: current
 
 화면이 필드를 골라 세트를 만드는 경로다. 옛 등록 경로(LLM `recommend_feature`)는 폐지됐다. Trainer가 규칙과 시험 벡터를 정하고, API(`server/backend/`)가 같은 행을 직접 INSERT한다(WebUI 세션 구현).
 
-- 고를 수 있는 필드: [ml-feature-fields.json](ml-feature-fields.json) `fields[]`(`ml-feature-fields-v1`, 목록 순서 고정). 계수 4종은 `{"op":"field","field":"P.<key>"}`, `elapsed_ms`·`error_ratio`는 소프트룰 등록 필드와 같은 AST의 `derived`(`provenance={"source":"ml-feature-fields-v1","field":<key>}`). 변수 이름 = 필드 키. 모두 `requires_fit=false`
+- 고를 수 있는 필드: [ml-feature-fields.json](ml-feature-fields.json) `fields[]`(`ml-feature-fields-v2`, 12/13, 목록 순서 고정). 계수 4종은 `{"op":"field","field":"P.<key>"}`, `error_ratio`는 소프트룰 등록 필드와 같은 AST의 `derived`(`provenance={"source":"ml-feature-fields-v1","field":<key>}` — v1에서 그대로 남은 필드는 provenance도 v1이라 식·세트 hash가 v1과 같다). 처리 시간은 v1 `elapsed_ms`(절대 ms) 대신 **`elapsed_key_ratio`**(처리 시간 ÷ 같은 키의 학습 중앙값, 아래 학습·전처리 절 `group_ratio`) — 식은 `group_ratio`이고 `value`는 소프트룰 `elapsed_ms`와 같은 AST의 `derived`(`provenance.source="ml-feature-fields-v2"`). 변수 이름 = 필드 키. `elapsed_key_ratio`만 `requires_fit=true`, 나머지는 false. 이미 등록된 v1 세트(`elapsed_ms` 포함)는 그대로 읽고 학습할 수 있다(목록에서만 빠짐)
 - 요청: 필드 키 1–32개. 검사 순서는 ① 목록이 아니거나 개수 밖(0·33개 이상) `invalid_feature_count` → ② 문자열이 아니거나 목록 밖 키 `unknown_feature_field` → ③ 중복 `duplicate_feature_field`(예: `["x","x"]`는 `unknown_feature_field`). 요청 순서는 무관하고 정의는 목록 순서로 정렬한다
 - `ml-feature-fields.json`의 `unit`·`label`은 화면 표시용이다. DB 열 값은 아래 규칙(계수 4종은 `output_type='decimal'`, `output_unit=NULL`)과 벡터를 따른다
-- 결측: 값이 없는 변수(END_TIME 없음 → `elapsed_ms`, TOTAL_COUNT 0 → `error_ratio`)는 0으로 채우지 않는다. 결측 변수가 하나라도 있는 행은 학습하지 않는다(`model_adapters.train_iforest`). 평가(evaluate·compare 항목)에서는 그 모델의 입력 변수를 행 자신의 값만으로 계산할 수 없는 행(0 나누기·열 없음·해석 불가)을 평가 전에 제외하고 `excludedCount`·`excludedReasons {model_inputs_undefined: n}`로 센다(미판정 `unavailableCount`와 별개; 학습에 없던 fit 그룹은 제외가 아니라 미판정) — 정의·불변식·전 행 제외 규칙은 [config-comparison-evaluation.md](config-comparison-evaluation.md) "평가 제외 행" 절
+- 결측: 값이 없는 변수(END_TIME 없음 → `elapsed_ms`·`elapsed_key_ratio`, TOTAL_COUNT 0 → `error_ratio`)는 0으로 채우지 않는다. 결측 변수가 하나라도 있는 행은 학습하지 않는다(`model_adapters.train_iforest`). 평가(evaluate·compare 항목)에서는 그 모델의 입력 변수를 행 자신의 값만으로 계산할 수 없는 행(0 나누기·열 없음·해석 불가)을 평가 전에 제외하고 `excludedCount`·`excludedReasons {model_inputs_undefined: n}`로 센다(미판정 `unavailableCount`와 별개; 학습에 없던 fit 그룹은 제외가 아니라 미판정) — 정의·불변식·전 행 제외 규칙은 [config-comparison-evaluation.md](config-comparison-evaluation.md) "평가 제외 행" 절
 - 정규 JSON: `json.dumps(value, sort_keys=True, separators=(",", ":"))`. 키 사전순, 공백 없음, ASCII 밖은 `\uXXXX`(목록 값은 ASCII만이라 이스케이프 차이 없음)
 - 세트 hash: `sha256_hex(utf8("operator_defined:" + 정규JSON(정의 배열)))`. `model_generated`만 접두가 없어 같은 정의라도 hash가 다르다
 - 변수 버전 hash: `sha256_hex(utf8(정규JSON(expression)))`, 종류 접두 없음
 - 중복 방지: 한 거래 안에서 `pg_advisory_xact_lock(81732, 1)`을 먼저 잡고, 같은 `content_hash` 세트가 있으면 그 id를 돌려준다(`ml_feature_sets.content_hash`에 UNIQUE가 없어 이 lock이 중복을 막는다)
 - 새 세트: `schema_version='numeric-process-v2'`, `transform_version='safe-dsl-v2'`, `output_schema`=정렬 뒤 이름 배열, `created_by_actor_id`=요청 관리자, `created_at=clock_timestamp()`(같은 hash가 여럿이면 `created_at`이 가장 이른 세트를 돌려준다). 새 변수 버전 행도 같은 `created_by_actor_id`
-- 변수 버전: 이름·식 hash·종류(`operator_defined`)가 같은 버전이 있으면 재사용(가장 낮은 version), 없으면 종류와 무관하게 이름별 `max(version)+1`. 열 값 `display_name`=이름, `output_type`=`expression.outputType`(없으면 `decimal`), `output_unit`=`expression.unit`(없으면 NULL), `value_policy={"missing":"null","zeroDivision":"null"}`, `availability_spec={"layer":"P","asOf":"observation"}`, `requires_fit=false`
+- 변수 버전: 이름·식 hash·종류(`operator_defined`)가 같은 버전이 있으면 재사용(가장 낮은 version), 없으면 종류와 무관하게 이름별 `max(version)+1`. 열 값 `display_name`=이름, `output_type`=`expression.outputType`(없으면 `decimal`), `output_unit`=`expression.unit`(없으면 NULL), `value_policy={"missing":"null","zeroDivision":"null"}`, `availability_spec={"layer":"P","asOf":"observation"}`, `requires_fit`=식이 fit 연산(`group_median`·`group_centered`·`group_ratio`)이면 true
 - 멤버: 전부 `model_input=true`, `output_position` 0..n-1, `output_name`=이름, `transform_settings={}`
 - 시험 벡터: [feature-set-hash-vectors.json](feature-set-hash-vectors.json)(사례별 요청·정렬된 정의·정규 JSON·세트 hash·멤버 열, 거절 요청). 생성은 `python -m trainer.feature_fields --write`, 대조는 `--check`와 `tests/test_ml_feature_fields.py`, DB 등록 대조는 `tests/integration_feature_set_registration.py`
 - API 몫(WebUI 세션): `POST /api/jobs/feature-sets {"fields":[...]}` → `{id, contentHash, featureNames, reused}`. 위 규칙대로 직접 INSERT하고 벡터와 같은 값을 내야 한다. 벡터 4건의 정의는 train 접수 검사(`featureSetCapability`)를 통과한다
@@ -79,12 +79,14 @@ Status: current
 - 연구 startTime 분할과 별도 규약; train 내부 모델 fit/판정선 보정 기존 방식 유지
 - 새 fit 연산: group_median / group_centered; groupBy=`P.adapter_type`, value=기존 허용 숫자 표현식
 - 예: `{"name":"adapter_total_centered","expression":{"op":"group_centered","groupBy":"P.adapter_type","value":{"op":"field","field":"P.total_count"}}}`
+- fit 연산 `group_ratio` [12/13]: `{"op":"group_ratio","groupBy":["P.adapter_type","P.process_id"],"fallbackGroupBy":"P.adapter_type","minDenominator":"1","value":<허용 숫자 표현식>}` — `groupBy`·`fallbackGroupBy`·`minDenominator`는 이 값 그대로만 받는다(Python `feature_runtime.GROUP_RATIO_FIXED` = API `trainerFeatureValidation.GROUP_RATIO_FIXED`, 다른 값·키 추가·중첩 fit 연산은 거부). 값 = `value` ÷ max(키 중앙값, 1). 키 = (ADAPTER_TYPE, PROCESS_ID), 상태 안 키 문자열은 JSON 배열 `["<adapter>","<process>"]`. 학습에 없던 키는 같은 어댑터의 학습 중앙값(그 어댑터의 모든 학습 행 — PROCESS_ID가 빈 행 포함)으로 나누고 근거 `adapter_fallback`. 어댑터도 학습에 없거나, `value`·ADAPTER_TYPE·PROCESS_ID가 비면 결측(판정 안 함). 중앙값이 1보다 작으면(0·음수) 1로 나눈다
 - DB feature_version.requires_fit=true 필수; 연산/플래그 불일치·다른 fit 연산 거부
 - 신규 학습 기본 `train-success-only-v1`: snapshot train 중 status=S, 명시적 anomaly 라벨 제외. F/P/N/미정/결측은 모델·fit 통계 입력에서 모두 제외. S는 학습 후보이며 정상 정답 보장 아님
 - trainingSelection: policyVersion/split/populationCount/selectedCount/excludedCount/excludedExplicitAnomalyCount/statusCounts/normalGroundTruth=false; config·resultSummary·fit 참조에 저장, API 과거 버전별 그대로 조회. rule_only는 선정 정보만 기록하고 모델 fit 미실행
 - snapshot membership와 validation/test는 필터링하지 않음. 평가 F/P/N/미정 상태 보존, S-only 학습 필터 재사용 금지
-- 중앙값: 그룹별 유한 관측값; 결측 그룹/처음 보는 그룹은 missing, 전체 중앙값 자동 대체 없음. 평가에서는 그룹 열이 비어 있는 행만 `model_inputs_undefined`로 제외되고, 처음 보는 그룹 행은 제외하지 않고 미판정(`unavailableCount`, 항목 `unmeasured`)으로 남음
-- fit 상태: 기존 fit.joblib에 정의 hash·그룹 통계·train snapshot 참조와 함께 저장; 모델 hash와 동일 수준 검증
+- 중앙값: 그룹별 유한 관측값; 결측 그룹/처음 보는 그룹은 missing, 전체 중앙값 자동 대체 없음(`group_ratio`의 새 키 → 어댑터 중앙값만 예외). 평가에서는 그룹 열이 비어 있는 행만 `model_inputs_undefined`로 제외되고(`group_ratio`는 ADAPTER_TYPE·PROCESS_ID 중 하나라도 비면 제외), 처음 보는 그룹 행은 제외하지 않고 미판정(`unavailableCount`, 항목 `unmeasured`)으로 남음
+- fit 상태: 기존 fit.joblib에 정의 hash·그룹 통계·train snapshot 참조와 함께 저장; 모델 hash와 동일 수준 검증. 상태 버전은 정의에 `group_ratio`가 없으면 `adapter-group-median-v1`(이전과 바이트까지 같음), 있으면 `group-median-v2` — v2의 `group_ratio` 항목은 `groups`(키 중앙값)·`fallbackGroups`(어댑터 중앙값)·`referenceCounts`·`fallbackReferenceCounts`·`minDenominator`. 판독(`feature_fit.validate_state`)은 둘 다 받고 정의와 버전이 맞지 않으면 거부. 학습 키나 어댑터 통계가 하나도 없으면 학습 실패 `fitted_feature_reference_empty`
+- 근거 기록 [12/13]: Detector v04 ML 결과(성공)에 새 키로 어댑터 중앙값을 쓴 변수가 있으면 `methodResults[].evidence[]`에 `{"featureBasis": {"<변수 이름>": "adapter_fallback"}}` 한 항목을 남긴다(키 중앙값을 쓴 변수는 적지 않음). `scoreDetail` 형식은 그대로([detection-decision.md](detection-decision.md) 6절)
 - Trainer/Detector: 같은 정의 순서·fit 상태·transform 함수 재사용
 - 모델별 fit 계산값을 observation+featureSet만 키인 전역 materialization에 저장하지 않음
 - fit 연산 지원 경로: 불변 PROCESS 입력→Detector 직접 계산. 구형 feature queue/materialize_set은 fit 상태가 없으므로 명시적 거부 유지

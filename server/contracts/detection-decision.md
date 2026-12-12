@@ -223,9 +223,10 @@
 - 미판정 원인: 산출물 파일이 없으면 `not_ready`/`not_configured`, 파일은 있는데 해시·변수 정의가 맞지 않으면 `failed`/`failure`/`artifact_invalid`다. 모델을 읽지 못하면 `not_configured`이고 사유를 `evidence[].reason`에 남긴다. 활성 모델과 관측의 source가 달라도 같다 [확정 11/05 C29, 형식 D21]. ML 입력 결측·변환 실패는 `feature_unavailable`이다 [D22]
 - `scoreDetail` [확정 10/22 C16, 필드 이름 확정 11/03 U10]: `{raw, threshold, direction, thresholdPolicy, normalized}`
   - `raw`: 원점수(IF는 `-score_samples`, 높을수록 이상)
-  - `threshold`·`direction`·`thresholdPolicy`: 구성의 `threshold_spec`(`model_adapters.py:143-144`)과 정책 이름(`train-internal-p99-v1`)
+  - `threshold`·`direction`·`thresholdPolicy`: 구성의 `threshold_spec`(`model_adapters.py:143-144`)과 정책 이름(`training_settings.thresholdPolicy` — 행 IF는 `train-internal-p99-v1` 또는 12/13 추가 `train-alert-budget-v1`, [model-version.md](model-version.md) "판정선 정책" 절)
   - `normalized`: `{kind: "threshold_ratio", value: raw / threshold}`(`lower_is_anomaly`면 `threshold / raw`). 분모가 0 이하이거나 의미 없는 척도면 `null`
   - 모델 간 정렬·합산·대표값에 쓰지 않는다
+- 변수 근거 [12/13 추가, 기존 형식에 항목만 더함]: 행 IF 입력에 `group_ratio` 변수(예 `elapsed_key_ratio`)가 있고 그 행의 키가 학습에 없어 같은 어댑터의 학습 중앙값으로 나눈 경우, 성공한 ML 결과의 `evidence[]`에 `{"featureBasis": {"<변수 이름>": "adapter_fallback"}}` 한 항목을 남긴다(키 중앙값을 쓴 변수는 적지 않으므로 평소에는 `evidence`가 비어 있다). v04 경로(`attempt_v04._run_model`)만 남기고 v03 경로는 그대로. 규칙은 [trainer-service.md](trainer-service.md) 학습·전처리 절 `group_ratio`
 - 결과 코드 [확정 11/28 C31]: T인 ML 방법 결과의 `code` = 카탈로그 방법 항목의 **`resultCode`**. 값은 레지스트리가 기계 규칙 **`ML_<modelKey 대문자, -는 _>`**로 만든다(`ml:lof` → `ML_LOF`, 소프트룰 `SOFT_<KEY>`와 같은 꼴). 예외는 **`ml:iforest` = `IF_ANOMALY` 하나**(과거 판정 행·화면·집계 호환). 결과 코드는 카탈로그 전체에서 유일하고 생성 시험이 고정한다(method-catalog.md "틀·결과 코드·틀별 추천" 절). 이 규칙으로 "IF 외 ML 결과 코드는 둘째 모델 추가 전에 정한다"(이전 후속 메모)를 닫는다. Detector 행 경로(`attempt_v04._run_model`)는 카탈로그 방법 항목(`methods.registry`)의 `resultCode`를 읽는다(IF 결과 `IF_ANOMALY` 불변)
 - 위험도: ML은 단계 정의가 없다 [확정 10/22 Q-R4-1·11/02 C17]. T인 ML 결과는 `riskLevel=null`, `riskLevelReason="level_undefined"`, N·U 결과는 둘 다 `null`(9.1 채움 규칙 [제안 D9])
 - `modelVersionId`: 사용한 모델 버전 참조. 모델 버전 식별 형식은 [#94]

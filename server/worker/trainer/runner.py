@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 import model_adapters
 from generation_client import GenerationUnavailable
 from feature_runtime import calculate_features, validate_definitions
-from feature_fit import requires_fit, fit_features, transform, definitions_hash
+from feature_fit import requires_fit, fit_features, transform, definitions_hash, ratio_key
 from detector.artifacts import verified_artifact_path
 from detector.rules import evaluate_rules
 from methods.registry import resolve_training_method
@@ -31,6 +31,7 @@ from trainer.model_version import (SCHEMA_VERSION, build_spec, check_training_sc
 from trainer.operational_state import read_operational_state
 from trainer.snapshot import build_snapshot
 from trainer.selection import select_training, training_times
+from trainer.source_time import process_source_time
 from trainer.workspace import cleanup_orphan_workspaces, training_workspace
 from detector.status_rule import default_policy
 from telemetry import cost_family, queue_wait_ms
@@ -175,7 +176,19 @@ class TrainingRowsInsufficient(ValueError):
         self.selection, self.min_rows = selection, min_rows
 
 
-def _training_inputs(conn, snapshot_id, feature_set_id, exclusion=None, min_rows=None):
+def _source_timezone(conn: Any, source_id: Any) -> str | None:
+    """원본 시간대(`rule_v3_capture.source_timezone` 규칙 — None이면 Asia/Seoul 가정). 예산 판정선 보정 위치용."""
+    from rule_v3_capture import source_timezone
+    with conn.cursor() as cur:
+        cur.execute("SELECT clock_basis FROM ops_sources WHERE id=%s", (source_id,))
+        clock = cur.fetchone()
+    conn.commit()
+    return source_timezone(clock[0] if clock else None)
+
+
+def _training_inputs(conn, snapshot_id, feature_set_id, exclusion=None, min_rows=None, *, positions=False, source_tz=None):
+    """학습 행 준비. `positions=True`(판정선 정책 `train-alert-budget-v1`)면 행마다 원천 시각(`sourceTime`, UTC — Detector
+    사건 묶음과 같은 해석 `trainer.source_time.process_source_time`)과 키(`key`, `feature_fit.ratio_key`)를 붙인다."""
     definitions = _definitions(conn, feature_set_id)
     rows = _snapshot_rows(conn, snapshot_id, 'train')
     # 구간이 있을 때만 시각을 읽는다. 빈 목록 v2는 v1과 같은 행을 고른다.
@@ -194,7 +207,12 @@ def _training_inputs(conn, snapshot_id, feature_set_id, exclusion=None, min_rows
     prepared = []
     for row in references:
         values, missing = transform(definitions, row['raw'], state) if state is not None else calculate_features(definitions, row['raw'])
-        prepared.append({'features': values, 'missing': missing, 'label': row['label']})
+        item = {'features': values, 'missing': missing, 'label': row['label']}
+        if positions:
+            raw = row['raw']
+            item['sourceTime'] = process_source_time(raw.get('start_time_raw'), raw.get('end_time_raw'), source_tz)[0]
+            item['key'] = ratio_key(raw)
+        prepared.append(item)
     selection['featureCompleteCount'] = sum(not row['missing'] for row in prepared)
     selection['featureMissingCount'] = len(prepared) - selection['featureCompleteCount']
     return prepared, [item['name'] for item in definitions], state, definitions_hash(definitions), selection
@@ -440,9 +458,12 @@ def _execute(conn: Any, job: dict[str, Any], attempt_id: uuid.UUID,
         if artifact_root is None:
             raise model_adapters.ModelNotConfigured("artifact_root_not_configured")
         preprocessing_started = time.monotonic()
+        # 예산 판정선은 원천 시각 순 보정이라 행 위치(시각·키)가 필요하다. 다른 정책은 읽지 않는다.
+        positions = training_parameters["thresholdPolicy"] == model_adapters.ALERT_BUDGET_POLICY
         try:
             prepared, names, preprocessing, definition_digest, selection = _training_inputs(
-                conn, snapshot.id, feature_set_id, exclusion, training_method.input_requirements.get("minTrainRows"))
+                conn, snapshot.id, feature_set_id, exclusion, training_method.input_requirements.get("minTrainRows"),
+                positions=positions, source_tz=_source_timezone(conn, source_id) if positions else None)
         except TrainingRowsInsufficient as short:
             # 재시도해도 같은 행이므로 종료 실패. 화면이 건수를 보이도록 선정 요약을 남긴다.
             short.selection['trainingPeriod'] = training_period(spec)
@@ -594,8 +615,9 @@ def _inputs_undefined_check(context: dict[str, Any]) -> Any:
 
     ML 경로가 선택된 모델 1개 구성에서, 모델 입력 변수를 **그 행 자신의 값만으로** 계산할 수 없는 행 = 입력 미정의 행
     (0으로 나누기·열 없음·숫자/시각 해석 불가)이다. 판정은 `calculate_features`(Detector가 쓰는 같은 계산)를
-    행 수준 식에 적용한다: fit 없는 정의는 식 그대로, `group_centered`는 안쪽 `value` 식, fit 정의(`group_median`·
-    `group_centered`)는 그룹 열(`P.adapter_type`)이 있는지(`feature_fit._group`). fit 상태(학습 그룹 목록)는 보지 않는다 —
+    행 수준 식에 적용한다: fit 없는 정의는 식 그대로, `group_centered`·`group_ratio`는 안쪽 `value` 식, fit 정의는 그룹 열
+    (`P.adapter_type`)이 있는지(`feature_fit._group`), `group_ratio`는 키 열(`P.adapter_type`·`P.process_id`)도 있는지
+    (`feature_fit.ratio_key`). fit 상태(학습 그룹·키 목록)는 보지 않는다 —
     학습에 없던 그룹은 데이터 결손이 아니라 모델 적용 범위 밖이므로 제외하지 않고, compute에서 미판정
     (`model_features_unavailable`)으로 남아 `unmeasured`가 된다. `group_median`은 행 값을 쓰지 않으므로 안쪽 식은 보지 않는다.
     계산 자체가 예외를 내면 제외하지 않고 실행 경로(미판정)에 맡긴다."""
@@ -603,18 +625,21 @@ def _inputs_undefined_check(context: dict[str, Any]) -> Any:
     if len(context["models"]) != 1 or context["policy"].mode == "rule_only":
         return None
     row_level: list[dict[str, Any]] = []
-    grouped = False
+    grouped = keyed = False
     for item in context["definitions"]:
         expression = item["expression"]
         if requires_fit(expression):
             grouped = True
-            if expression["op"] == "group_centered":
+            keyed = keyed or expression["op"] == "group_ratio"
+            if expression["op"] in ("group_centered", "group_ratio"):
                 row_level.append({"name": item["name"], "expression": expression["value"]})
         else:
             row_level.append(item)
 
     def undefined(raw: Any) -> bool:
         if grouped and fit_group(raw) is None:
+            return True
+        if keyed and ratio_key(raw) is None:
             return True
         if not row_level:
             return False

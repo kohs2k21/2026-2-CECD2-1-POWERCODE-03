@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { validateFeatureExpression } from './trainerFeatureValidation.js';
+import { FITTED_OPERATIONS, validateFeatureExpression } from './trainerFeatureValidation.js';
 
 /**
  * 입력 변수 세트 등록(`operator_defined`) 규칙. 정본은 Trainer가 정한 trainer-service.md "입력 변수 세트 등록 규칙"과
@@ -12,7 +12,7 @@ export type FeatureField = { key: string; displayName: string; unit: string; exp
 export type FeatureDefinition = { name: string; expression: Record<string, unknown> };
 type FieldsDocument = { version: string; maxFields: number; definitionKind: string; fields: FeatureField[] };
 
-export const FIELDS_VERSION = 'ml-feature-fields-v1';
+export const FIELDS_VERSION = 'ml-feature-fields-v2';
 export const DEFINITION_KIND = 'operator_defined';
 export const SCHEMA_VERSION = 'numeric-process-v2';
 export const TRANSFORM_VERSION = 'safe-dsl-v2';
@@ -87,13 +87,13 @@ export const featureSetContentHash = (definitions: FeatureDefinition[]) => sha25
 /** 변수 버전 hash = sha256(정규 JSON(식)), 종류 접두 없음. */
 export const expressionHash = (expression: Record<string, unknown>) => sha256(canonicalJson(expression));
 
-/** 변수 버전 행 열 값(trainer-service.md 고정 열 값). `requires_fit`은 Trainer `feature_fit.requires_fit`과 같다(목록의 식은 모두 false). */
+/** 변수 버전 행 열 값(trainer-service.md 고정 열 값). `requires_fit`은 Trainer `feature_fit.requires_fit`과 같다(목록에서는 `elapsed_key_ratio`만 true). */
 export const versionColumns = (expression: Record<string, unknown>) => ({
   output_type: typeof expression.outputType === 'string' ? expression.outputType : 'decimal',
   output_unit: typeof expression.unit === 'string' ? expression.unit : null,
   value_policy: VALUE_POLICY,
   availability_spec: AVAILABILITY_SPEC,
-  requires_fit: ['group_median', 'group_centered'].includes(String(expression.op)),
+  requires_fit: FITTED_OPERATIONS.includes(String(expression.op)),
 });
 
 /** 화면 표시용 필드 목록(`GET /api/jobs/feature-sets/fields`). 식은 싣지 않는다. */

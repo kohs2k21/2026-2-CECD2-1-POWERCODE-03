@@ -1,5 +1,5 @@
 /** Versioned Trainer discovery; capabilities are not training/evaluation results. */
-import { validateFeatureExpression } from './trainerFeatureValidation.js';
+import { FITTED_OPERATIONS, GROUP_RATIO_FIXED, validateFeatureExpression } from './trainerFeatureValidation.js';
 import { METHOD_CATALOG, ML_METHODS, executableInFrame, modelKeyOf } from '../ruleset/methodCatalog.js';
 import { SYNTHETIC_PROFILES, SYNTHETIC_CATALOG_VERSION, staticSpecHash } from './syntheticEvaluationContract.js';
 export const TRAINER_CONTRACT = 'trainer-service-v1';
@@ -16,8 +16,10 @@ export const TRAINER_CAPABILITIES = {
   // supported = 그 방법의 틀에서 학습 가능(행 executable.process, 시계열 executable.trend). 틀은 methodCatalog.methods[].frame.
   models: ML_METHODS.map(method => ({ key: modelKeyOf(method), displayName: method.displayName, supported: executableInFrame(method) })),
   evaluationFamilies: EVALUATION_FAMILIES,
-  fittedFeatures: { operations: ['group_median', 'group_centered'], groupBy: ['P.adapter_type'],
-    unknownGroup: 'missing', fitSplit: 'train' },
+  // group_ratio는 키(groupBy 2열) 중앙값으로 나누고, 학습에 없던 키는 어댑터 중앙값(fallbackGroupBy)으로 나눈다(trainer-service.md).
+  fittedFeatures: { operations: FITTED_OPERATIONS, groupBy: ['P.adapter_type'],
+    unknownGroup: 'missing', fitSplit: 'train',
+    ratio: { operation: 'group_ratio', ...GROUP_RATIO_FIXED, unknownKey: 'adapter_fallback' } },
   snapshot: { timeBasis: 'persisted_at', splitVersion: 'execution-block-v1' },
   training: { excludedIntervals: TRAINING_EXCLUSION_SUPPORTED },
   syntheticProfiles: { catalogVersion: SYNTHETIC_CATALOG_VERSION,
@@ -37,11 +39,12 @@ export function featureSetCapability(members: Member[]): { supported: boolean; r
     const expression = member.expression;
     try { validateFeatureExpression(expression); } catch { return { supported: false, reason: 'unsupported_feature_definition' }; }
     if (!expression || typeof expression !== 'object') return { supported: false, reason: 'invalid_feature_definition' };
-    const fitted = ['group_median', 'group_centered'].includes(String(expression.op));
-    if (member.requiresFit !== fitted || (fitted && expression.groupBy !== 'P.adapter_type')) {
+    const fitted = FITTED_OPERATIONS.includes(String(expression.op));
+    // 그룹 조건은 validateFeatureExpression이 식마다 이미 검사했다(group_median·group_centered = P.adapter_type, group_ratio = 고정 조합).
+    if (member.requiresFit !== fitted) {
       return { supported: false, reason: 'unsupported_fitted_feature' };
     }
-    if (!['field', 'add', 'subtract', 'ratio', 'derived', 'group_median', 'group_centered'].includes(String(expression.op))) {
+    if (!['field', 'add', 'subtract', 'ratio', 'derived', ...FITTED_OPERATIONS].includes(String(expression.op))) {
       return { supported: false, reason: 'unsupported_feature_operation' };
     }
   }

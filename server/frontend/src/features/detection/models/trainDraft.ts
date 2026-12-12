@@ -93,7 +93,8 @@ const PARAMETER_TEXT: Record<string, { label: string; meaning: string }> = {
   max_samples: { label: "트리당 표본", meaning: "트리 하나가 보는 행 수" },
   contamination: { label: "contamination", meaning: "이상 비율 가정" },
   random_state: { label: "seed", meaning: "재현용 난수 seed" },
-  thresholdPolicy: { label: "판정선 기준", meaning: "train 분할 내부 기준 P99 초과" },
+  thresholdPolicy: { label: "판정선 기준", meaning: "학습 내부 P99: 학습 행 일부의 점수 99번째 백분위 초과 · 하루 경보 예산: 학습 기간 마지막 20%에서 하루 경보 묶음 수가 예산 이하인 가장 낮은 점수 초과" },
+  alertBudgetPerDay: { label: "하루 경보 예산", meaning: "하루에 허용할 경보 묶음 수(같은 키에서 10분 안에 이어진 경보는 한 묶음)" },
   k: { label: "군집 수 K", meaning: "군집 중심 개수" },
   batch_size: { label: "배치 크기", meaning: "미니배치 행 수" },
   max_iter: { label: "최대 반복", meaning: "학습 반복 상한" },
@@ -110,8 +111,30 @@ export const METHOD_DESCRIPTIONS: Record<string, string> = {
   "ml:trend-iforest": "대상별 1분 단위 건수·처리 시간·실패 비율의 흐름을 보고, 평소와 다른 분을 이상으로 봅니다.",
 };
 export const parameterLabel = (key: string) => PARAMETER_TEXT[key]?.label ?? key;
+/** 고르는 값(enum)의 화면 이름. 없는 값은 값 그대로. */
+const CHOICE_TEXT: Record<string, string> = {
+  "train-internal-p99-v1": "학습 내부 P99",
+  "train-alert-budget-v1": "하루 경보 예산",
+};
+export const choiceLabel = (value: string) => CHOICE_TEXT[value] ?? value;
 
-export type ParameterRow = { key: string; label: string; meaning: string; rule: ParameterRule; fixed: boolean; defaultValue: string | null; rangeLabel: string };
+/**
+ * `parameterSchema.allOf`의 조건부 키(method-catalog.md): `key`가 `value`일 때만 `dependent`를 받고, 없으면 워커가 `defaultValue`로 채운다.
+ * 서버(`methodCatalog.conditionalRules`)와 같은 꼴만 읽고, 다른 꼴은 무시한다(최종 검사는 서버).
+ */
+type ConditionalRule = { key: string; value: unknown; dependent: string; defaultValue: unknown };
+const conditionalRules = (method: CatalogMethod): ConditionalRule[] =>
+  (method.parameterSchema.allOf ?? []).flatMap((rule) => {
+    const [key, expected] = Object.entries(rule.if?.properties ?? {})[0] ?? [];
+    const [dependent, annotation] = Object.entries(rule.then?.properties ?? {})[0] ?? [];
+    return key && dependent && expected && annotation && "const" in expected ? [{ key, value: expected.const, dependent, defaultValue: annotation.default }] : [];
+  });
+
+export type ParameterRow = {
+  key: string; label: string; meaning: string; rule: ParameterRule; fixed: boolean; defaultValue: string | null; rangeLabel: string;
+  /** 고르는 값(enum). 없으면 숫자 입력칸. */
+  options?: { value: string; label: string }[];
+};
 const rangeLabel = ({ minimum, maximum, exclusiveMinimum, exclusiveMaximum }: ParameterRule) => {
   const low = minimum ?? exclusiveMinimum, high = maximum ?? exclusiveMaximum;
   if (low !== undefined && high !== undefined) return `${low} ~ ${high}`;
@@ -119,18 +142,30 @@ const rangeLabel = ({ minimum, maximum, exclusiveMinimum, exclusiveMaximum }: Pa
   if (high !== undefined) return `${exclusiveMaximum !== undefined ? "<" : "≤"} ${high}`;
   return "—";
 };
-export const parameterRows = (method: CatalogMethod): ParameterRow[] =>
-  Object.entries(method.parameterSchema.properties).map(([key, rule]) => {
+/** 표시할 파라미터 행. 조건부 키는 조건 값을 골랐을 때만 행이 된다(`values` 없으면 기본값 기준). */
+export const parameterRows = (method: CatalogMethod, values?: Record<string, string>): ParameterRow[] => {
+  const rules = conditionalRules(method);
+  const rows = Object.entries(method.parameterSchema.properties).map(([key, rule]): ParameterRow => {
     const fixed = "const" in rule;
-    const value = fixed ? rule.const : method.defaults?.[key];
+    const conditional = rules.find((item) => item.dependent === key);
+    const value = fixed ? rule.const : (method.defaults?.[key] ?? conditional?.defaultValue);
+    const options = !fixed && Array.isArray(rule.enum) ? rule.enum.map((item) => ({ value: String(item), label: choiceLabel(String(item)) })) : undefined;
     return {
       key, rule, fixed,
       label: parameterLabel(key),
       meaning: PARAMETER_TEXT[key]?.meaning ?? "",
       defaultValue: value === undefined || value === null ? null : String(value),
-      rangeLabel: fixed ? "고정" : rangeLabel(rule),
+      rangeLabel: fixed ? "고정" : options ? "목록에서 선택" : rangeLabel(rule),
+      ...(options ? { options } : {}),
     };
   });
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  return rows.filter((row) => rules.every((item) => {
+    if (item.dependent !== row.key) return true;
+    const condition = byKey.get(item.key);
+    return condition !== undefined && parameterValue(condition, values) === String(item.value);
+  }));
+};
 export const parameterValue = (row: ParameterRow, values: Record<string, string> | undefined) => values?.[row.key] ?? row.defaultValue ?? "";
 
 const NUMBER_TEXT = /^-?\d+(\.\d+)?$/;
@@ -143,15 +178,17 @@ const invalidValue = (raw: string, { type, minimum, maximum, exclusiveMinimum, e
 };
 /** 입력칸 검사(parameterSchema). 기본값이 없는 선택 키는 비워도 된다. */
 export const parameterIssues = (method: CatalogMethod, values: Record<string, string> | undefined) =>
-  parameterRows(method).filter((row) => {
+  parameterRows(method, values).filter((row) => {
     if (row.fixed) return false;
     const raw = parameterValue(row, values);
+    if (row.options) return !row.options.some((option) => option.value === raw);
     if (raw.trim() === "" && row.defaultValue === null) return false;
     return invalidValue(raw, row.rule);
   }).map((row) => `${row.label}: 허용 범위 밖 또는 빈 값`);
-/** 요청 `parameters`: 조정 가능한 키만 숫자로 보낸다. 고정 값은 워커가 기본값으로 채운다. */
+/** 요청 `parameters`: 조정 가능한 키만 보낸다(고르는 값은 문자열, 나머지는 숫자). 고정 값·조건이 맞지 않는 조건부 키는 보내지 않는다. */
 export const parameterPayload = (method: CatalogMethod, values: Record<string, string> | undefined) =>
-  Object.fromEntries(parameterRows(method).filter((row) => !row.fixed && parameterValue(row, values).trim() !== "").map((row) => [row.key, Number(parameterValue(row, values))]));
+  Object.fromEntries(parameterRows(method, values).filter((row) => !row.fixed && parameterValue(row, values).trim() !== "")
+    .map((row) => [row.key, row.options ? parameterValue(row, values) : Number(parameterValue(row, values))]));
 
 /**
  * 모델 버전(v3) 학습 요청(model-version.md 생성 경로 (A)). 판정 정책은 화면에 없고(사용자 11/02) 운영 설정 전역 값을 따르므로 보내지 않는다

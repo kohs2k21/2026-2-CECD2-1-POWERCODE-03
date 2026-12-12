@@ -98,6 +98,9 @@ class CatalogGenerationTests(unittest.TestCase):
                                                "random_state": 42, "thresholdPolicy": "train-internal-p99-v1"})
         self.assertEqual(iforest["executable"], {"process": True, "window": True, "trend": False})
         self.assertEqual(iforest["inputRequirements"]["minTrainRows"], 600)
+        self.assertEqual(iforest["inputRequirements"]["fitOperations"], ["group_median", "group_centered", "group_ratio"])
+        self.assertEqual(iforest["parameterSchema"]["properties"]["thresholdPolicy"],
+                         {"enum": ["train-internal-p99-v1", model_adapters.ALERT_BUDGET_POLICY]})
         self.assertEqual(iforest["runtime"]["artifactFormat"], model_adapters.FORMAT_VERSION)
         self.assertEqual(methods["ml:minibatch_kmeans"]["executableReason"], {"process": "server_adapter_missing"})
         self.assertEqual(methods["ml:eif"]["executable"], {"process": False, "window": False, "trend": False})
@@ -338,7 +341,12 @@ class ParameterValidationTests(unittest.TestCase):
             "parameter_above_maximum:max_samples": {"max_samples": 4097},
             "parameter_below_minimum:random_state": {"random_state": -1},
             "parameter_const_mismatch:contamination": {"contamination": 0.1},
-            "parameter_const_mismatch:thresholdPolicy": {"thresholdPolicy": "p95"},
+            "parameter_enum_mismatch:thresholdPolicy": {"thresholdPolicy": "p95"},
+            # 예산은 예산 정책에서만 받는다(조건부 키 규칙).
+            "parameter_not_applicable:alertBudgetPerDay": {"alertBudgetPerDay": 24},
+            "parameter_below_minimum:alertBudgetPerDay": {"thresholdPolicy": "train-alert-budget-v1", "alertBudgetPerDay": 0},
+            "parameter_above_maximum:alertBudgetPerDay": {"thresholdPolicy": "train-alert-budget-v1", "alertBudgetPerDay": 1441},
+            "parameter_type_mismatch:alertBudgetPerDay": {"thresholdPolicy": "train-alert-budget-v1", "alertBudgetPerDay": 2.5},
         }
         validator = jsonschema.Draft202012Validator(schema)
         for code, overrides in cases.items():
@@ -350,6 +358,44 @@ class ParameterValidationTests(unittest.TestCase):
             registry.validate_parameters(schema, {k: v for k, v in registry.IFOREST_DEFAULTS.items() if k != "random_state"})
         with self.assertRaisesRegex(registry.MethodParameterError, "parameters_not_object"):
             registry.iforest_parameters([1, 2])
+
+    def test_alert_budget_policy_fills_its_own_default_and_agrees_with_jsonschema(self):
+        schema = registry.IFOREST_PARAMETER_SCHEMA
+        validator = jsonschema.Draft202012Validator(schema)
+        budget = {"thresholdPolicy": "train-alert-budget-v1"}
+        self.assertEqual(registry.iforest_parameters(budget),
+                         {**registry.IFOREST_DEFAULTS, **budget, "alertBudgetPerDay": 24})
+        self.assertEqual(registry.iforest_parameters({**budget, "alertBudgetPerDay": 1440})["alertBudgetPerDay"], 1440)
+        # 기본(p99) 요청에는 예산 키가 생기지 않는다 — 요청 생략 시 지금과 같은 파라미터.
+        self.assertNotIn("alertBudgetPerDay", registry.iforest_parameters(None))
+        for accepted in ({**registry.IFOREST_DEFAULTS, **budget}, {**registry.IFOREST_DEFAULTS, **budget, "alertBudgetPerDay": 1},
+                         dict(registry.IFOREST_DEFAULTS)):
+            self.assertTrue(validator.is_valid(accepted), accepted)
+            registry.validate_parameters(schema, accepted)
+        self.assertEqual(registry.conditional_rules(schema), [("thresholdPolicy", "train-alert-budget-v1", "alertBudgetPerDay", 24)])
+        # 시계열 IF는 예산 키도 조건부 규칙도 없다.
+        trend = registry.TREND_IFOREST_PARAMETER_SCHEMA
+        self.assertNotIn("alertBudgetPerDay", trend["properties"])
+        self.assertNotIn("allOf", trend)
+        with self.assertRaisesRegex(registry.MethodParameterError, "unknown_parameter:alertBudgetPerDay"):
+            registry.trend_iforest_parameters({"alertBudgetPerDay": 24})
+
+    def test_conditional_rule_shape_is_strict(self):
+        rule = copy.deepcopy(registry.IFOREST_PARAMETER_SCHEMA["allOf"][0])
+        broken = [
+            {**rule, "then": {"properties": {"alertBudgetPerDay": {"default": 24, "minimum": 2}}}},
+            {**rule, "else": {"not": {"required": ["n_estimators"]}}},
+            {"if": rule["if"], "then": rule["then"]},
+            {**rule, "if": {"properties": {"thresholdPolicy": {"enum": ["train-alert-budget-v1"]}}, "required": ["thresholdPolicy"]}},
+        ]
+        for item in broken:
+            schema = {**registry.IFOREST_PARAMETER_SCHEMA, "allOf": [item]}
+            with self.assertRaisesRegex(registry.MethodParameterError, "unsupported_parameter_rule"):
+                registry.validate_parameters(schema, dict(registry.IFOREST_DEFAULTS))
+        catalog = copy.deepcopy(registry.build_catalog())  # 생성물은 레지스트리 스키마 객체를 그대로 담는다
+        catalog["methods"][0]["parameterSchema"]["allOf"][0]["then"]["properties"]["alertBudgetPerDay"]["default"] = 0
+        with self.assertRaisesRegex(registry.CatalogRuleError, "parameter_rule_invalid:ml:iforest"):
+            registry.validate_catalog(catalog)
 
     def test_resolve_training_method_error_codes_follow_contract(self):
         method, parameters = registry.resolve_training_method({})

@@ -23,7 +23,7 @@ export type ModelFrame = 'row' | 'trend';
 export type MlMethod = {
   methodId: string; kind: 'ml'; displayName: string; status: string; methodVersion: string; frame: ModelFrame; resultCode: string;
   executable: { process: boolean; window: boolean; trend: boolean }; executableReason?: { process?: string; window?: string; trend?: string };
-  parameterSchema: { additionalProperties?: boolean; required?: string[]; properties: Record<string, ParameterRule> };
+  parameterSchema: { additionalProperties?: boolean; required?: string[]; properties: Record<string, ParameterRule>; allOf?: unknown[] };
   defaults: Record<string, unknown> | null; inputRequirements: Record<string, unknown>;
 };
 type MethodCatalog = {
@@ -83,12 +83,47 @@ export const modelLabel = (modelKey: string): ModelLabel => {
 };
 
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+const plain = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const onlyKeys = (value: Record<string, unknown>, expected: string[]) =>
+  Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
+export type ConditionalRule = { key: string; value: unknown; dependent: string; defaultValue: unknown };
+/**
+ * `parameterSchema.allOf`의 조건부 키 규칙(worker `methods.registry.conditional_rules`와 같은 꼴 하나만):
+ * `{if: {properties: {K: {const: V}}, required: [K]}, then: {properties: {X: {default: D}}}, else: {not: {required: [X]}}}`.
+ * K가 V일 때만 X를 받고(없으면 워커가 D로 채움), 아니면 X를 보내면 안 된다. 다른 꼴이 있으면 null(검사 불가 → 거절).
+ */
+export function conditionalRules(schema: MlMethod['parameterSchema']): ConditionalRule[] | null {
+  const rules = schema.allOf ?? [];
+  if (!Array.isArray(rules)) return null;
+  const parsed: ConditionalRule[] = [];
+  for (const rule of rules) {
+    if (!plain(rule) || !onlyKeys(rule, ['if', 'then', 'else'])) return null;
+    const { if: condition, then, else: otherwise } = rule;
+    if (!plain(condition) || !onlyKeys(condition, ['properties', 'required']) || !plain(condition.properties)) return null;
+    const [key, ...restKeys] = Object.keys(condition.properties);
+    const expected = condition.properties[key];
+    if (key === undefined || restKeys.length || !plain(expected) || !onlyKeys(expected, ['const']) ||
+        !Array.isArray(condition.required) || condition.required.length !== 1 || condition.required[0] !== key) return null;
+    if (!plain(then) || !onlyKeys(then, ['properties']) || !plain(then.properties)) return null;
+    const [dependent, ...restDependents] = Object.keys(then.properties);
+    const annotation = then.properties[dependent];
+    if (dependent === undefined || restDependents.length || !plain(annotation) || !onlyKeys(annotation, ['default'])) return null;
+    if (!plain(otherwise) || !onlyKeys(otherwise, ['not']) || !plain(otherwise.not) || !onlyKeys(otherwise.not, ['required']) ||
+        !Array.isArray(otherwise.not.required) || otherwise.not.required.length !== 1 || otherwise.not.required[0] !== dependent) return null;
+    if (!Object.hasOwn(schema.properties, dependent) || (schema.required ?? []).includes(dependent)) return null;
+    parsed.push({ key, value: expected.const, dependent, defaultValue: annotation.default });
+  }
+  return parsed;
+}
 /** 요청의 `parameters`를 기본값 위에 얹어 `parameterSchema` 검사. worker `methods.registry.validate_parameters`와 같은 부분집합이다. */
 export function parametersValid(method: MlMethod, parameters: unknown): boolean {
   if (parameters === undefined || parameters === null) return true;
   if (typeof parameters !== 'object' || Array.isArray(parameters)) return false;
   const schema = method.parameterSchema;
+  const rules = conditionalRules(schema);
+  if (rules === null) return false;
   const merged: Record<string, unknown> = { ...(method.defaults ?? {}), ...(parameters as Record<string, unknown>) };
+  if (rules.some((rule) => merged[rule.key] !== rule.value && Object.hasOwn(merged, rule.dependent))) return false;
   if (schema.additionalProperties === false && Object.keys(merged).some((key) => !Object.hasOwn(schema.properties, key))) return false;
   if ((schema.required ?? []).some((key) => !Object.hasOwn(merged, key))) return false;
   return Object.entries(schema.properties).every(([key, rule]) => {

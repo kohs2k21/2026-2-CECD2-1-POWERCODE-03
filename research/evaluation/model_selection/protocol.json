@@ -1,5 +1,5 @@
 {
-  "version": "model-selection-protocol-v12",
+  "version": "model-selection-protocol-v13",
   "note": "No customer values here. Data paths and split dates are passed on the command line (--process, --transaction, --splits).",
   "splitsFileExample": {
     "note": "Fictitious dates; the real file lives outside Git and is passed with --splits. Plans: main (default) and later (sensitivity); the old plan with whole-system zero-traffic tuning days is not used",
@@ -685,6 +685,91 @@
         "shapeCheckByConstructionText": "shape by definition: the platform fills the interval with the target level from its first minute, so G7 confirms the realization; counted as a public-generator pass only with the abrupt-change check AB (user decision 2026-12-12, option (나))"
       },
       {
+        "generator": "deepalign",
+        "type": "path_rework",
+        "userType": "feature_mismatch",
+        "subType": "4-c",
+        "frame": "transaction",
+        "role": "main",
+        "judgedBy": "serverRules",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "original",
+        "modification": "structure_change",
+        "shapeCheckByConstruction": true,
+        "shapeCheckByConstructionText": "training transactions have at most 2 PROCESS rows and no step repeated in a transaction, so A B A B is always a structure training never had (G7 1 by construction): listed, never counted, also if GR passes some day",
+        "modificationParts": {
+          "generation": "original: DeepAlign apply_to_case with the published parameters (notebook 2. Dataset Generation); written from the definition (GPL-3.0 upstream, code not copied), draws equal to upstream (tests/test_deepalign.py)",
+          "case": "structure_change: a case = one transaction (TRANSACTION_ID), events = its PROCESS rows in START order, activity = PROCESS_ID, event attribute = CHANNEL_ID (the attribute the server protocol path reads)",
+          "chain": "structure_change: the new event order is written as DEPEND_PROCESS_ID (first event empty = NONE, every next event depends on the one before), the chain every 2-row training transaction has",
+          "placement": "structure_change: per event (10 minutes on one key) every transaction with a row of the key starting in the interval gets the anomaly with probability anomaly_p (upstream generate: uniform(0, 1) <= anomaly_p)",
+          "times": "structure_change: the copied block starts at the END of the event before it, gaps inside the block kept (upstream events have no times)"
+        },
+        "causeCard": "path_repeat",
+        "publicSource": "DeepAlign (tnolle/deepalign, GPL-3.0) deepalign/generation/anomaly.py at commit 6ecbd641fc825e67ad86afe1b4e28d14b2840512 ReworkAnomaly(max_distance=5, max_sequence_size=3)",
+        "note": "4-c: a transaction repeats its steps (A B -> A B A B on the 2-step transactions of this data: size 2, start 0, distance 0 are the only draws); the copies are new rows of the same transaction, so the step keys get more rows"
+      },
+      {
+        "generator": "deepalign",
+        "type": "path_insert",
+        "userType": "feature_mismatch",
+        "subType": "4-c",
+        "frame": "transaction",
+        "role": "aux",
+        "judgedBy": "serverRules",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "original",
+        "modification": "structure_change",
+        "shapeCheckByConstruction": true,
+        "shapeCheckByConstructionText": "the inserted events are named 'Random activity k' / 'Random channel j' by upstream: a step that never exists, so the structure is always new (G7 1 by construction). Counted as shape by definition (coordinator decision 2026-12-12, the user's (나) rule for 2-a / 2-b applied the same way to 4-c Insert) only with GR passing (not by construction: the Rework cells fail it) and the server rules firing on it (validity.G7.path_mismatch.countedByConstruction)",
+        "byConstructionCounted": "GR+serverRules",
+        "limit": "the inserted step is a name training never had (upstream 'Random activity'), an easier shape than a real routing error that goes to an existing other step",
+        "modificationParts": {
+          "generation": "original: DeepAlign apply_to_case with the published parameters (notebook 2. Dataset Generation); written from the definition (GPL-3.0 upstream, code not copied), draws equal to upstream (tests/test_deepalign.py)",
+          "case": "structure_change: a case = one transaction (TRANSACTION_ID), events = its PROCESS rows in START order, activity = PROCESS_ID, event attribute = CHANNEL_ID (the attribute the server protocol path reads)",
+          "chain": "structure_change: the new event order is written as DEPEND_PROCESS_ID (first event empty = NONE, every next event depends on the one before), the chain every 2-row training transaction has",
+          "placement": "structure_change: per event (10 minutes on one key) every transaction with a row of the key starting in the interval gets the anomaly with probability anomaly_p (upstream generate: uniform(0, 1) <= anomaly_p)",
+          "times": "structure_change: an inserted row ends at the START of the event after it with that event's elapsed (>= 1 ms); its other columns are the event after it's (upstream events have no times or adapter)"
+        },
+        "causeCard": "path_extra_hop",
+        "publicSource": "DeepAlign (tnolle/deepalign, GPL-3.0) deepalign/generation/anomaly.py at commit 6ecbd641fc825e67ad86afe1b4e28d14b2840512 InsertAnomaly(max_inserts=2)",
+        "note": "4-c: a random step put in front (on 2-step transactions upstream draws 1 insert at place 0: one new step before the first one); the inserted step is not a target key (no value model sees it)"
+      },
+      {
+        "generator": "deepalign",
+        "type": "path_attribute_channel",
+        "userType": "feature_mismatch",
+        "subType": "4-c",
+        "frame": "transaction",
+        "role": "aux",
+        "judgedBy": "serverRules",
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "original",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "original: DeepAlign apply_to_case with the published parameters (notebook 2. Dataset Generation); written from the definition (GPL-3.0 upstream, code not copied), draws equal to upstream (tests/test_deepalign.py)",
+          "case": "structure_change: a case = one transaction (TRANSACTION_ID), events = its PROCESS rows in START order, activity = PROCESS_ID, event attribute = CHANNEL_ID (the attribute the server protocol path reads)",
+          "chain": "structure_change: the new event order is written as DEPEND_PROCESS_ID (first event empty = NONE, every next event depends on the one before), the chain every 2-row training transaction has",
+          "placement": "structure_change: per event (10 minutes on one key) every transaction with a row of the key starting in the interval gets the anomaly with probability anomaly_p (upstream generate: uniform(0, 1) <= anomaly_p)",
+          "attribute": "parameters_only: the attribute set = [CHANNEL_ID] with the training channel values (sorted), p None (uniform, the attribute generator's default); max_attributes 2 meets one attribute"
+        },
+        "causeCard": "path_wrong_channel",
+        "publicSource": "DeepAlign (tnolle/deepalign, GPL-3.0) deepalign/generation/anomaly.py at commit 6ecbd641fc825e67ad86afe1b4e28d14b2840512 AttributeAnomaly(max_events=3, max_attributes=2)",
+        "note": "4-c: 1..2 events of the transaction take a channel drawn from the channel values; the draw may give the old channel (upstream labels the case anomalous all the same): G7 counts applied transactions",
+        "upstreamPaths": "upstream AttributeAnomaly has two methods: apply_to_case draws random_value() from all values (the old value may come back), apply_to_path (anomaly.py 371-415, the path EventLogGenerator.generate uses for the paper data, event_log_generator.py 272) draws from the values that do NOT usually follow the activity in the likelihood graph, so the value always changes. apply_to_case is used: it works on given cases (the transactions of the log), apply_to_path needs the generator's likelihood-graph walk. On this data (one channel per step, 2 channel values) apply_to_path would always change the channel, a structure training never had, so G7 would be 1 by construction. Expected G7 with apply_to_case: 1 event changed half the time, 2 events kept both 1/4 of the time -> unchanged 3/8, realized 1 - 3/8 = 0.625 (the observed 0.60-0.67 is this draw probability, not a tuned outcome)"
+      },
+      {
         "generator": "gutentag",
         "type": "sharp_drop_platform",
         "userType": "zero_drop",
@@ -1160,9 +1245,60 @@
         "duration": "10 minutes",
         "size": "the key's training S-row elapsed p7.5 / p5 / p2",
         "causeFit": "weak"
+      },
+      "path_repeat": {
+        "userType": "feature_mismatch",
+        "fault": "routing error (source report 3.3 cause column), read as a message routed back through the same steps; our reading",
+        "value": "the step chain of the transactions of one key (10-minute interval)",
+        "direction": "structure: the steps repeat",
+        "duration": "10 minutes",
+        "size": "anomaly_p 0.1 / 0.3 / 0.5 of the key's transactions",
+        "causeFit": "weak"
+      },
+      "path_extra_hop": {
+        "userType": "feature_mismatch",
+        "fault": "routing error (source report 3.3 cause column), read as a message routed through a step it should not pass",
+        "value": "the step chain of the transactions of one key (10-minute interval)",
+        "direction": "structure: unknown steps before the first step",
+        "duration": "10 minutes",
+        "size": "anomaly_p 0.1 / 0.3 / 0.5 of the key's transactions",
+        "causeFit": "ok"
+      },
+      "path_wrong_channel": {
+        "userType": "feature_mismatch",
+        "fault": "routing error (source report 3.3 cause column), read as a step sent over the wrong channel",
+        "value": "CHANNEL_ID of the steps of the transactions of one key (10-minute interval)",
+        "direction": "structure: a step's channel changes",
+        "duration": "10 minutes",
+        "size": "anomaly_p 0.1 / 0.3 / 0.5 of the key's transactions",
+        "causeFit": "ok"
       }
     },
     "zeroElapsedRows": "never created: a realized elapsed below 1 ms is an impossible value (0 ms rows are a shape this round does not build)",
+    "deepalign": {
+      "source": "GitHub tnolle/deepalign (DeepAlign, Nolle et al.; the BINet anomaly set)",
+      "commit": "6ecbd641fc825e67ad86afe1b4e28d14b2840512",
+      "license": "GPL-3.0: no upstream code in this repository; generators/deepalign.py is written from the definitions and the published parameters",
+      "files": {
+        "deepalign/generation/anomaly.py": "22525 bytes, sha256 224c072f6f1e4925056ce1cf2aebbee32d228d4e1dbbcddf459db81e498b088a",
+        "deepalign/generation/attribute_generator.py": "4171 bytes, sha256 304aeb340913076ef9925453fefae2d0eacb57043d65e944d966d244f2f0b651",
+        "LICENSE": "35147 bytes, sha256 8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+        "deepalign/generation/event_log_generator.py": "13202 bytes, sha256 6c0429259a171be4ab87aeece94c158fb0e31ee1411b4f6512abd6f35179bc89",
+        "deepalign/enums.py": "4960 bytes, sha256 e2bb995a1a3e27a806cf442045aee965aaffa8a68c0cd4e08e44c3d540625fd0",
+        "deepalign/processmining/case.py": "3294 bytes, sha256 2c4d089fcd38222e427fa4e04b369d50ab07aaa7175519c555b4e0b628c33704",
+        "deepalign/processmining/event.py": "1897 bytes, sha256 6a18c95a2dafa943666e77d38f24fb5fe59fcbe810ae05827552c8e6fe2b4913",
+        "notebooks/2. Dataset Generation.ipynb": "3521 bytes, sha256 f7bcee8d11a8b4a1ff7808b52ea53e85c1a1994381fc60d33a57e70de0a83ac1"
+      },
+      "kept": "outside Git (local download)",
+      "parameters": "notebooks/2. Dataset Generation.ipynb: ReworkAnomaly(max_distance=5, max_sequence_size=3), InsertAnomaly(max_inserts=2), AttributeAnomaly(max_events=3, max_attributes=2), anomaly_p = np.arange(0.1, 1.0, 0.1)",
+      "anomalyP": {
+        "hard": 0.1,
+        "medium": 0.3,
+        "easy": 0.5
+      },
+      "notApplicable": "SkipSequence, Early, Late, Replace, SkipAndInsert (need >= 3 events) and Skip (>= 5) leave a 2-event case unchanged by their own guard; every transaction of this data has 2 PROCESS rows except a few with 1, so they are not built",
+      "equivalence": "tests/test_deepalign.py test_deepalign_definitions_equal_upstream (DEEPALIGN_UPSTREAM_DIR: the downloaded files run in memory)"
+    },
     "gutentag": {
       "package": "timeeval-gutentag",
       "version": "1.5.0",
@@ -1437,7 +1573,7 @@
           "name": "path mismatch",
           "definition": "values normal, the transaction takes an unusual step path",
           "cause": "routing error",
-          "shapeCheck": "not built yet (planned: server relation rules via protocol_effect judge functions, kept apart from value cells)"
+          "shapeCheck": "G7 path_mismatch + GR (4-c part); judged by the server relation rules (protocol_effect: precedes, required_step, protocol path), kept apart from the value cells (injection.server_rule_entry: built only by the validity bundle, never scored by the value models, never claimed); report serverRuleDetection = share of changed transactions on which a server relation rule newly fires (detectedShare) and share the server holds as not_ready (heldShare: protocol route not built), next to the same shares on a clean sample; counted shape-by-definition cell (G7 1 by construction): Insert, with GR and the server rules (validity.G7.path_mismatch.countedByConstruction); Rework is by construction too but not counted"
         }
       }
     },
@@ -1628,6 +1764,21 @@
         "endMinutes": 6,
         "decided": "user decision 2026-12-12"
       },
+      "path_mismatch": {
+        "text": "4-c path mismatch (deepalign cells, judged by the server relation rules): per event, realized share = changed transactions whose step structure is unusual / transactions the generator was applied to (no-op draws included: upstream labels every applied case anomalous). Unusual = the transaction's signature (sorted step | predecessor | channel) was never seen in the TRAINING rows (every observed signature, no top-K cut), or a step present in at least requiredStepShare of its interface's training transactions is missing (protocol_effect.training_paths / path_unusual, independent of the server rule mining). Pass: median share >= minMedianShare and share of events with share >= atLeast >= minShareAtLeast (the numbers of the Spike G7 lower side: 0.75, 0.5, 0.9; the share cannot exceed 1). Reported beside it: the share over changed transactions only, novel / missing shares, and the same check on a clean sample (baselineSample transactions, the false-positive floor)",
+        "minMedianShare": 0.75,
+        "atLeast": 0.5,
+        "minShareAtLeast": 0.9,
+        "requiredStepShare": 0.99,
+        "baselineSample": 2000,
+        "decided": "builder proposal (coordinator direction 2026-12-12: G7 = the changed transaction's path is new to training or misses a required step, constant numbers)",
+        "countedByConstruction": {
+          "minDetectedShare": 0.9,
+          "maxCleanRuleShare": 0.01,
+          "text": "a 4-c cell whose G7 is 1 by construction counts (byConstructionCounted GR+serverRules) only when, at every judged point, GR passes and the server relation rules (precedes, required_step, protocol path; not the not_ready hold) newly fire on >= 0.9 of its changed transactions while they fire on <= 0.01 of the clean sample (serverRuleDetection.detectedShare, cleanBaseline.anyRuleFiredShare). 0.9 = the share used by G7 minShareAtLeast and GR; 0.01 = the clean floor must be far below it so that firing shows the injected path, not everyday noise",
+          "decided": "coordinator decision 2026-12-12 (constants), numbers builder proposal"
+        }
+      },
       "appliesTo": "window cells of the type (main / fallback / candidate / GutenTAG cross); row cells and the causal FM window cells: not applicable"
     },
     "FM": {
@@ -1697,6 +1848,10 @@
       "minInRangeShare": 0.9,
       "minValuesPerKey": 30,
       "decided": "user decision 2026-12-12 (check approved; the numbers are the builder's proposal, see normalInRangeShare)",
+      "pathSubTypes": [
+        "4-c"
+      ],
+      "pathText": "4-c part (builder proposal, coordinator direction 2026-12-12: values must stay normal so 4-c is a path problem alone): blocking with the same numbers. Judged: every active minute of every TARGET key the event's changed transactions touch (the interval and every minute a changed or added row starts or ends in, injection.path_value_bins), each GR window channel against the key's training [p1, p99] of active minutes; a key without a range counts as outside. Keys outside the target set (an inserted step) are not seen by the value models: counted apart, not judged. Reported beside it: the share of the same minutes before the injection",
       "text": "GR, blocking for sub-types 4-a and 4-b: every value the generator changed lies inside the event key's usual range = the training segment's [p1, p99] of that value (window: the targeted channel per active minute; row: elapsed of the injected rows vs the key's S rows). Pass = share inside >= minInRangeShare. Applies to EVERY cell of sub-type 4-a / 4-b, whatever its role (e.g. adbench/adbench_local, the 4-b aux cell). Landing minutes (coordinator review 2, same rule for every 4-a / 4-b cell): in the window frame the judged values also include completions and elapsed p95 at every minute outside the event interval where the event's changed rows END (delayed completions land at end_bin + 1; injection.landing_bins), judged APART from the interval values (coordinator review 3): the interval share and the landing share must each be >= minInRangeShare (landing.pass; the same number used more strictly); inRangeShare / values are the interval values only; a window cache without the landing record fails GR (reason landing_minutes_not_recorded). In the row frame the unit is the changed row, judged wherever it ends, so there is no separate landing minute. Report only: windowMinutesNoValueShare (not a pass condition). A value of a key with fewer than minValuesPerKey training values has no range and counts as OUTSIDE (blocking side; valuesNoKeyRangeCountedOutside, keysNotJudged); a window minute with no value (NaN: no row) is left out and counted (windowMinutesNoValue); nothing to judge = fail. Recorded beside it: normalInRangeShare = the same share for the placing segment's clean values of the same keys (the evidence for the 0.9: a p1..p99 range holds about 98% of training values by construction)"
     },
     "protocolSideEffect": {

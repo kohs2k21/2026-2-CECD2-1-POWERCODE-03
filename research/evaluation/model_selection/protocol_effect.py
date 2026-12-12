@@ -45,6 +45,7 @@ from trainer.relation_candidates import candidate_status  # noqa: E402
 SEED = 7
 SEVERITY = "warning"
 SERVER_KINDS = ("precedes", "requiredStep", "protocolPath", "protocolRouteNotBuilt")
+RULE_KINDS = ("precedes", "requiredStep", "protocolPath")  # a rule fires (protocolRouteNotBuilt is a hold, not_ready)
 TIME_KINDS = ("startBeforePredecessorEnd", "endBeforePredecessorEnd", "startOrderSwapped")
 KINDS = SERVER_KINDS + TIME_KINDS
 SOURCES = ("changed", "removed", "clone")
@@ -254,11 +255,16 @@ def units_of(changed: pd.DataFrame, removed: pd.DataFrame, clean: pd.DataFrame) 
     batch; `clean`: the segment's rows in `tx_rows` format indexed by uid."""
     parts = []
     if len(changed):
-        clone = changed["clone_of"].notna().to_numpy() if "clone_of" in changed else np.zeros(len(changed), bool)
-        moved = changed[~clone]
+        path = _path_added(changed)
+        clone = (changed["clone_of"].notna().to_numpy() if "clone_of" in changed else np.zeros(len(changed), bool)) & ~path
+        moved = changed[~clone & ~path]
         if len(moved):
             tx = clean["tx"].reindex(moved["uid"].to_numpy()).to_numpy()
             parts.append(pd.DataFrame({"batch": moved["batch"].to_numpy(), "tx": tx, "source": "changed"}))
+        added = changed[path]
+        if len(added):  # a 4-c row added inside its own transaction: the transaction is changed, not a new one
+            parts.append(pd.DataFrame({"batch": added["batch"].to_numpy(),
+                                       "tx": added["transactionId"].astype("object").to_numpy(), "source": "changed"}))
         clones = changed[clone]
         if len(clones):
             parts.append(pd.DataFrame({"batch": clones["batch"].to_numpy(), "tx": clones["transactionId"].astype("object").to_numpy(),
@@ -276,6 +282,42 @@ def units_of(changed: pd.DataFrame, removed: pd.DataFrame, clean: pd.DataFrame) 
         .drop(columns="_o").reset_index(drop=True)
 
 
+PATH_ORIGIN = "path"  # injection.PATH_ORIGIN: a row a 4-c path anomaly added to its transaction
+
+
+def _path_added(changed: pd.DataFrame) -> np.ndarray:
+    return (changed["origin"].astype("object") == PATH_ORIGIN).to_numpy() if "origin" in changed \
+        else np.zeros(len(changed), bool)
+
+
+def after_rows(before: pd.DataFrame, mine: pd.DataFrame, tx, gone: set) -> pd.DataFrame:
+    """One transaction after a batch (`tx_rows` format): its clean rows (`before`) without the removed ones, the changed
+    rows' times (and, for 4-c path cells, CHANNEL_ID and DEPEND_PROCESS_ID) put in, and the rows a 4-c anomaly added to
+    it appended. `mine`: the batch's changed rows."""
+    after = before[~before["uid"].isin(gone).to_numpy()].copy()
+    if not len(mine):
+        return after
+    path = _path_added(mine)
+    clone = mine["clone_of"].notna().to_numpy() if "clone_of" in mine else np.zeros(len(mine), bool)
+    moved = mine[mine["uid"].isin(after["uid"]).to_numpy() & ~clone & ~path]
+    if len(moved):
+        new = moved.set_index("uid")
+        position = after["uid"].to_numpy()
+        hit = np.isin(position, new.index.to_numpy())
+        after.loc[hit, "start"] = pd.to_datetime(new.loc[position[hit], "startTime"]).to_numpy()
+        after.loc[hit, "end"] = pd.to_datetime(new.loc[position[hit], "endTime"]).to_numpy()
+        if "channelId" in new:
+            after.loc[hit, "channel"] = new.loc[position[hit], "channelId"].astype("object").to_numpy()
+        if "dependProcessId" in new:
+            after.loc[hit, "dep"] = [_text(v) or "NONE" for v in new.loc[position[hit], "dependProcessId"]]
+    added = mine[path & (mine["transactionId"].astype("object").to_numpy() == tx)]
+    if len(added):
+        table = tx_rows(added)
+        table.index = table["uid"].to_numpy()
+        after = pd.concat([after, table])
+    return after
+
+
 def cell_effect(changed: pd.DataFrame, removed: pd.DataFrame, clean: pd.DataFrame, tx_index: Mapping,
                 rules: Rules, *, max_units: int, seed: int = SEED) -> dict:
     """The `protocolSideEffect` block of one cell. `tx_index`: tx -> clean uids of that transaction."""
@@ -285,7 +327,8 @@ def cell_effect(changed: pd.DataFrame, removed: pd.DataFrame, clean: pd.DataFram
     if touched > max_units:
         units = units.iloc[np.sort(np.random.default_rng(seed).choice(touched, max_units, replace=False))]
     counts = {source: {"units": 0, "before": dict.fromkeys(KINDS, 0), "after": dict.fromkeys(KINDS, 0),
-                       "new": dict.fromkeys(KINDS, 0), "unitsWithNew": 0, "unitsWithNewServer": 0} for source in SOURCES}
+                       "new": dict.fromkeys(KINDS, 0), "unitsWithNew": 0, "unitsWithNewServer": 0,
+                       "unitsWithNewRule": 0} for source in SOURCES}
     changed_by_batch = {b: g for b, g in changed.groupby("batch")} if len(changed) else {}
     removed_by_batch = {b: set(g["uid"].tolist()) for b, g in removed.groupby("batch")} if len(removed) else {}
     truncated_units = 0
@@ -301,23 +344,14 @@ def cell_effect(changed: pd.DataFrame, removed: pd.DataFrame, clean: pd.DataFram
             before_flags = dict.fromkeys(KINDS, False)  # the transaction did not exist before
         else:
             before = clean.loc[tx_index.get(unit.tx, [])]
-            gone = removed_by_batch.get(unit.batch, set())
-            after = before[~before["uid"].isin(gone).to_numpy()].copy()
-            moved = mine[mine["uid"].isin(after["uid"]).to_numpy() & mine["clone_of"].isna().to_numpy()] \
-                if len(mine) else mine
-            if len(moved):
-                new_times = moved.set_index("uid")
-                position = after["uid"].to_numpy()
-                hit = np.isin(position, new_times.index.to_numpy())
-                after.loc[hit, "start"] = pd.to_datetime(new_times.loc[position[hit], "startTime"]).to_numpy()
-                after.loc[hit, "end"] = pd.to_datetime(new_times.loc[position[hit], "endTime"]).to_numpy()
+            after = after_rows(before, mine, unit.tx, removed_by_batch.get(unit.batch, set()))
             interface = rules.interface_of.get(unit.tx)
             before_flags = judge(before, interface, rules)
         after_flags = judge(after, interface, rules)
         slot = counts[unit.source]
         slot["units"] += 1
         truncated_units += int(len(after) > PROCESS_LIMIT or (unit.source != "clone" and len(before) > PROCESS_LIMIT))
-        new_any = new_server = False
+        new_any = new_server = new_rule = False
         for kind in KINDS:
             slot["before"][kind] += int(before_flags[kind])
             slot["after"][kind] += int(after_flags[kind])
@@ -325,8 +359,10 @@ def cell_effect(changed: pd.DataFrame, removed: pd.DataFrame, clean: pd.DataFram
             slot["new"][kind] += int(new)
             new_any |= new
             new_server |= new and kind in SERVER_KINDS
+            new_rule |= new and kind in RULE_KINDS
         slot["unitsWithNew"] += int(new_any)
         slot["unitsWithNewServer"] += int(new_server)
+        slot["unitsWithNewRule"] += int(new_rule)
     judged = sum(slot["units"] for slot in counts.values())
     with_new = sum(slot["unitsWithNew"] for slot in counts.values())
     with_new_server = sum(slot["unitsWithNewServer"] for slot in counts.values())
@@ -370,3 +406,94 @@ def segment_clean(rows: pd.DataFrame) -> pd.DataFrame:
     table = tx_rows(rows)
     table.index = table["uid"].to_numpy()
     return table
+
+
+# ---------------------------------------------------------------- 4-c path mismatch: shape check inputs and baseline
+
+REQUIRED_STEP_SHARE = 0.99  # protocol validity.G7.path_mismatch.requiredStepShare
+
+
+def training_paths(train: pd.DataFrame, interface_of: Mapping | None = None,
+                   required_share: float = REQUIRED_STEP_SHARE) -> dict:
+    """Every step structure seen in the TRAINING rows (`tx_rows` format): the set of transaction signatures (sorted
+    'step|predecessor|channel', every observed one, rare ones included, no top-K cut) and, with the interfaces, per
+    interface the steps present in at least `required_share` of its training transactions. Independent of the server
+    rule mining (`mine_rules`): no Trainer threshold, no stored-path limit."""
+    t = train[train["tx"].notna().to_numpy() & train["pid"].notna().to_numpy()]
+    signatures = set(_signatures(t).tolist())
+    required: dict = {}
+    if interface_of:
+        iface = t["tx"].map(dict(interface_of))
+        t = t.assign(iface=iface.to_numpy())
+        t = t[t["iface"].notna().to_numpy()]
+        per_iface = t.groupby("iface")["tx"].nunique()
+        steps = t.groupby(["iface", "pid"])["tx"].nunique()
+        for (interface, pid), count in steps.items():
+            if count >= required_share * per_iface[interface]:
+                required.setdefault(interface, set()).add(pid)
+    return {"signatures": signatures, "required": required, "requiredShare": float(required_share),
+            "trainSignatures": int(len(signatures)), "interfacesWithRequired": int(len(required))}
+
+
+def path_unusual(after: pd.DataFrame, interface: str | None, paths: Mapping) -> dict:
+    """Is one transaction's step structure unusual? `novel` = its signature was never seen in training; `missing` =
+    a step required for its interface (training share >= requiredShare) is absent (None without the interface)."""
+    if not len(after):
+        return {"unusual": False, "novel": False, "missing": None}
+    signature = _signatures(after.assign(tx="x")).iloc[0]
+    novel = signature not in paths["signatures"]
+    missing = None
+    if interface is not None and interface in paths["required"]:
+        missing = bool(paths["required"][interface] - set(after["pid"].astype(str)))
+    return {"unusual": bool(novel or missing), "novel": bool(novel), "missing": missing}
+
+
+def path_shape(changed: pd.DataFrame, removed: pd.DataFrame, clean: pd.DataFrame, tx_index: Mapping, paths: Mapping,
+               interface_of: Mapping | None = None) -> pd.DataFrame:
+    """Per changed transaction of a 4-c cell (batch, event, tx): the shape check (`path_unusual`) on its rows after the
+    batch (`after_rows`). Every changed transaction is judged (no sample)."""
+    columns = ["batch", "event_id", "tx", "unusual", "novel", "missing"]
+    units = units_of(changed, removed, clean)
+    if not len(units):
+        return pd.DataFrame(columns=columns)
+    interface_of = dict(interface_of or {})
+    by_batch = {b: g for b, g in changed.groupby("batch")} if len(changed) else {}
+    gone_by_batch = {b: set(g["uid"].tolist()) for b, g in removed.groupby("batch")} if len(removed) else {}
+    out = []
+    for unit in units.itertuples(index=False):
+        mine = by_batch.get(unit.batch, changed.iloc[0:0])
+        of_tx = mine[(mine["transactionId"].astype("object").to_numpy() == unit.tx)] if "transactionId" in mine else mine
+        event = of_tx["event_id"].dropna().iloc[0] if len(of_tx) and of_tx["event_id"].notna().any() else None
+        before = clean.loc[tx_index.get(unit.tx, [])]
+        after = after_rows(before, mine, unit.tx, gone_by_batch.get(unit.batch, set()))
+        out.append({"batch": unit.batch, "event_id": event, "tx": unit.tx,
+                    **path_unusual(after, interface_of.get(unit.tx), paths)})
+    return pd.DataFrame(out, columns=columns)
+
+
+def clean_baseline(clean: pd.DataFrame, tx_index: Mapping, rules: Rules, paths: Mapping | None = None, *,
+                   sample: int = 2000, seed: int = SEED) -> dict:
+    """False-positive floor on the segment's CLEAN transactions (no injection): a seeded sample of `sample`
+    transactions judged by the same server rules (`judge`) and, with `paths`, the 4-c shape check."""
+    txs = list(tx_index)
+    if not txs:
+        return {"sampled": 0}
+    pick = np.sort(np.random.default_rng(seed).choice(len(txs), min(sample, len(txs)), replace=False))
+    counts = dict.fromkeys(KINDS, 0)
+    any_server = any_rule = unusual = 0
+    for i in pick:
+        tx = txs[i]
+        table = clean.loc[tx_index[tx]]
+        interface = rules.interface_of.get(tx)
+        flags = judge(table, interface, rules)
+        for kind, value in flags.items():
+            counts[kind] += int(value)
+        any_server += int(any(flags[k] for k in SERVER_KINDS))
+        any_rule += int(any(flags[k] for k in RULE_KINDS))
+        if paths is not None:
+            unusual += int(path_unusual(table, interface, paths)["unusual"])
+    n = int(len(pick))
+    return {"sampled": n, "transactions": int(len(txs)), "seed": int(seed), "byKind": counts,
+            "anyServerViolation": any_server, "anyServerViolationShare": any_server / n,
+            "anyRuleFired": any_rule, "anyRuleFiredShare": any_rule / n,
+            **({"shapeUnusual": unusual, "shapeUnusualShare": unusual / n} if paths is not None else {})}

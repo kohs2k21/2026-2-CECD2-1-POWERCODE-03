@@ -1357,6 +1357,117 @@ def fm_pass(share: float | None, rho_injected: float, rho_normal: float, rules: 
 
 # ---------------------------------------------------------------- statuses and the run
 
+# ---------------------------------------------------------------- 4-c path mismatch (server relation rules)
+
+PATH_SUBTYPES = ("4-c",)
+
+
+def check_g7_path(data: CellData, rule: Mapping, shape: pd.DataFrame | None) -> dict:
+    """G7 of sub-type 4-c (protocol validity.G7.path_mismatch): per event, realized share = changed transactions whose
+    step structure is unusual (`protocol_effect.path_unusual`: signature never seen in training, or a step required
+    for its interface missing) / transactions the generator was APPLIED to (events column tx_applied; upstream labels
+    every applied case anomalous, also when Attribute drew the old value). Pass: median share >= minMedianShare and
+    the share of events with share >= atLeast >= minShareAtLeast. Reported beside it: the same share over the changed
+    transactions only."""
+    if shape is None:
+        return {"applies": True, "pass": False, "reason": "no_shape_inputs"}
+    if not len(data.events):
+        return {"applies": True, "pass": False, "reason": "no_events"}
+    unusual = shape.groupby("event_id")["unusual"].sum() if len(shape) else pd.Series(dtype="float64")
+    judged = shape.groupby("event_id").size() if len(shape) else pd.Series(dtype="float64")
+    table = data.events.drop_duplicates("event_id").set_index("event_id")
+    applied = table["tx_applied"].astype("float64")
+    changed = table["tx_changed"].astype("float64")
+    got = unusual.reindex(applied.index).fillna(0).astype("float64")
+    share = (got / applied.where(applied > 0)).to_numpy(dtype="float64")
+    of_changed = (got / changed.where(changed > 0)).to_numpy(dtype="float64")
+    finite = share[np.isfinite(share)]
+    median = float(np.median(finite)) if len(finite) else None
+    at_least = float(np.mean(finite >= rule["atLeast"])) if len(finite) else None
+    passed = (median is not None and median >= rule["minMedianShare"] and at_least is not None
+              and at_least >= rule["minShareAtLeast"])
+    missing = shape["missing"].dropna() if len(shape) else pd.Series(dtype=bool)
+    return {"applies": True, "pass": bool(passed), "events": int(len(finite)), "medianShare": median,
+            "shareOfEventsAtLeast": at_least, "atLeast": rule["atLeast"], "minMedianShare": rule["minMedianShare"],
+            "minShareAtLeast": rule["minShareAtLeast"],
+            "txApplied": int(applied.sum()), "txChanged": int(changed.sum()), "txJudged": int(judged.sum()),
+            "txUnusual": int(got.sum()),
+            "medianShareOfChanged": float(np.median(of_changed[np.isfinite(of_changed)]))
+            if np.isfinite(of_changed).any() else None,
+            "novelShare": float(shape["novel"].mean()) if len(shape) else None,
+            "missingRequiredStepShare": float(missing.astype(bool).mean()) if len(missing) else None,
+            "unit": "transactions per event; denominator = applied (no-op draws included)"}
+
+
+def check_range_path(data: CellData, base: dataset.Base, rules: Mapping, segment: str) -> dict:
+    """GR of sub-type 4-c (protocol validity.GR, 4-c part): the values the value models see stay inside the usual
+    range. Judged: every active minute (realized arrivals or completions > 0) of every TARGET key the event's changed
+    transactions touch, over the event interval and every minute a changed or added row starts or ends in
+    (`injection.path_value_bins`), each channel of GR window channels against the key's training [p1, p99] of active
+    minutes. A key with too few training values counts as outside (as GR). Keys outside the target set (an inserted step
+    that never existed) are not scored by the value models: counted apart (`nonTargetValues`), not judged. Reported
+    beside it: the same share for the same minutes before the injection (`cleanInRangeShare`)."""
+    _refuse_eval(segment, "GR")
+    bins = data.bins
+    if not len(bins) or "target_key" not in bins:
+        return {"applies": True, "pass": False, "reason": "no_event_bins"}
+    low_q, high_q, min_values = rules["lowQuantile"], rules["highQuantile"], int(rules["minValuesPerKey"])
+    train = base.bins["train"]
+    train = train[(train["arrivals"] > 0) | (train["completions"] > 0)]
+    target = bins[bins["target_key"].astype(bool).to_numpy()]
+    active = target[(target["arrivals"] > 0).to_numpy() | (target["completions"] > 0).to_numpy()]
+    active_before = target[(target["arrivals_before"] > 0).to_numpy() | (target["completions_before"] > 0).to_numpy()]
+    inside = total = clean_inside = clean_total = no_range = 0
+    by_column = {}
+    for channel in WINDOW_RANGE_CHANNELS:
+        if channel not in bins:
+            continue
+        ranges = _key_ranges(train, channel, low_q, high_q, min_values)
+
+        def judge(frame: pd.DataFrame, column: str) -> tuple[int, int, int]:
+            values = frame[column].to_numpy(dtype="float64")
+            lows = np.array([ranges.get(k, (np.nan, np.nan))[0] for k in zip(frame["adapter"], frame["process"])])
+            highs = np.array([ranges.get(k, (np.nan, np.nan))[1] for k in zip(frame["adapter"], frame["process"])])
+            has = np.isfinite(values)
+            ok = has & np.isfinite(lows) & (values >= lows) & (values <= highs)
+            return int(ok.sum()), int(has.sum()), int((has & ~np.isfinite(lows)).sum())
+
+        got_in, got_n, got_none = judge(active, channel)
+        before_in, before_n, _ = judge(active_before, f"{channel}_before")
+        inside += got_in; total += got_n; no_range += got_none
+        clean_inside += before_in; clean_total += before_n
+        by_column[channel] = {"inRangeShare": got_in / got_n if got_n else None, "values": got_n,
+                              "valuesNoKeyRange": got_none,
+                              "cleanInRangeShare": before_in / before_n if before_n else None}
+    share = inside / total if total else None
+    other = bins[~bins["target_key"].astype(bool).to_numpy()]
+    return {"applies": True, "pass": bool(share is not None and share >= rules["minInRangeShare"]),
+            "inRangeShare": share, "values": int(total), "valuesNoKeyRangeCountedOutside": int(no_range),
+            "minInRangeShare": rules["minInRangeShare"], "byColumn": by_column,
+            "cleanInRangeShare": clean_inside / clean_total if clean_total else None,
+            "nonTargetValues": int(((other["arrivals"] > 0) | (other["completions"] > 0)).sum()) if len(other) else 0,
+            "nonTargetKeys": int(other[["adapter", "process"]].drop_duplicates().shape[0]) if len(other) else 0,
+            "unit": "active minutes x channels of the touched target keys"}
+
+
+def server_rule_detection(effect: Mapping | None, baseline: Mapping | None) -> dict:
+    """4-c report (never blocking): share of the changed transactions on which a server relation rule FIRES anew
+    (precedes, required_step or protocol path unmatched: protocolSideEffect bySource.changed.unitsWithNewRule / units),
+    apart from the share the server HOLDS (protocol route not built: not_ready, no anomaly raised), per kind, next to the
+    clean floor (same rules on a clean sample)."""
+    if not effect:
+        return {"measured": False, "reason": "no protocol side effect (run without --transactions?)"}
+    changed = effect["bySource"]["changed"]
+    judged = changed["units"]
+    return {"measured": True, "txJudged": int(judged), "sampled": bool(effect.get("sampled")),
+            "detectedShare": (changed.get("unitsWithNewRule", 0) / judged) if judged else None,
+            "heldShare": (changed["new"].get("protocolRouteNotBuilt", 0) / judged) if judged else None,
+            "detectedOrHeldShare": (changed["unitsWithNewServer"] / judged) if judged else None,
+            "byKind": {k: (changed["new"][k] / judged if judged else None) for k in changed["new"]},
+            "afterByKind": {k: (changed["after"][k] / judged if judged else None) for k in changed["after"]},
+            "cleanBaseline": dict(baseline) if baseline else None}
+
+
 def decide_status(role: str | None, checks: Mapping, blocking: Sequence[str]) -> tuple[str, list[str]]:
     """Cell status from its role and the blocking checks (pass False = failed; None = not applicable)."""
     failed = [name for name in blocking if checks.get(name, {}).get("pass") is False]
@@ -1409,10 +1520,42 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
         clean = protocol_effect.segment_clean(base.segment_rows(segment))
         tx_index = protocol_effect.transaction_index(clean)
         log(f"[validity] protocol side effect rules {effect_rules.info} ({time.perf_counter() - started:.1f}s)")
+    path_cells = [cid for cid, item in data.items() if injection.server_rule_entry(item.entry)]
+    path_inputs = None
+    if path_cells and base is not None:  # 4-c: shape check inputs (training structures) and the clean floor
+        from . import protocol_effect
+
+        started = time.perf_counter()
+        paths = protocol_effect.training_paths(protocol_effect.tx_rows(base.segment_rows("train")), interfaces)
+        clean_path = clean if side_on else protocol_effect.segment_clean(base.segment_rows(segment))
+        index_path = tx_index if side_on else protocol_effect.transaction_index(clean_path)
+        baseline = protocol_effect.clean_baseline(clean_path, index_path, effect_rules, paths,
+                                                  sample=int(rules["G7"]["path_mismatch"]["baselineSample"])) \
+            if side_on else None
+        path_inputs = {"paths": paths, "clean": clean_path, "txIndex": index_path, "baseline": baseline}
+        log(f"[validity] 4-c path inputs: {paths['trainSignatures']} training signatures, baseline "
+            f"{None if baseline is None else baseline.get('anyServerViolationShare')} "
+            f"({time.perf_counter() - started:.1f}s)")
     for cell_id, item in data.items():
+        path_cell = injection.server_rule_entry(item.entry)
+        shape = None
+        if path_cell and path_inputs is not None:
+            removed_frame = pd.DataFrame({"uid": item.removed, "batch": item.removed_batch}) if len(item.removed) \
+                else pd.DataFrame(columns=["uid", "batch"])
+            shape = protocol_effect.path_shape(item.rows_changed, removed_frame, path_inputs["clean"],
+                                               path_inputs["txIndex"], path_inputs["paths"], interfaces)
         checks = {"G1": check_g1(item.entry, cards, rules["G1"]), "G2": check_g2(item, base, segment, rules["G2"]),
-                  "G3": check_g3(item, rules["G3"]), "G7": check_g7(item, rules["G7"], midnight)}
-        if tune:
+                  "G3": check_g3(item, rules["G3"]),
+                  "G7": (check_g7_path(item, rules["G7"]["path_mismatch"], shape) if path_cell
+                         else check_g7(item, rules["G7"], midnight))}
+        if tune and path_cell:
+            # 4-c (judged by the server relation rules, kept apart from the value cells): no value-model preview,
+            # no strength curve over a value, no customer path case; values-normal check = GR (4-c part)
+            for name in ("G4", "G5"):
+                checks[name] = {"applies": False, "pass": None, "reason": "server_rule_cell"}
+            checks["G6"] = {"applies": False, "observation": False, "reason": "no customer path case"}
+            checks["GR"] = check_range_path(item, base, rules["GR"], segment)
+        elif tune:
             checks["G4"] = check_g4(item, normal, fitted, segment)
             checks["G5"] = check_g5_values(item, normal, rules["G5"], segment)
             checks["G6"] = check_g6(item, normal, cases, rules["G6"], segment, extra)
@@ -1459,6 +1602,9 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
                               "events": checks["G3"]["events"], "checks": checks}
         if cell_id in effects:  # beside the checks: a report value, never read by a status
             cells_out[cell_id]["protocolSideEffect"] = effects[cell_id]
+        if injection.server_rule_entry(entry):  # 4-c: what the server relation rules catch (report, never blocking)
+            cells_out[cell_id]["serverRuleDetection"] = server_rule_detection(
+                effects.get(cell_id), (path_inputs or {}).get("baseline"))
         failed_rows = failed_rows_report(item.events)
         if failed_rows is not None:  # Numalogic window FM cell: weak events shown, not blocking
             cells_out[cell_id]["failedRows"] = failed_rows
@@ -1494,6 +1640,9 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
 PUBLIC_PASS, CUSTOM_PASS, NOT_MADE = "public_generator_pass", "custom_only_pass", "not_made"
 BY_CONSTRUCTION_WORDS = "크기 맞춤으로 통과 — G7은 구성상 1, 실현 확인만 함"
 BY_DEFINITION_WORDS = "공개 생성기로 통과 — 정의상 모양, 실현 확인 + 급변 확인"
+# 4-c counted shape-by-definition cell (protocol byConstructionCounted "GR+serverRules"): G7 is 1 by construction, the
+# values stay normal (GR, which other 4-c cells fail) and the server rules fire on it far above the clean floor
+BY_DEFINITION_PATH_WORDS = "공개 생성기로 통과 — 정의상 모양, 실현 확인 + GR 확인"
 # a sub-type not made while one of its reference cells passes every blocking check but its fit to the definition is
 # not shown (protocol cell definitionFitUnconfirmed): the verdict stays not_made, the words say a user decision waits
 FIT_UNCONFIRMED_WORDS = "만들지 못함(정의 적합 미확인 칸 있음, 사용자 판단 대기)"
@@ -1501,6 +1650,8 @@ FIT_UNCONFIRMED_WORDS = "만들지 못함(정의 적합 미확인 칸 있음, �
 
 class SubtypeRoleWarning(UserWarning):
     """A result file records a cell role that differs from the current protocol (the protocol role is used)."""
+
+
 SUBTYPE_WORDS = {PUBLIC_PASS: "공개 생성기로 통과", CUSTOM_PASS: "직접 구현으로만 통과", NOT_MADE: "만들지 못함",
                  "not_run": "이번 실행에 칸 없음"}
 
@@ -1512,11 +1663,30 @@ def _cell_passes(cell: Mapping) -> bool:
     return cell.get("statusIfUsed") in ("pass", "pass_no_observation")
 
 
+def _server_rule_realized(cell: Mapping) -> bool:
+    """A counted 4-c shape-by-definition cell: the server relation rules newly fire on at least `minDetectedShare` of
+    its changed transactions while they fire on at most `maxCleanRuleShare` of the clean sample
+    (protocol validity.G7.path_mismatch.countedByConstruction, carried on the cell as `serverRuleGate`). A result
+    without these values (or without the gate) is not realized."""
+    gate = cell.get("serverRuleGate") or {}
+    found = cell.get("serverRuleDetection") or {}
+    detected = found.get("detectedShare")
+    clean = (found.get("cleanBaseline") or {}).get("anyRuleFiredShare")
+    if not gate or detected is None or clean is None:
+        return False
+    return float(detected) >= float(gate["minDetectedShare"]) and float(clean) <= float(gate["maxCleanRuleShare"])
+
+
 def _shape_checked(cell: Mapping) -> bool:
     """The sub-type's shape check ran on the cell and passed: FM and GR for 4-a / 4-b, G7 otherwise. A window cell's GR
     counts only with the landing-minute record (`GR.landing.recorded` true): a result from before it (or from a cache
     recorded only in part) is not a shape check, whatever order the files are merged in."""
     checks = cell.get("checks") or {}
+    if cell.get("subType") in PATH_SUBTYPES:  # 4-c: the path shape (G7) and the values-normal check (GR)
+        shaped = all((checks.get(name) or {}).get("pass") is True for name in ("G7", "GR")) and \
+            bool((checks.get("G7") or {}).get("applies"))
+        # a counted shape-by-definition cell (G7 1 by construction) also needs the server rules to catch it
+        return shaped and (not cell.get("byDefinition") or _server_rule_realized(cell))
     if cell.get("subType") in RANGE_SUBTYPES:
         if not all((checks.get(name) or {}).get("pass") is True for name in ("FM", "GR")):
             return False
@@ -1555,12 +1725,18 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     definition = {(e["generator"], e["type"]) for e in protocol["injection"]["cells"]
                   if e.get("shapeCheckByConstruction") and e.get("byConstructionCounted")}
     attempt_of = {(e["generator"], e["type"]): int(e.get("attempt", 1)) for e in protocol["injection"]["cells"]}
+    # 4-c counted shape-by-definition cells: the server-rule realization gate (`_server_rule_realized`)
+    path_gate = (((protocol.get("validity") or {}).get("G7") or {}).get("path_mismatch") or {}).get(
+        "countedByConstruction")
     # reference cells whose blocking checks pass but whose fit to the definition is not shown: listed, never counted
     fit_text = {(e["generator"], e["type"]): e.get("definitionFitText", "") for e in protocol["injection"]["cells"]
                 if e.get("definitionFitUnconfirmed")}
     # the role comes from the CURRENT protocol, not from the result file (a file written when the cell had another
     # role must not count it); a cell marked definitionFitUnconfirmed is a reference cell whatever is written anywhere
     def protocol_role(cell: Mapping) -> str | None:
+        # a (generator, type) marked definitionFitUnconfirmed is a reference cell whatever its variant or input
+        if (cell.get("generator"), cell.get("type")) in fit_text:
+            return "reference"
         # the catalog entry the cell was built from (generator, type, input, variant: `injection.cell_entry`), so the
         # native-size reference cell of a type is not read as its main cell
         entry = injection.cell_entry(injection.Cell(cell.get("generator"), cell.get("type"), cell.get("level") or "",
@@ -1574,7 +1750,8 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     for cell_id, cell in cells.items():
         key = (cell.get("generator"), cell.get("type"))
         cell = {**cell, "subType": cell.get("subType") or lookup.get(key), "frame": cell.get("frame") or frame_of.get(key),
-                "byConstruction": key in construction, "byDefinition": key in definition, "fitText": fit_text.get(key)}
+                "byConstruction": key in construction, "byDefinition": key in definition, "fitText": fit_text.get(key),
+                "serverRuleGate": path_gate}
         if not cell.get("subType") or cell.get("pointKind") == "reference":
             continue
         name = subtype_cell_name(cell_id)
@@ -1606,7 +1783,8 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
         verdict = "not_run" if not everything else PUBLIC_PASS if public else CUSTOM_PASS if custom else NOT_MADE
         words = SUBTYPE_WORDS[verdict]
         if verdict == PUBLIC_PASS and public and all(n in defined for n in public):
-            words = BY_DEFINITION_WORDS  # every public pass is a shape-by-definition cell (counted with AB)
+            # every public pass is a shape-by-definition cell (counted with AB; 4-c: with GR and the server rules)
+            words = BY_DEFINITION_PATH_WORDS if sub in PATH_SUBTYPES else BY_DEFINITION_WORDS
         unconfirmed = {n: items[0]["fitText"] for n, (m, r, items) in everything.items()
                        if r == "reference" and items and items[0].get("fitText") is not None
                        and all(_cell_passes(c) and _shape_checked(c) for c in items)}

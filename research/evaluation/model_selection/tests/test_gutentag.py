@@ -888,3 +888,18 @@ def test_role_comes_from_the_protocol_not_the_result_file():
             e.pop("definitionFitUnconfirmed")
     with pytest.warns(validity.SubtypeRoleWarning):
         assert validity.subtype_summary(cells, copy)["4-b"]["passingPublic"] == []
+
+
+def test_fit_unconfirmed_cell_stays_reference_for_any_variant_or_input():
+    """A cell whose (generator, type) is marked definitionFitUnconfirmed is a reference cell even when its variant or
+    input matches no catalog entry (a native-size or synthetic cell must not bypass the mark)."""
+    protocol = _paths.load_protocol()
+    passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
+    for variant, inp in (("native", None), ("original", "Bx")):
+        cells = {f"gutentag/feature_mismatch_platform_low/{p}/{variant}": {
+            "generator": "gutentag", "type": "feature_mismatch_platform_low", "role": "main", "status": "pass",
+            "variant": variant, "input": inp, "level": p, "modification": "structure_change", "pointKind": "judge",
+            "checks": passing} for p in ("hard", "medium", "easy")}
+        with pytest.warns(validity.SubtypeRoleWarning):
+            out = validity.subtype_summary(cells, protocol)["4-b"]
+        assert out["verdict"] == validity.NOT_MADE and out["passingPublic"] == [], (variant, inp)

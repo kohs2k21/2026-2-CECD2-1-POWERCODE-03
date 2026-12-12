@@ -33,7 +33,7 @@ import numpy as np
 import pandas as pd
 
 from . import _paths, dataset, difficulty, events, realize, windows
-from .generators import adbench, gutentag, local_benchmark, numalogic_gen
+from .generators import adbench, deepalign, gutentag, local_benchmark, numalogic_gen
 
 _paths.ensure()
 import trend_aggregation as ta  # noqa: E402
@@ -62,7 +62,9 @@ DESIGN_TYPES = {**LOCAL_SCENARIOS, "feature_mismatch_elapsed": "feature_mismatch
                 "sudden_spike_count_elapsed_mean": "sudden_spike_count_elapsed",
                 "elapsed_spike_amplitude": "sudden_spike_count_elapsed",
                 "feature_mismatch_variance": "feature_mismatch", "feature_mismatch_variance_frontier": "feature_mismatch",
-                "feature_mismatch_platform_low": "feature_mismatch"}
+                "feature_mismatch_platform_low": "feature_mismatch",
+                # 4-c path mismatch (DeepAlign case anomalies, judged by the server relation rules)
+                **{kind: "path_mismatch" for kind in deepalign.KINDS}}
 ROLES = ("main", "aux", "fallback", "cross", "reference", "candidate")  # protocol injection.roles
 CONCLUSION_ROLES = frozenset({"main", "aux"})
 # roles whose validity status is decided by the blocking checks (a candidate: checked like a main cell, never a
@@ -94,7 +96,7 @@ class Cell:
 
     @property
     def length(self) -> int:
-        if self.generator in ("custom", "adbench", "server_p02", "row_effect"):
+        if self.generator in ("custom", "adbench", "server_p02", "row_effect", "deepalign"):
             return FEATURE_MISMATCH_LENGTH
         if self.generator == "gutentag":
             return gutentag.event_length(self.type, self.level)
@@ -129,13 +131,22 @@ def cell_entry(cell: Cell, protocol: Mapping | None = None) -> dict | None:
     return rest[0] if len(rest) == 1 else None
 
 
+def server_rule_entry(entry: Mapping | None) -> bool:
+    """A catalog cell judged by the server relation rules (protocol cell judgedBy 'serverRules', sub-type 4-c): kept
+    apart from the value cells — built only by the validity bundle, never scored by the value models, never claimed."""
+    return bool(entry) and entry.get("judgedBy") == "serverRules"
+
+
 def default_cells(protocol: Mapping, *, inputs: Sequence[str] = ("A", "B", "Bx"), include: Sequence[str] | None = None,
-                  roles: Sequence[str] | None = None) -> list[Cell]:
+                  roles: Sequence[str] | None = None, server_rule_cells: bool = False) -> list[Cell]:
     """Every catalog cell x strength point. `inputs`: row inputs built in the run (an ADBench cell needs its own);
-    `include`: generator names to keep; `roles`: roles to keep (None = all)."""
+    `include`: generator names to keep; `roles`: roles to keep (None = all); `server_rule_cells`: also the cells judged
+    by the server relation rules (`server_rule_entry`; only the validity bundle asks for them)."""
     cells = []
     for entry in catalog(protocol):
         if roles is not None and entry["role"] not in set(roles):
+            continue
+        if server_rule_entry(entry) and not server_rule_cells:
             continue
         if entry.get("input") and entry["input"] not in set(inputs):
             continue
@@ -161,6 +172,8 @@ def claim_flags(cell: Cell, x_median: float | None, entry: Mapping | None = None
     entry = entry if entry is not None else cell_entry(cell)
     if entry is None:
         return False, "not_in_catalog"
+    if server_rule_entry(entry):
+        return False, "server_rule_cell"
     role = entry["role"]
     if role == "reference":
         return False, "public_generator_native" if cell.variant == "native" else "fixed_value_or_reference"
@@ -274,6 +287,8 @@ def _changed(entry: Mapping) -> bool:
 
 
 PARTNER = "partner"  # `origin` of a row cloned or removed only because its transaction was (transaction unit)
+PATH_ORIGIN = "path"  # `origin` of a row a 4-c path anomaly added to a transaction (rework copy, inserted step)
+PATH_CHANGED = "path_changed"  # `origin` of an existing row a 4-c path anomaly changed (channel, step chain)
 
 
 def transaction_unit_types(protocol: Mapping | None) -> frozenset:
@@ -1472,6 +1487,8 @@ def _realize(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.Dat
         if cell.type == "feature_mismatch_platform_low":
             return realize_platform_elapsed(context, cell, plan, rows)
         return realize_variance(context, cell, plan, rows)
+    if cell.generator == "deepalign":
+        return realize_path(context, cell, plan, rows)
     raise ValueError(f"unknown_generator:{cell.generator}")
 
 
@@ -1712,6 +1729,258 @@ def realize_platform_elapsed(context: BuildContext, cell: Cell, plan: pd.DataFra
     return Realization(pd.DataFrame(records), subset, rows.iloc[0:0], log=log)
 
 
+# ---------------------------------------------------------------- 4-c path mismatch (DeepAlign case anomalies)
+
+PATH_ANOMALY_P = {"hard": 0.1, "medium": 0.3, "easy": 0.5}  # upstream anomaly_p grid values (deepalign.ANOMALY_P_GRID)
+PATH_ATTRIBUTE = "channel"  # the event attribute the anomalies read / change: CHANNEL_ID (the server path)
+
+
+def path_reference(base: dataset.Base) -> dict:
+    """What the DeepAlign anomalies need from the TRAINING rows (cached): the number of activities (distinct PROCESS_ID,
+    `generate_random_event` draws 'Random activity k' with k < it) and the channel values (sorted distinct CHANNEL_ID,
+    the attribute's values for `random_value`, uniform as the attribute generator's default p=None)."""
+    if "pathReference" not in base._cache:
+        train = base.segment_rows("train")
+        channels = sorted({str(v) for v in train["channelId"].dropna().astype(str) if v})
+        base._cache["pathReference"] = {"activities": int(train["process"].nunique()), "channels": channels}
+    return base._cache["pathReference"]
+
+
+def _tx_members(base: dataset.Base, segment: str, rows: pd.DataFrame) -> dict:
+    key = ("txMembers", segment)
+    if key not in base._cache:
+        present = rows[rows["transactionId"].notna().to_numpy()]
+        base._cache[key] = {tx: present.index[positions] for tx, positions in
+                            present.groupby("transactionId", sort=False).indices.items()}
+    return base._cache[key]
+
+
+def _apply_path_kind(cell_type: str, case: list[dict], rs: np.random.RandomState, reference: Mapping) -> list[dict]:
+    kind = deepalign.KINDS[cell_type]
+    if kind == "Rework":
+        return deepalign.rework(case, rs)[0]
+    if kind == "Insert":
+        return deepalign.insert(case, rs, activities=reference["activities"],
+                                attributes=[(PATH_ATTRIBUTE, len(reference["channels"]))])[0]
+    return deepalign.attribute(case, rs, attributes=[(PATH_ATTRIBUTE, reference["channels"])])[0]
+
+
+def _start_dep(value) -> bool:
+    return value is None or (isinstance(value, float) and math.isnan(value)) or value is pd.NA or \
+        (isinstance(value, str) and value.strip() in ("", "NONE"))
+
+
+def path_rows(tx_rows: pd.DataFrame, new_case: Sequence[Mapping], next_uid: int) -> tuple[pd.DataFrame, pd.DataFrame, int]:
+    """Rows of one transaction after a DeepAlign case anomaly. `tx_rows`: its rows in case order (START, PROCESS_ID,
+    uid); `new_case`: the anomaly's events (`source` = position in `tx_rows`, None for an inserted event, `copy_of` for
+    a reworked copy). Mapping (protocol injection.deepalign.mapping):
+    - the step chain follows the new order: the first event's DEPEND_PROCESS_ID is empty (start step, NONE), every next
+      event depends on the event before it (every 2-row training transaction has this chain);
+    - CHANNEL_ID = the event's channel attribute;
+    - a reworked copy copies its source row (new uid, `clone_of` = source uid, same TRANSACTION_ID); a block of copies
+      is put right after the event before it (shift = that event's END - the block's first source START, gaps inside
+      the block kept);
+    - an inserted event is a new row (PROCESS_ID and CHANNEL_ID as drawn by upstream, the other columns of the event
+      after it, else the one before): it ends at the START of the event after it with that event's elapsed (>= 1 ms).
+    Returns (changed existing rows, added rows, next free uid)."""
+    events_list = list(new_case)
+    deps = [None] + [e["name"] for e in events_list[:-1]]
+    changed, added = [], []
+    rows_by_pos = {i: tx_rows.iloc[i] for i in range(len(tx_rows))}
+    out_rows: list[pd.Series | None] = [None] * len(events_list)
+    for i, event in enumerate(events_list):
+        source = event.get("source")
+        if source is not None and "copy_of" not in event:
+            row = rows_by_pos[source].copy()
+            change = []
+            new_channel = event["attributes"].get(PATH_ATTRIBUTE)
+            if new_channel is not None and str(new_channel) != str(row["channelId"]):
+                row["channelId"] = new_channel
+                change.append("channelId")
+            old_dep = row["dependProcessId"]
+            if not ((deps[i] is None and _start_dep(old_dep)) or (deps[i] is not None and str(old_dep) == deps[i])):
+                row["dependProcessId"] = deps[i]
+                change.append("dependProcessId")
+            out_rows[i] = row
+            if change:
+                row["changed"] = ";".join(sorted(filter(None, {*str(row["changed"]).split(";"), *change})))
+                row["origin"] = PATH_CHANGED  # kept with its event whatever key it belongs to (`_of_event_keys`)
+                changed.append(i)
+            continue
+        if source is not None:  # reworked copy
+            row = rows_by_pos[source].copy()
+            row["clone_of"] = int(row["uid"])
+            row["changed"] = "path_rework"
+        else:  # inserted event
+            neighbour = next((events_list[j] for j in range(i + 1, len(events_list))
+                              if events_list[j].get("source") is not None), None) or \
+                next(e for e in reversed(events_list[:i]) if e.get("source") is not None)
+            row = rows_by_pos[neighbour["source"]].copy()
+            row["processId"] = row["process"] = event["name"]
+            row["clone_of"] = pd.NA
+            row["changed"] = "path_insert"
+        row["channelId"] = event["attributes"].get(PATH_ATTRIBUTE, row["channelId"])
+        row["dependProcessId"] = deps[i]
+        row["uid"] = next_uid
+        next_uid -= 1
+        row["origin"] = PATH_ORIGIN
+        out_rows[i] = row
+        added.append(i)
+    # times of added rows: reworked blocks forward, inserted events backward from the event after them
+    i = 0
+    while i < len(events_list):
+        if i in added and "copy_of" in events_list[i]:
+            j = i
+            while j + 1 < len(events_list) and (j + 1) in added and "copy_of" in events_list[j + 1]:
+                j += 1
+            previous_end = out_rows[i - 1]["endTime"]
+            shift = previous_end - out_rows[i]["startTime"]
+            for k in range(i, j + 1):
+                out_rows[k]["startTime"] = out_rows[k]["startTime"] + shift
+                out_rows[k]["endTime"] = out_rows[k]["endTime"] + shift
+            i = j + 1
+            continue
+        i += 1
+    for i in reversed(range(len(events_list))):
+        if i in added and "copy_of" not in events_list[i]:
+            if i + 1 < len(events_list):
+                after = out_rows[i + 1]
+                elapsed = max(pd.Timedelta(after["endTime"] - after["startTime"]), pd.Timedelta(milliseconds=MIN_ELAPSED_MS))
+                out_rows[i]["endTime"] = after["startTime"]
+                out_rows[i]["startTime"] = after["startTime"] - elapsed
+            else:
+                before = out_rows[i - 1]
+                elapsed = max(pd.Timedelta(before["endTime"] - before["startTime"]), pd.Timedelta(milliseconds=MIN_ELAPSED_MS))
+                out_rows[i]["startTime"] = before["endTime"]
+                out_rows[i]["endTime"] = before["endTime"] + elapsed
+    def table(positions: list[int]) -> pd.DataFrame:
+        if not positions:
+            return tx_rows.iloc[0:0].copy()
+        out = pd.DataFrame([out_rows[i] for i in positions], columns=tx_rows.columns).reset_index(drop=True)
+        for column in tx_rows.columns:  # back to the segment frame's dtypes (rows were handled one by one); a
+            # categorical text column becomes object: an inserted step or a new chain value is not one of its categories
+            dtype = tx_rows[column].dtype
+            try:
+                out[column] = out[column].astype(object if isinstance(dtype, pd.CategoricalDtype) else dtype)
+            except (TypeError, ValueError):
+                pass
+        return out
+    return table(changed), table(added), next_uid
+
+
+def realize_path(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame) -> Realization:
+    """4-c path mismatch (DeepAlign `apply_to_case`, `generators.deepalign`): per event (10 minutes on the event key),
+    every transaction with a row of the key STARTING in the interval, not taken by an earlier event of the batch, gets
+    the anomaly with probability anomaly_p of the point (`PATH_ANOMALY_P`; upstream generate: uniform(0, 1) <=
+    anomaly_p), in START order, one seeded RandomState per event. A case = the transaction's rows in START order,
+    activity = PROCESS_ID, event attribute = CHANNEL_ID (`path_rows` maps the result back). A transaction the anomaly
+    leaves as it was (Attribute may draw the old value) is applied but unchanged (counted, `tx_noop`); an event with no
+    changed transaction is left out (generator_no_change / no_transaction_applied / no_transaction_in_interval)."""
+    base, segment = context.base, context.segment
+    reference = path_reference(base)
+    members = _tx_members(base, segment, rows)
+    p = PATH_ANOMALY_P[cell.level]
+    keyed = _key_rows(rows, zip(plan["adapter"], plan["process"]))
+    used: set = set()
+    records, dropped, changed_parts, added_parts = [], {}, [], []
+    next_uid = -1
+    for item in plan.itertuples(index=False):
+        end = int(item.start_bin) + FEATURE_MISMATCH_LENGTH - 1
+        mine = keyed[(keyed["adapter"] == item.adapter).to_numpy() & (keyed["process"] == item.process).to_numpy()
+                     & (keyed["start_bin"] >= item.start_bin).to_numpy() & (keyed["start_bin"] <= end).to_numpy()
+                     & keyed["transactionId"].notna().to_numpy()]
+        txs = list(dict.fromkeys(mine.sort_values(["startTime", "uid"])["transactionId"].tolist()))
+        txs = [tx for tx in txs if tx not in used and tx in members]
+        rs = np.random.RandomState(_seed(context.seed, cell.id, item.event_id) % (2 ** 32))
+        applied = noop = 0
+        event_changed, event_added = [], []
+        for tx in txs:
+            if not rs.uniform(0, 1) <= p:
+                continue
+            applied += 1
+            used.add(tx)
+            tx_rows = rows.loc[members[tx]].sort_values(["startTime", "process", "uid"])
+            case = [{"name": str(r.process), "attributes": {PATH_ATTRIBUTE: None if pd.isna(r.channelId) else str(r.channelId)},
+                     "source": i} for i, r in enumerate(tx_rows.itertuples(index=False))]
+            new_case = _apply_path_kind(cell.type, case, rs, reference)
+            changed_rows, added_rows, next_uid = path_rows(tx_rows, new_case, next_uid)
+            if not len(changed_rows) and not len(added_rows):
+                noop += 1
+                continue
+            event_changed.append(changed_rows)
+            event_added.append(added_rows)
+        if not event_changed:
+            dropped[item.event_id] = ("generator_no_change" if applied else
+                                      "no_transaction_applied" if txs else "no_transaction_in_interval")
+            continue
+        for part in (*event_changed, *event_added):
+            if len(part):
+                part["event_id"] = item.event_id
+        changed_parts += [c for c in event_changed if len(c)]
+        added_parts += [a for a in event_added if len(a)]
+        records.append({"event_id": item.event_id, "adapter": item.adapter, "process": item.process,
+                        "start_bin": int(item.start_bin), "end_bin": end, "tx_in_interval": int(len(txs)),
+                        "tx_applied": int(applied), "tx_changed": int(len(event_changed)), "tx_noop": int(noop),
+                        "rows_changed": int(sum(len(c) for c in event_changed)),
+                        "rows_added": int(sum(len(a) for a in event_added)), "anomaly_p": p,
+                        "upstream_anomaly": deepalign.KINDS[cell.type],
+                        "strength_rule": f"DeepAlign {deepalign.KINDS[cell.type]}Anomaly, anomaly_p {p} of the key's "
+                                         "transactions in the interval"})
+    parts = [*changed_parts, *added_parts]
+    frame = pd.concat(parts, ignore_index=True) if parts else rows.iloc[0:0].copy()
+    if len(frame):
+        realize._refresh_bins(frame, frame.index)
+        frame["injected"] = True
+    events_table = pd.DataFrame(records)
+    log = {"serverRuleCell": True, "droppedEvents": dropped, "rowsPlaced": int(len(frame)),
+           "txApplied": int(sum(r["tx_applied"] for r in records)), "txChanged": int(sum(r["tx_changed"] for r in records)),
+           "txNoop": int(sum(r["tx_noop"] for r in records))}
+    bins = path_value_bins(base, segment, rows, events_table, frame) if len(records) else None
+    return Realization(events_table, frame, rows.iloc[0:0], log=log, bins=bins)
+
+
+PATH_BIN_CHANNELS = ("arrivals", "completions", "fail_rate", "elapsed_p95")
+
+
+def path_value_bins(base: dataset.Base, segment: str, rows: pd.DataFrame, event_table: pd.DataFrame,
+                    frame: pd.DataFrame) -> pd.DataFrame:
+    """Per event, the values of every key its changed transactions touch, at every minute of the interval and every
+    minute a changed or added row starts or ends in: realized (server aggregation of the key's rows with the changed
+    rows replaced and the added rows put in) and before (clean). `target_key` = a key of the segment's target set (the
+    keys the value models score); validity GR (4-c) judges those."""
+    targets = base.target_keys(segment)
+    wanted = []
+    for event in event_table.itertuples(index=False):
+        mine = frame[(frame["event_id"] == event.event_id).to_numpy()]
+        keys = set(zip(mine["adapter"], mine["process"]))
+        txs = set(mine["transactionId"].dropna())
+        minutes = set(range(int(event.start_bin), int(event.end_bin) + 1))
+        minutes |= set(mine["start_bin"].astype("int64")) | set(mine["end_bin"].astype("int64"))
+        # keys of the unchanged rows of the same transactions (their values move when a row is added beside them)
+        for tx in txs:
+            members = _tx_members(base, segment, rows).get(tx)
+            if members is not None:
+                keys |= set(zip(rows.loc[members, "adapter"], rows.loc[members, "process"]))
+        wanted += [(event.event_id, a, p_, m) for (a, p_) in keys for m in sorted(minutes)]
+    if not wanted:
+        return pd.DataFrame()
+    keys = {(w[1], w[2]) for w in wanted}
+    clean = _key_rows(rows, keys)
+    replaced = clean[~clean["uid"].isin(frame["uid"]).to_numpy()]
+    realized_rows = pd.concat([replaced, frame[[c for c in replaced.columns if c in frame.columns]]], ignore_index=True)
+    after = windows.bin_table(windows.aggregate_fast(_as_source(realized_rows))).set_index(["adapter", "process", "bin"])
+    before = windows.bin_table(windows.aggregate_fast(_as_source(clean))).set_index(["adapter", "process", "bin"])
+    index = pd.MultiIndex.from_tuples([(w[1], w[2], w[3]) for w in wanted])
+    out = pd.DataFrame({"event_id": [w[0] for w in wanted], "adapter": [w[1] for w in wanted],
+                        "process": [w[2] for w in wanted], "bin": [w[3] for w in wanted],
+                        "target_key": [(w[1], w[2]) in targets for w in wanted]})
+    for channel in PATH_BIN_CHANNELS:
+        for name, table in ((channel, after), (f"{channel}_before", before)):
+            values = table[channel].reindex(index).to_numpy(dtype="float64") if channel in table else np.full(len(out), np.nan)
+            out[name] = np.nan_to_num(values, nan=0.0) if channel in ("arrivals", "completions") else values
+    return out
+
+
 def _realize_adbench(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame, work: Path,
                      batch: int) -> Realization:
     base, segment = context.base, context.segment
@@ -1781,6 +2050,10 @@ def _realize_adbench(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows
 
 def _patch(context: BuildContext, realized: Realization) -> Patch:
     base, segment = context.base, context.segment
+    if len(realized.events) and realized.log.get("serverRuleCell"):
+        # 4-c path cells are judged by the server relation rules, never by the value models: no window / row units
+        empty = pd.DataFrame(columns=["adapter", "process", "tick"])
+        return Patch(empty, np.zeros((0, base.lookback, 4), np.float32), empty, {}, {}, {"serverRuleCell": True})
     if not len(realized.events):
         empty = pd.DataFrame(columns=["adapter", "process", "tick"])
         return Patch(empty, np.zeros((0, base.lookback, 4), np.float32), empty, {}, {}, {"empty": True})
@@ -1825,7 +2098,8 @@ def _of_event_keys(table: pd.DataFrame, keys: set, event_table: pd.DataFrame) ->
     """Rows of the event keys, plus partner rows (transaction unit) of the kept events."""
     keep = np.fromiter(((a, p) in keys for a, p in zip(table["adapter"], table["process"])), bool, len(table))
     if "origin" in table and len(event_table):
-        keep |= (table["origin"] == PARTNER).to_numpy() & table["event_id"].isin(set(event_table["event_id"])).to_numpy()
+        keep |= (table["origin"].isin((PARTNER, PATH_ORIGIN, PATH_CHANGED)).to_numpy()
+                 & table["event_id"].isin(set(event_table["event_id"])).to_numpy())
     return keep
 
 
@@ -1833,7 +2107,9 @@ CHANGED_ROW_COLUMNS = ("uid", "adapter", "process", "startTime", "endTime", "ela
                        "end_bin", "event_id", "clone_of", "changed",
                        # the fixed-rule baselines judge the rows after injection (`fixed_rules`): the hard rules read the
                        # counts, the transaction-failure rule and the p95 scope read the IDs
-                       "transactionId", "processHubId", "totalCount", "successCount", "errorCount")
+                       "transactionId", "processHubId", "totalCount", "successCount", "errorCount",
+                       # 4-c path cells: the server relation rules read the step chain and the channel
+                       "processId", "adapterType", "channelId", "dependProcessId", "origin")
 
 
 def _save(directory: Path, event_table: pd.DataFrame, patch: Patch, realized: Realization | None = None) -> None:

@@ -1153,8 +1153,9 @@ def run_validity(args, protocol: Mapping, *, log=print) -> dict:
         raise ValueError(f"attempt_outside_1_{protocol['validity']['maxAttempts']}")
     seed = int((args.seeds or protocol["seeds"][:1])[0])
     roles = args.roles or protocol["validity"]["rolesChecked"]
-    cells = filter_cells(injection.default_cells(protocol, inputs=VALIDITY_INPUTS, include=args.generators, roles=roles),
-                         args.cells)
+    # the validity bundle also builds the 4-c cells judged by the server relation rules (never scored by value models)
+    cells = filter_cells(injection.default_cells(protocol, inputs=VALIDITY_INPUTS, include=args.generators, roles=roles,
+                                                 server_rule_cells=True), args.cells)
     split = json.loads(args.splits.read_text(encoding="utf-8"))["plans"][args.plan]
     keys = _busiest_keys(args.process, split, args.keys_limit) if args.keys_limit else None
     base = dataset.load(args.process, split, args.plan, lookback=protocol["windowFrame"]["lookbackMinutes"],

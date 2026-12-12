@@ -15,7 +15,8 @@ injected data.
 - The cells are the protocol catalog (`injection.cells`): generator, type, user type, role (main / aux / fallback /
   cross / reference), strength points, modification degree and cause card per cell
 - A batch also keeps what the validity check reads: the changed rows (`changed_rows.parquet`, `removed_uids.npy`) and,
-  for window cells, the realized vs target per-minute values of the event intervals (`event_bins.parquet`)
+  for window cells, the realized vs target per-minute values of the event intervals (`event_bins.parquet`) and the
+  minutes outside an interval where its changed rows land (`landing_bins.parquet`, validity GR)
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ import numpy as np
 import pandas as pd
 
 from . import _paths, dataset, difficulty, events, realize, windows
-from .generators import adbench, local_benchmark, numalogic_gen
+from .generators import adbench, gutentag, local_benchmark, numalogic_gen
 
 _paths.ensure()
 import trend_aggregation as ta  # noqa: E402
@@ -40,17 +41,32 @@ import trend_aggregation as ta  # noqa: E402
 LEVELS = ("hard", "medium", "easy")
 WINDOW_TYPES = ("sudden_spike_count", "sudden_spike_count_elapsed", "zero_drop_global", "zero_drop", "gradual_drift")
 DELAY_TYPES = frozenset({"sudden_spike_count_elapsed", "gradual_drift", "feature_mismatch_elapsed", "p02_delay",
-                         "gradual_degradation"})
-STRUCTURAL_TYPES = frozenset({"zero_drop", "zero_drop_global", "sudden_spike_count", "input_stop", "time_burst"})  # row frame sees nothing
+                         "gradual_degradation", "drift_mean_creep", "feature_mismatch_window_elapsed",
+                         "sudden_spike_count_elapsed_mean", "elapsed_spike_amplitude"})
+STRUCTURAL_TYPES = frozenset({"zero_drop", "zero_drop_global", "sudden_spike_count", "input_stop", "time_burst",
+                              "spike_amplitude", "zero_drop_platform", "sharp_drop_platform",
+                              "throughput_decline_creep", "throughput_decline_amplitude"})  # row frame sees nothing
 LOCAL_SCENARIOS = {"time_burst": "sudden_spike_count", "input_stop": "zero_drop", "gradual_degradation": "gradual_drift"}
 # generator-specific type -> the design type it stands for (cross-generator comparisons, RQ tables)
 DESIGN_TYPES = {**LOCAL_SCENARIOS, "feature_mismatch_elapsed": "feature_mismatch", "p02_delay": "feature_mismatch",
                 "adbench_dependency": "feature_mismatch", "adbench_local": "feature_mismatch",
                 "adbench_global_elapsed": "sudden_spike_count_elapsed",
                 "adbench_local_elapsed": "sudden_spike_count_elapsed", "adbench_cluster_elapsed": "gradual_drift",
-                "zero_drop_global": "zero_drop"}
-ROLES = ("main", "aux", "fallback", "cross", "reference")  # protocol injection.roles
+                "zero_drop_global": "zero_drop",
+                # GutenTAG candidates (type-generator mapping) and the FM window candidate
+                "spike_amplitude": "sudden_spike_count", "zero_drop_platform": "zero_drop",
+                "sharp_drop_platform": "zero_drop", "drift_mean_creep": "gradual_drift",
+                "throughput_decline_creep": "gradual_drift", "throughput_decline_amplitude": "gradual_drift",
+                "completion_shortfall_platform": "feature_mismatch_window",
+                "feature_mismatch_window_elapsed": "feature_mismatch_window",
+                "sudden_spike_count_elapsed_mean": "sudden_spike_count_elapsed",
+                "elapsed_spike_amplitude": "sudden_spike_count_elapsed",
+                "feature_mismatch_variance": "feature_mismatch"}
+ROLES = ("main", "aux", "fallback", "cross", "reference", "candidate")  # protocol injection.roles
 CONCLUSION_ROLES = frozenset({"main", "aux"})
+# roles whose validity status is decided by the blocking checks (a candidate: checked like a main cell, never a
+# conclusion cell until a person promotes it — protocol injection.roles.candidate)
+STATUS_ROLES = CONCLUSION_ROLES | {"candidate"}
 MODIFICATIONS = ("original", "parameters_only", "structure_change", "custom")  # protocol injection.modificationLevels
 FEATURE_MISMATCH_LENGTH = 10
 DELAY_MIN_MULTIPLE_FOR_CLAIMS = 2.0  # protocol injection.delayMinMultipleForClaims (D11; a test checks they agree)
@@ -79,6 +95,8 @@ class Cell:
     def length(self) -> int:
         if self.generator in ("custom", "adbench", "server_p02", "row_effect"):
             return FEATURE_MISMATCH_LENGTH
+        if self.generator == "gutentag":
+            return gutentag.event_length(self.type, self.level)
         return events.event_length(self.type, self.level)
 
 
@@ -149,12 +167,19 @@ def claim_flags(cell: Cell, x_median: float | None, entry: Mapping | None = None
         return False, "cross_check_custom"
     if role == "fallback":
         return False, "fallback_custom_pending"
+    if role == "candidate":
+        return False, "candidate_not_promoted"
     if difficulty.is_reference_point(cell.level, cell.type):
         return False, "strength_reference_point"
     if cell.type in DELAY_TYPES and (x_median is None or not math.isfinite(x_median)
                                      or x_median < DELAY_MIN_MULTIPLE_FOR_CLAIMS):
         return False, "d11_below_2x"
     return True, ""
+
+
+def recipe_overrides(protocol: Mapping) -> dict:
+    """{type: recipe override} of the Numalogic catalog cells that carry a `recipe` (protocol injection.cells[].recipe)."""
+    return {e["type"]: dict(e["recipe"]) for e in catalog(protocol) if e["generator"] == "numalogic" and e.get("recipe")}
 
 
 def size_reference(protocol: Mapping) -> str:
@@ -238,6 +263,9 @@ class Realization:
     overrides: dict[str, pd.DataFrame] = field(default_factory=dict)  # input -> uid-indexed feature values (adbench)
     log: dict = field(default_factory=dict)
     bins: pd.DataFrame | None = None  # window cells: realized vs target per minute of each event interval
+    # window cells: per event, the minutes OUTSIDE its interval where its changed rows end (delayed completions land
+    # at end_bin + 1), with the key's realized values there (`landing_bins`; validity GR)
+    landing: pd.DataFrame | None = None
 
 
 def _changed(entry: Mapping) -> bool:
@@ -248,9 +276,11 @@ PARTNER = "partner"  # `origin` of a row cloned or removed only because its tran
 
 
 def transaction_unit_types(protocol: Mapping | None) -> frozenset:
-    """Cell types whose clones / removals are made per transaction (protocol injection.transactionUnit)."""
+    """Cell types whose clones / removals are made per transaction (protocol injection.transactionUnit: `types` of the
+    window generators in `generators`; an older protocol names one `generator`)."""
     rule = ((protocol or {}).get("injection") or {}).get("transactionUnit") or {}
-    return frozenset(rule.get("types", ())) if rule.get("generator", "numalogic") == "numalogic" else frozenset()
+    generators = set(rule.get("generators") or [rule.get("generator", "numalogic")])
+    return frozenset(rule.get("types", ())) if generators & {"numalogic", "gutentag"} else frozenset()
 
 
 def _uid_positions(rows: pd.DataFrame) -> tuple[pd.Index, pd.Series]:
@@ -383,7 +413,8 @@ def realize_window_targets(rows: pd.DataFrame, event_table: pd.DataFrame, target
         by_event = {e["event_id"]: e for e in done.log}
         kept = kept.assign(failures_set=[int(by_event[e]["failuresSet"]) for e in kept["event_id"]],
                            failures_expected=[float(by_event[e]["failuresExpected"]) for e in kept["event_id"]])
-    return Realization(kept, done.rows, done.removed, log=log, bins=event_bins(done.rows, kept, targets, clean=subset))
+    return Realization(kept, done.rows, done.removed, log=log, bins=event_bins(done.rows, kept, targets, clean=subset),
+                       landing=landing_bins(done.rows, kept, clean=subset))
 
 
 EVENT_BIN_CHANNELS = ("arrivals", "completions", "fail_rate", "elapsed_p95")
@@ -426,6 +457,68 @@ def event_bins(frame: pd.DataFrame, event_table: pd.DataFrame, targets: pd.DataF
                                    if before is not None else np.nan)
         parts.append(part)
     return pd.concat(parts, ignore_index=True)[columns]
+
+
+LANDING_COLUMNS = ["event_id", "bin", "kind", *EVENT_BIN_CHANNELS, "rows_landed", "arrivals_before", "completions_before",
+                   "elapsed_p95_before"]
+LANDING_END, LANDING_START = "end_landing", "start_moved"
+
+
+def landing_bins(frame: pd.DataFrame, event_table: pd.DataFrame, clean: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Per event, minutes OUTSIDE its interval [start_bin, end_bin] touched by rows the event changed:
+    - kind `end_landing`: where changed rows now END (realize note 3: a delayed completion lands at end_bin + 1; any
+      other minute a changed row of the event ends in is taken too), with end_bin + 1 always among them once a row
+      landed outside. validity GR judges completions and elapsed p95 here (apart from the interval values)
+    - kind `start_moved`: where rows whose START was moved earlier (elapsed stretched past its END minute, `changed`
+      holds startTime) now START before the interval: their arrivals change there. Recorded only (never judged)
+    Values: the key's realized channels there (server aggregation of the realized rows, as `event_bins`),
+    `rows_landed` (changed rows of the event ending / starting in the minute) and the same minute's arrivals /
+    completions / elapsed p95 before the injection (from `clean`). An event with nothing outside has no row here."""
+    if not len(event_table) or not len(frame) or "event_id" not in frame:
+        return pd.DataFrame(columns=LANDING_COLUMNS)
+    changed = frame[frame["event_id"].notna()]
+    nat = np.iinfo(np.int64).min
+    wanted = []
+    for event in event_table.itertuples(index=False):
+        mine = changed[(changed["event_id"] == event.event_id).to_numpy()]
+        ends = np.asarray(windows.epoch_minutes(mine["endTime"]) if len(mine) else np.zeros(0, np.int64), dtype=np.int64)
+        ends = ends[ends != nat]  # NaT end: no minute
+        outside = ends[(ends < int(event.start_bin)) | (ends > int(event.end_bin))]
+        if len(outside):
+            minutes, counts = np.unique(np.append(outside, int(event.end_bin) + 1), return_counts=True)
+            counts = counts - (minutes == int(event.end_bin) + 1)  # the appended end_bin + 1 is not a landed row
+            wanted += [(event.event_id, event.adapter, event.process, int(m), int(c), LANDING_END)
+                       for m, c in zip(minutes, counts)]
+        moved = mine[mine["changed"].astype(str).str.contains("startTime")] if "changed" in mine else mine.iloc[0:0]
+        starts = np.asarray(windows.epoch_minutes(moved["startTime"]) if len(moved) else np.zeros(0, np.int64),
+                            dtype=np.int64)
+        starts = starts[(starts != nat) & (starts < int(event.start_bin))]
+        if len(starts):
+            minutes, counts = np.unique(starts, return_counts=True)
+            wanted += [(event.event_id, event.adapter, event.process, int(m), int(c), LANDING_START)
+                       for m, c in zip(minutes, counts)]
+    if not wanted:
+        return pd.DataFrame(columns=LANDING_COLUMNS)
+    keys = {(w[1], w[2]) for w in wanted}
+
+    def table_of(rows):
+        part = rows[np.fromiter(((a, p) in keys for a, p in zip(rows["adapter"], rows["process"])), bool, len(rows))]
+        part = part if "adapterType" in part else _as_source(part)
+        return windows.bin_table(windows.aggregate_fast(part)).set_index(["adapter", "process", "bin"]) if len(part) \
+            else None
+    after = table_of(frame)
+    before = table_of(clean) if clean is not None and len(clean) else None
+    index = pd.MultiIndex.from_tuples([(w[1], w[2], w[3]) for w in wanted])
+    out = pd.DataFrame({"event_id": [w[0] for w in wanted], "bin": [w[3] for w in wanted], "kind": [w[5] for w in wanted],
+                        "rows_landed": [w[4] for w in wanted]})
+    for channel in EVENT_BIN_CHANNELS:
+        values = after[channel].reindex(index).to_numpy(dtype="float64") if after is not None else np.full(len(out), np.nan)
+        out[channel] = np.nan_to_num(values, nan=0.0) if channel in ("arrivals", "completions") else values
+    for channel in ("arrivals", "completions", "elapsed_p95"):
+        values = (before[channel].reindex(index).to_numpy(dtype="float64") if before is not None
+                  else np.full(len(out), np.nan))
+        out[f"{channel}_before"] = np.nan_to_num(values, nan=0.0) if channel != "elapsed_p95" else values
+    return out[LANDING_COLUMNS]
 
 
 def realize_feature_mismatch(rows: pd.DataFrame, plan: pd.DataFrame, scales: Mapping, level: str,
@@ -943,7 +1036,10 @@ def numalogic_targets(context: BuildContext, plans: pd.DataFrame, work: Path) ->
     table = plans[columns].copy()
     table["magnitude"] = plans["magnitude"] if "magnitude" in plans else "rescaled"
     table.to_parquet(work / "plan.parquet", index=False)
-    done = _gen_run(context, ["research.evaluation.model_selection.generators.numalogic_gen", "--bins",
+    recipes = work / "recipes.json"
+    recipes.write_text(json.dumps(recipe_overrides(context.protocol)), encoding="utf-8")
+    done = _gen_run(context, ["research.evaluation.model_selection.generators.numalogic_gen", "--recipes", str(recipes),
+                              "--bins",
                               str(work / "segment_bins.parquet"), "--plan", str(work / "plan.parquet"), "--out-target",
                               str(work / "target.parquet"), "--out-events", str(work / "events.parquet"),
                               "--reference-bins", str(work / f"{sized}.parquet"),
@@ -1036,6 +1132,7 @@ def build(context: BuildContext, cells: Sequence[Cell], *, log=print) -> dict:
     """Make every batch of `cells` for (plan, seed, segment) under `context.out`; batches already present are kept."""
     base, protocol, segment = context.base, context.protocol, context.segment
     injection = protocol["injection"]
+    numalogic_gen.set_recipe_overrides(recipe_overrides(protocol))  # lengths and the generation-env call use them
     ready = placeable_ticks(base, segment)
     out = context.out
     out.mkdir(parents=True, exist_ok=True)
@@ -1182,7 +1279,7 @@ def fail_row_keys(base: dataset.Base, segment: str, protocol: Mapping, level: st
     rule = protocol["injection"].get("failRowPlacement") or {}
     minimum = float(rule.get("minExpectedFailRowsPerEvent", 0.0))
     steps = difficulty.SIGMA_STEPS.get(level)
-    minutes = numalogic_gen.recipe_length(numalogic_gen.TYPES[cell_type], level)
+    minutes = numalogic_gen.recipe_length(numalogic_gen.recipe_of(cell_type), level)
     sized = base.bins["train"] if size_reference(protocol) == "training" else base.bins[segment]
     placing = base.bins[segment]
     wanted = set(keys_in) if keys_in is not None else None
@@ -1224,7 +1321,9 @@ def _ready_for(cell: Cell, ready: pd.DataFrame, rows: pd.DataFrame, base: datase
                                   "readyKeysKept": int(kept[["adapter", "process"]].drop_duplicates().shape[0])}
         return kept
     entry = cell_entry(cell, protocol) or {}
-    if entry.get("space") not in OFFSET_SPACES:
+    # the GutenTAG variance reference cell changes the same row set as the FM main cell (later rows of multi-row
+    # transactions): placed only on keys that have such rows, like the offset spaces
+    if entry.get("space") not in OFFSET_SPACES and cell.type != "feature_mismatch_variance":
         return ready
     keep = (rows["status"] == "S").to_numpy() & offset_eligible(rows, base.time_values(segment))
     keys = set(zip(rows.loc[keep, "adapter"], rows.loc[keep, "process"]))
@@ -1364,7 +1463,193 @@ def _realize(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.Dat
         return realize_p02(rows, plan, _p02_fit(context), cell.level, context.seed)
     if cell.generator == "adbench":
         return _realize_adbench(context, cell, plan, rows, work, batch)
+    if cell.generator == "gutentag":
+        if cell.type == "elapsed_spike_amplitude":
+            return realize_gutentag_elapsed(context, cell, plan, rows)
+        if cell.type in gutentag.WINDOW_TYPES:
+            return realize_gutentag_window(context, cell, plan, rows)
+        return realize_variance(context, cell, plan, rows)
     raise ValueError(f"unknown_generator:{cell.generator}")
+
+
+def gutentag_window_targets(context: BuildContext, plan: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """GutenTAG window events of `plan` (main environment: numpy only): (events, targets, dropped event -> reason).
+    Same series, size reference and record reference as the Numalogic path (`numalogic_targets`)."""
+    base, segment = context.base, context.segment
+    bins = base.bins[segment]
+    sized, recorded = (base.bins["train"], bins) if size_reference(context.protocol) == "training" \
+        else (bins, base.bins["train"])
+    span = (int(bins["bin"].min()), int(bins["bin"].max())) if len(bins) else None
+    present = set(zip(bins["adapter"], bins["process"]))
+    cache: dict = {}
+    events_out, targets, dropped = [], [], {}
+    for item in plan.to_dict("records"):
+        key = (item["adapter"], item["process"])
+        if key not in present:
+            dropped[item["event_id"]] = "no_rows_in_segment"
+            continue
+        if key not in cache:
+            cache[key] = (numalogic_gen.dense_series(bins, *key, span=span), numalogic_gen.reference_basis(sized, *key),
+                          numalogic_gen.reference_basis(recorded, *key))
+        series, basis, record = cache[key]
+        if item["type"] == "completion_shortfall_platform":
+            basis = {**basis, "completionsQuantiles": completion_quantiles(base.bins["train"], *key)}
+        if basis["basis"] == "none":
+            dropped[item["event_id"]] = "no_training_reference"
+            continue
+        event, target = gutentag.make_window_event(series, item, basis, elapsed_mode(context.protocol), record)
+        if not event["changed"]:
+            dropped[item["event_id"]] = "generator_no_change"
+            continue
+        events_out.append(event)
+        targets.append(target)
+    empty = pd.DataFrame(columns=["event_id", "bin", *numalogic_gen.CHANNELS])
+    return (pd.DataFrame(events_out), pd.concat(targets, ignore_index=True) if targets else empty, dropped)
+
+
+def completion_quantiles(train_bins: pd.DataFrame, adapter: str, process: str) -> dict:
+    """4-a strength: per point the quantile (gutentag.COMPLETION_QUANTILES) of the key's TRAINING completions per active
+    minute — the same segment and active-minute set as the GR range, so the platform stays inside the usual range.
+    Fewer than MIN_VALUES_FOR_KEY active minutes: no value (the event is left out, generator_no_change)."""
+    key = train_bins[(train_bins["adapter"] == adapter).to_numpy() & (train_bins["process"] == process).to_numpy()]
+    key = key[(key["arrivals"] > 0).to_numpy() | (key["completions"] > 0).to_numpy()]
+    if len(key) < difficulty.MIN_VALUES_FOR_KEY:
+        return {}
+    values = key["completions"].to_numpy(dtype="float64")
+    return {level: float(np.quantile(values, q)) for level, q in gutentag.COMPLETION_QUANTILES.items()}
+
+
+def realize_gutentag_window(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame) -> Realization:
+    table, targets, dropped = gutentag_window_targets(context, plan)
+    if not len(table):
+        return Realization(pd.DataFrame(), rows.iloc[0:0], rows.iloc[0:0], log={"generated": 0, "droppedEvents": dropped})
+    out = realize_window_targets(rows, table.reset_index(drop=True), targets, context.seed,
+                                 transaction_unit=cell.type in transaction_unit_types(context.protocol),
+                                 lookback=context.base.lookback)
+    out.log["droppedEvents"] = dropped
+    return out
+
+
+def realize_gutentag_elapsed(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame) -> Realization:
+    """1-b attempt 3 (GutenTAG amplitude on elapsed): the rows completing in each event minute are multiplied by the
+    generator's bell factor of that minute (`realize.multiply_elapsed`); the event bins show what the multiplied rows
+    give, so G7 (mean realized p95 / k x key median) measures the shape instead of reading back a matched target."""
+    table, targets, dropped = gutentag_window_targets(context, plan)
+    if not len(table):
+        return Realization(pd.DataFrame(), rows.iloc[0:0], rows.iloc[0:0], log={"generated": 0, "droppedEvents": dropped})
+    table = table.reset_index(drop=True)
+    subset = _key_rows(rows, zip(table["adapter"], table["process"]))
+    done = realize.multiply_elapsed(subset, table, targets[["event_id", "bin", "factor"]])
+    changed = {e["event_id"] for e in done.log if _changed(e)}
+    kept = table[table["event_id"].isin(changed)].reset_index(drop=True)
+    channel_targets = targets.drop(columns="factor")
+    log = {"realize": done.log, "unrealizedEvents": sorted(set(table["event_id"]) - changed), "droppedEvents": dropped,
+           "realization": "rows multiplied by the bell factor (no per-minute p95 matching)"}
+    return Realization(kept, done.rows, done.removed, log=log,
+                       bins=event_bins(done.rows, kept, channel_targets, clean=subset),
+                       landing=landing_bins(done.rows, kept, clean=subset))
+
+
+VARIANCE_MAX_DRAWS_PER_ROW = 50  # constrained draw (possible rows only), as the ADBench retry limit
+
+
+def offset_log_scales(base: dataset.Base, segment: str) -> dict:
+    """Per key (adapter pooled when the key has fewer than MIN_VALUES_FOR_KEY rows): median and robust sigma
+    (1.4826 MAD, floor SIGMA_FLOOR) of ln(max(elapsed, 1 ms)) over the S rows that are later rows of multi-row
+    transactions (`offset_eligible`) in the placing segment before injection — the row set the FM checks use."""
+    key = ("offsetLogScales", segment)
+    if key not in base._cache:
+        rows, times = base.segment_rows(segment), base.time_values(segment)
+        keep = ((rows["status"] == "S").to_numpy() & rows["elapsed_ms"].notna().to_numpy()
+                & (rows["elapsed_ms"] >= 0).to_numpy() & offset_eligible(rows, times))
+        table = pd.DataFrame({"adapter": rows.loc[keep, "adapter"].to_numpy(), "process": rows.loc[keep, "process"].to_numpy(),
+                              "v": np.log(np.maximum(rows.loc[keep, "elapsed_ms"].to_numpy(dtype="float64"), 1.0))})
+
+        def entries(columns):
+            out = {}
+            for name, group in table.groupby(columns, sort=False):
+                values = group["v"].to_numpy()
+                center = float(np.median(values))
+                sigma = max(difficulty.MAD_SCALE * float(np.median(np.abs(values - center))), difficulty.SIGMA_FLOOR)
+                name = tuple(name) if isinstance(name, tuple) else (name,)
+                out[name if len(columns) > 1 else name[0]] = {"center": center, "sigma": sigma, "n": int(len(values))}
+            return out
+        base._cache[key] = {"key": entries(["adapter", "process"]), "adapter": entries(["adapter"])}
+    return base._cache[key]
+
+
+def _offset_scale_for(scales: Mapping, adapter: str, process: str) -> dict | None:
+    entry = scales["key"].get((adapter, process))
+    if entry is not None and entry["n"] >= difficulty.MIN_VALUES_FOR_KEY:
+        return {**entry, "basis": "key"}
+    fallback = scales["adapter"].get(adapter)
+    return {**fallback, "basis": "adapter"} if fallback is not None else None
+
+
+def realize_variance(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame) -> Realization:
+    """GutenTAG variance on rows (`gutentag.variance_log_values`): every S row of the event key that STARTS in the
+    10-minute interval and is a later row of a multi-row transaction (`offset_eligible`, the FM row set) keeps its START
+    and takes elapsed = exp(key log median + noise), noise ~ the upstream variance noise with variance = k x key sigma
+    (k = sigma steps of the point). END = START + elapsed. A draw below 1 ms after rounding is discarded and the next one
+    used (constrained draw, counted like ADBench discards: G2 discard share)."""
+    base, segment = context.base, context.segment
+    times = base.time_values(segment)
+    scales = offset_log_scales(base, segment)
+    steps = difficulty.SIGMA_STEPS[cell.level]
+    subset = _key_rows(rows, zip(plan["adapter"], plan["process"])).copy()
+    eligible = ((subset["status"] == "S").to_numpy() & subset["elapsed_ms"].notna().to_numpy()
+                & (subset["elapsed_ms"] >= 0).to_numpy() & offset_eligible(subset, times))
+    records, dropped = [], {}
+    counts = {"vectorsUsed": 0, "vectorsDiscarded": 0, **{reason: 0 for reason in DISCARD_REASONS}}
+    for item in plan.itertuples(index=False):
+        end = int(item.start_bin) + FEATURE_MISMATCH_LENGTH - 1
+        mask = (eligible & (subset["adapter"] == item.adapter).to_numpy() & (subset["process"] == item.process).to_numpy()
+                & (subset["start_bin"] >= item.start_bin).to_numpy() & (subset["start_bin"] <= end).to_numpy()
+                & subset["event_id"].isna().to_numpy())
+        index = subset.index[mask]
+        if not len(index):
+            dropped[item.event_id] = "no_row_in_interval"
+            continue
+        scale = _offset_scale_for(scales, item.adapter, item.process)
+        if scale is None:
+            dropped[item.event_id] = "no_key_reference"
+            continue
+        rng = np.random.default_rng(_seed(context.seed, cell.id, item.event_id))
+        values: list[float] = []
+        drawn = 0
+        while len(values) < len(index):
+            if drawn >= VARIANCE_MAX_DRAWS_PER_ROW * len(index):
+                raise BatchFailed("variance_draws_mostly_impossible", {"vectorsConsumedAllDraws": counts["vectorsUsed"] + drawn,
+                                                                        "vectorsDiscardedAllDraws": counts["vectorsDiscarded"]})
+            for value in gutentag.variance_log_values(rng, len(index), scale["center"], scale["sigma"], steps):
+                drawn += 1
+                elapsed = float(np.exp(value))
+                if not np.isfinite(elapsed):
+                    counts["vectorsDiscarded"] += 1
+                    counts["elapsed_not_finite"] += 1
+                    continue
+                if round(elapsed) < MIN_ELAPSED_MS:
+                    counts["vectorsDiscarded"] += 1
+                    counts["elapsed_below_1ms"] += 1
+                    continue
+                values.append(elapsed)
+                if len(values) == len(index):
+                    break
+        counts["vectorsUsed"] += drawn
+        subset.loc[index, "endTime"] = subset.loc[index, "startTime"] + pd.to_timedelta(np.round(values), unit="ms")
+        realize._refresh_bins(subset, index)
+        realize._mark(subset, index, item.event_id, "endTime")
+        records.append({"event_id": item.event_id, "adapter": item.adapter, "process": item.process,
+                        "start_bin": int(item.start_bin), "end_bin": end, "rows": int(len(index)),
+                        "target_sigma": steps, "reference_basis": scale["basis"],
+                        "upstream_parameter": float(steps * scale["sigma"]),
+                        "strength_rule": gutentag.strength_rule(cell.type, cell.level)})
+    subset["injected"] = subset["event_id"].notna()
+    used = counts["vectorsUsed"]
+    log = {**counts, "vectorsConsumedAllDraws": used, "vectorsDiscardedAllDraws": counts["vectorsDiscarded"],
+           "discardShare": counts["vectorsDiscarded"] / used if used else 0.0, "droppedEvents": dropped,
+           "rowsPlaced": int(sum(r["rows"] for r in records))}
+    return Realization(pd.DataFrame(records), subset, rows.iloc[0:0], log=log)
 
 
 def _realize_adbench(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame, work: Path,
@@ -1504,6 +1789,8 @@ def _save(directory: Path, event_table: pd.DataFrame, patch: Patch, realized: Re
         np.save(directory / "removed_uids.npy", removed)
         if realized.bins is not None:
             realized.bins.to_parquet(directory / "event_bins.parquet", index=False)
+        if realized.landing is not None:
+            realized.landing.to_parquet(directory / "landing_bins.parquet", index=False)
     event_table.to_parquet(directory / "events.parquet", index=False)
     patch.window.to_parquet(directory / "window.parquet", index=False)
     np.save(directory / "sequences.npy", patch.sequences)

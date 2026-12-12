@@ -865,6 +865,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--attempt", type=int, default=1, help="validity: 1 = first run, at most 3 (recorded)")
     parser.add_argument("--roles", nargs="*", help="validity: cell roles to build and check (default protocol "
                                                    "validity.rolesChecked)")
+    parser.add_argument("--cells", nargs="*", help="keep only cells whose id matches one of these regular expressions "
+                                                   "(re.search on the cell id, e.g. 'gutentag/' or "
+                                                   "'numalogic/feature_mismatch_window'); default: every cell")
     args = parser.parse_args(argv)
     protocol = _paths.load_protocol()
     out = args.runs / args.bundle / args.plan
@@ -944,7 +947,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     seeds = args.seeds or protocol["seeds"]
     adapters = [a for a in models.REGISTRY.values() if a.frame == args.bundle and (not args.models or a.name in args.models)]
     configs = configs_for(args.bundle, args.plan, adapters, args.inputs, seeds)
-    cells = injection.default_cells(protocol, inputs=args.inputs, include=args.generators)
+    cells = filter_cells(injection.default_cells(protocol, inputs=args.inputs, include=args.generators), args.cells)
     needs_gen = [c.id for c in cells if c.generator == "numalogic" or c.type == "adbench_dependency"]
     if args.gen_python is None and needs_gen:
         parser.error("--gen-python is required for Numalogic / ADBench dependency cells (or leave them out with "
@@ -1004,6 +1007,20 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 DEFAULT_INPUTS = ("A", "B", "Bx")
+
+
+def filter_cells(cells: Sequence[injection.Cell], patterns: Sequence[str] | None) -> list[injection.Cell]:
+    """`--cells`: the cells whose id matches any pattern (re.search); None or empty keeps every cell. A pattern that
+    matches nothing is an error (a typo would otherwise run an empty set)."""
+    import re
+
+    if not patterns:
+        return list(cells)
+    compiled = [re.compile(p) for p in patterns]
+    unused = [p.pattern for p in compiled if not any(p.search(c.id) for c in cells)]
+    if unused:
+        raise ValueError(f"cells_pattern_matches_nothing:{unused}")
+    return [c for c in cells if any(p.search(c.id) for p in compiled)]
 
 
 def transaction_failures(transactions: Path | None, split: Mapping | None) -> tuple[set | None, dict]:
@@ -1075,7 +1092,7 @@ def run_fixed_rules(args, protocol: Mapping, *, log=print) -> dict:
         raise ValueError("fixed-rules needs --transactions (or --allow-no-transactions for quick checks)")
     seeds = args.seeds or protocol["seeds"]
     split = json.loads(args.splits.read_text(encoding="utf-8"))["plans"][args.plan]
-    cells = injection.default_cells(protocol, inputs=args.inputs, include=args.generators)
+    cells = filter_cells(injection.default_cells(protocol, inputs=args.inputs, include=args.generators), args.cells)
     needs_gen = [c.id for c in cells if c.generator == "numalogic" or c.type == "adbench_dependency"]
     if args.gen_python is None and needs_gen:
         raise ValueError("--gen-python is required for Numalogic / ADBench dependency cells (or --generators)")
@@ -1136,7 +1153,8 @@ def run_validity(args, protocol: Mapping, *, log=print) -> dict:
         raise ValueError(f"attempt_outside_1_{protocol['validity']['maxAttempts']}")
     seed = int((args.seeds or protocol["seeds"][:1])[0])
     roles = args.roles or protocol["validity"]["rolesChecked"]
-    cells = injection.default_cells(protocol, inputs=VALIDITY_INPUTS, include=args.generators, roles=roles)
+    cells = filter_cells(injection.default_cells(protocol, inputs=VALIDITY_INPUTS, include=args.generators, roles=roles),
+                         args.cells)
     split = json.loads(args.splits.read_text(encoding="utf-8"))["plans"][args.plan]
     keys = _busiest_keys(args.process, split, args.keys_limit) if args.keys_limit else None
     base = dataset.load(args.process, split, args.plan, lookback=protocol["windowFrame"]["lookbackMinutes"],

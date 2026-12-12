@@ -35,16 +35,39 @@ DIRECTIONS = {"sudden_spike_count": "up", "sudden_spike_count_elapsed": "up", "z
               "zero_drop": "down", "gradual_drift": "up", "feature_mismatch_window": "up", "partial_drop": "down",
               "adbench_global_elapsed": "both", "adbench_local_elapsed": "both", "adbench_cluster_elapsed": "up",
               "adbench_dependency": "both", "adbench_local": "both", "feature_mismatch_elapsed": "up", "p02_delay": "up",
-              "time_burst": "up", "input_stop": "down", "gradual_degradation": "up"}
+              "time_burst": "up", "input_stop": "down", "gradual_degradation": "up",
+              "spike_amplitude": "up", "zero_drop_platform": "down", "sharp_drop_platform": "down",
+              "drift_mean_creep": "up", "feature_mismatch_window_elapsed": "up", "feature_mismatch_variance": "both",
+              "throughput_decline_creep": "down", "throughput_decline_amplitude": "down",
+              "completion_shortfall_platform": "down", "sudden_spike_count_elapsed_mean": "up",
+              "elapsed_spike_amplitude": "up"}
 # window value per type (G5 / G6): bin channel
 WINDOW_CHANNEL = {"sudden_spike_count": "arrivals", "sudden_spike_count_elapsed": "elapsed_p95",
                   "zero_drop_global": "arrivals", "zero_drop": "arrivals", "gradual_drift": "elapsed_p95",
                   "feature_mismatch_window": "fail_rate", "partial_drop": "arrivals", "time_burst": "arrivals",
-                  "input_stop": "arrivals", "gradual_degradation": "elapsed_p95"}
-SPIKE_TYPES = frozenset({"sudden_spike_count", "sudden_spike_count_elapsed", "time_burst"})
-ZERO_TYPES = frozenset({"zero_drop_global", "zero_drop", "input_stop"})
-DRIFT_TYPES = frozenset({"gradual_drift", "gradual_degradation"})
+                  "input_stop": "arrivals", "gradual_degradation": "elapsed_p95",
+                  "spike_amplitude": "arrivals", "zero_drop_platform": "arrivals", "sharp_drop_platform": "arrivals",
+                  "drift_mean_creep": "elapsed_p95", "feature_mismatch_window_elapsed": "elapsed_p95",
+                  "throughput_decline_creep": "arrivals", "throughput_decline_amplitude": "arrivals",
+                  "completion_shortfall_platform": "completions", "sudden_spike_count_elapsed_mean": "elapsed_p95",
+                  "elapsed_spike_amplitude": "elapsed_p95"}
+SPIKE_TYPES = frozenset({"sudden_spike_count", "sudden_spike_count_elapsed", "time_burst", "spike_amplitude",
+                         "sudden_spike_count_elapsed_mean", "elapsed_spike_amplitude"})
+ZERO_TYPES = frozenset({"zero_drop_global", "zero_drop", "input_stop", "zero_drop_platform"})
+ZERO_REQUIRED = frozenset({"zero_drop_global", "zero_drop_platform"})  # G7 zero share judged (full stop: by definition)
+DROP_TYPES = frozenset({"sharp_drop_platform"})  # sharp drop (급감): protocol validity.G7.sharp_drop
+DRIFT_TYPES = frozenset({"gradual_drift", "gradual_degradation", "drift_mean_creep"})
+DECLINE_TYPES = frozenset({"throughput_decline_creep", "throughput_decline_amplitude"})  # 3-b: protocol validity.G7.gradual_decline
+# G7 target of these types = the strength point x the key median every minute (event column g7_target_arrivals), not
+# the generator's own per-minute target (the amplitude bell would make G7 pass by itself)
+STRENGTH_TARGET_TYPES = frozenset({"spike_amplitude", "sharp_drop_platform"})
+# 1-b window cell: G7 on the elapsed multiple (protocol validity.G7.sudden_spike_elapsed, event column g7_target_elapsed)
+ELAPSED_SPIKE_TYPES = frozenset({"sudden_spike_count_elapsed", "sudden_spike_count_elapsed_mean", "elapsed_spike_amplitude"})
+LOW_MEDIAN_PER_MINUTE = 3  # 3-b record only: keys whose median is below this many arrivals per minute
 FM_MAIN = ("adbench", "adbench_dependency")
+# row relation check (protocol validity.FM): the FM main cell; window relation check (validity.FM.window, user decision
+# 2026-12-12): the window FM cells
+FM_WINDOW_TYPES = frozenset({"feature_mismatch_window", "feature_mismatch_window_elapsed", "completion_shortfall_platform"})
 
 
 class EvaluationSegmentRefused(RuntimeError):
@@ -75,6 +98,9 @@ class CellData:
     dropped: dict = field(default_factory=dict)  # reason -> planned events that did not survive (ok batches)
     failed_logs: list[dict] = field(default_factory=list)  # logs of failed batches (ADBench discards)
     removed_batch: np.ndarray = field(default_factory=lambda: np.zeros(0, object))  # batch of each removed uid
+    # window cells: minutes outside each event interval where its changed rows land (injection.landing_bins); None = the
+    # cache has no landing file (built before it was recorded)
+    landing: pd.DataFrame | None = None
 
 
 def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mapping) -> dict[str, CellData]:
@@ -83,7 +109,9 @@ def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mappi
     manifest = json.loads((Path(directory) / "manifest.json").read_text(encoding="utf-8"))
     out = {}
     for cell in cells:
-        parts = {"events": [], "rows_changed": [], "removed": [], "removed_batch": [], "bins": [], "window": [], "rows": {}}
+        parts = {"events": [], "rows_changed": [], "removed": [], "removed_batch": [], "bins": [], "window": [], "rows": {},
+                 "landing": []}
+        landing_files = event_batches = 0
         logs, ok, failed, planned, dropped, failed_logs = [], 0, 0, 0, {}, []
         for batch_id, entry in sorted(manifest["batches"].items()):
             if entry["cell"] != cell.id:
@@ -105,6 +133,10 @@ def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mappi
             if not (folder / "events.parquet").exists():
                 continue
             parts["events"].append(pd.read_parquet(folder / "events.parquet"))
+            event_batches += 1
+            if (folder / "landing_bins.parquet").exists():
+                landing_files += 1
+                parts["landing"].append(pd.read_parquet(folder / "landing_bins.parquet"))
             for name, target in (("changed_rows.parquet", "rows_changed"), ("event_bins.parquet", "bins"),
                                  ("window.parquet", "window")):
                 if (folder / name).exists():
@@ -131,7 +163,10 @@ def load_cells(directory: Path, cells: Sequence[injection.Cell], protocol: Mappi
                                 joined(parts["bins"]), joined(parts["window"]),
                                 {k: joined(v) for k, v in parts["rows"].items()}, logs, ok, failed, planned, dropped,
                                 failed_logs,
-                                np.concatenate(parts["removed_batch"]) if parts["removed_batch"] else np.zeros(0, object))
+                                np.concatenate(parts["removed_batch"]) if parts["removed_batch"] else np.zeros(0, object),
+                                # recorded only when EVERY batch with events has the file (a cell built partly
+                                # before landing_bins existed is treated as not recorded)
+                                joined(parts["landing"]) if landing_files and landing_files == event_batches else None)
     return out
 
 
@@ -373,7 +408,7 @@ def values_for(data: CellData, normal: Normal) -> tuple[np.ndarray, np.ndarray, 
     if channel == "fail_rate":
         return (bins[channel].dropna().to_numpy(dtype="float64"), _sample(normal_bins[channel].dropna().to_numpy()),
                 direction, "fail rate per minute")
-    medians = normal.count_median if channel == "arrivals" else normal.p95_median
+    medians = normal.count_median if channel in ("arrivals", "completions") else normal.p95_median
     scale = bins["key"].map(lambda k: medians.get(k, np.nan)).to_numpy(dtype="float64")
     anomaly = bins[channel].to_numpy(dtype="float64") / scale
     normal_scale = np.array([medians.get(k, np.nan) for k in zip(normal_bins["adapter"], normal_bins["process"])])
@@ -662,32 +697,63 @@ def _g6_primary(data: CellData, normal: Normal, cases: Mapping, rules: Mapping, 
 
 # ---------------------------------------------------------------- G7
 
+def _ratio_g7(data: CellData, rule: Mapping, column: str, strength_column: str | None) -> dict:
+    """Per event: mean realized `column` over the targeted minutes / the target; target = the event's strength column
+    (a constant k x key median every minute) or, without one, the generator's own per-minute target. Pass = event
+    median inside medianRatio and >= minShareAtLeast of the events at >= atLeast."""
+    target_column = f"target_{column}"
+    if target_column not in data.bins:
+        return {"applies": True, "pass": False, "reason": "no_targeted_minutes"}
+    strength = None
+    if strength_column is not None:
+        if strength_column not in data.events:
+            return {"applies": True, "pass": False, "reason": f"no_{strength_column}"}
+        strength = dict(zip(data.events["event_id"], pd.to_numeric(data.events[strength_column], errors="coerce")))
+    ratios = []
+    no_value = planned_minutes = 0
+    for event_id, group in data.bins.groupby("event_id"):
+        planned = group[target_column].notna()
+        if not planned.any():
+            continue
+        want = strength.get(event_id, np.nan) if strength is not None else group.loc[planned, target_column].mean()
+        values = group.loc[planned, column]
+        planned_minutes += int(planned.sum())
+        no_value += int(values.isna().sum())  # a targeted minute with no row: no value, left out of the mean
+        got = values.mean()
+        ratios.append(got / want if want > 0 else np.nan)
+    ratios = np.asarray(ratios, float)
+    ratios = ratios[np.isfinite(ratios)]
+    if not len(ratios):
+        return {"applies": True, "pass": False, "reason": "no_targeted_minutes"}
+    median, share = float(np.median(ratios)), float(np.mean(ratios >= rule["atLeast"]))
+    low, high = rule["medianRatio"]
+    return {"applies": True, "pass": bool(low <= median <= high and share >= rule["minShareAtLeast"]),
+            "realizedOverTargetMedian": median, "shareAtLeast": share, "atLeast": rule["atLeast"],
+            "events": int(len(ratios)), "column": column,
+            "targetedMinutes": int(planned_minutes), "targetedMinutesNoValue": int(no_value),
+            "target": ("strength point x key median every minute" if strength is not None
+                       else "generator target per minute")}
+
+
 def check_g7(data: CellData, rules: Mapping, midnight_guard: int) -> dict:
     cell, entry = data.cell, data.entry or {}
     if entry.get("frame") != "window" or not len(data.bins) or not len(data.events):
-        applies = entry.get("frame") == "window" and cell.type in SPIKE_TYPES | ZERO_TYPES | DRIFT_TYPES
+        applies = entry.get("frame") == "window" and cell.type in SPIKE_TYPES | ZERO_TYPES | DRIFT_TYPES | DROP_TYPES \
+            | DECLINE_TYPES
         return {"applies": applies, "pass": False if applies else None,
                 "reason": "no_event_bins" if applies else "not_applicable"}
     bins = data.bins
-    if cell.type in SPIKE_TYPES:
-        rule = rules["sudden_spike"]
-        ratios = []
-        for _, group in bins.groupby("event_id"):
-            planned = group["target_arrivals"].notna()
-            if not planned.any():
-                continue
-            want = group.loc[planned, "target_arrivals"].mean()
-            got = group.loc[planned, "arrivals"].mean()
-            ratios.append(got / want if want > 0 else np.nan)
-        ratios = np.asarray(ratios, float)
-        ratios = ratios[np.isfinite(ratios)]
-        if not len(ratios):
-            return {"applies": True, "pass": False, "reason": "no_targeted_minutes"}
-        median, share = float(np.median(ratios)), float(np.mean(ratios >= rule["atLeast"]))
-        low, high = rule["medianRatio"]
-        return {"applies": True, "pass": bool(low <= median <= high and share >= rule["minShareAtLeast"]),
-                "realizedOverTargetMedian": median, "shareAtLeast": share, "atLeast": rule["atLeast"],
-                "events": int(len(ratios))}
+    if cell.type in ELAPSED_SPIKE_TYPES:
+        # 1-b (user decision 2026-12-12): the shape check is the elapsed multiple; the count part stays recorded
+        # (1-a evidence), never blocking here
+        out = _ratio_g7(data, rules["sudden_spike_elapsed"], "elapsed_p95", "g7_target_elapsed")
+        if "target_arrivals" in data.bins and data.bins["target_arrivals"].notna().any():
+            out["countPart"] = _ratio_g7(data, rules["sudden_spike"], "arrivals", None)
+            out["countPartRole"] = "report only (1-a evidence)"
+        return out
+    if cell.type in SPIKE_TYPES | DROP_TYPES:
+        rule = rules["sharp_drop" if cell.type in DROP_TYPES else "sudden_spike"]
+        return _ratio_g7(data, rule, "arrivals", "g7_target_arrivals" if cell.type in STRENGTH_TARGET_TYPES else None)
     if cell.type in ZERO_TYPES:
         rule = rules["zero_drop"]
         overlap = int(sum(events.touches_midnight(int(e.start_bin), int(e.end_bin), midnight_guard)
@@ -700,7 +766,7 @@ def check_g7(data: CellData, rules: Mapping, midnight_guard: int) -> dict:
         zero_share_all = float(np.mean(after == 0))
         zero_share = float(np.mean(after[active] == 0)) if active.any() else None
         per_event = bins[active].assign(zero=after[active] == 0).groupby("event_id")["zero"].mean()
-        needs_zero = cell.type == "zero_drop_global"
+        needs_zero = cell.type in ZERO_REQUIRED
         passed = overlap <= rule["maxMidnightOverlap"] and (
             not needs_zero or (zero_share is not None and zero_share >= rule["minZeroMinuteShare"]))
         return {"applies": True, "pass": bool(passed), "zeroMinuteShare": zero_share,
@@ -731,7 +797,226 @@ def check_g7(data: CellData, rules: Mapping, midnight_guard: int) -> dict:
         low, high = rule["endRatio"]
         return {"applies": True, "pass": bool(rho >= rule["minSpearman"] and low <= end <= high),
                 "spearmanEventMedian": rho, "endRatioEventMedian": end, "events": int(len(rhos))}
+    if cell.type in DECLINE_TYPES:
+        from scipy.stats import spearmanr
+
+        rule = rules["gradual_decline"]
+        strength = dict(zip(data.events["event_id"], pd.to_numeric(data.events.get("g7_target_arrivals"), errors="coerce")))
+        rhos, ends = [], []
+        for event_id, group in bins.groupby("event_id"):
+            group = group.sort_values("bin")
+            got = group["arrivals"].to_numpy(dtype="float64")
+            if len(got) >= 3 and np.ptp(got) > 0:
+                rhos.append(float(spearmanr(np.arange(len(got)), got).statistic))
+            want = strength.get(event_id, np.nan)
+            if np.isfinite(want) and want > 0:
+                ends.append(float(group.tail(rule["endMinutes"])["arrivals"].mean() / want))
+        if not rhos or not ends:
+            return {"applies": True, "pass": False, "reason": "too_few_minutes_with_rows"}
+        rho, end = float(np.median(rhos)), float(np.median(ends))
+        low, high = rule["endRatio"]
+        medians = pd.to_numeric(data.events.get("count_median"), errors="coerce") if "count_median" in data.events \
+            else pd.Series(np.nan, index=data.events.index)
+        ev = data.events
+        key_list = (list(zip(ev["adapter"], ev["process"])) if {"adapter", "process"} <= set(ev.columns)
+                    else list(ev["event_id"]))
+        low_keys = {k for k, m in zip(key_list, medians) if np.isfinite(m) and m < LOW_MEDIAN_PER_MINUTE}
+        return {"applies": True, "pass": bool(rho <= -rule["minSpearman"] and low <= end <= high),
+                "spearmanEventMedian": rho, "endRatioEventMedian": end, "events": int(len(rhos)),
+                "target": "end = fraction x key median (event column g7_target_arrivals)",
+                "keysMedianBelow3PerMinute": int(len(low_keys)),
+                "eventsMedianBelow3PerMinute": int(np.sum(np.isfinite(medians) & (medians < LOW_MEDIAN_PER_MINUTE))),
+                "keys": int(len(set(key_list))),
+                "endRatioNote": "weak check on low-count keys: the end target and the realized counts are whole rows, so "
+                                "with a key median below 3 per minute the end ratio moves in steps of 1/3 or more and "
+                                "rounding alone can put it inside or outside endRatio"}
     return {"applies": False, "pass": None, "reason": "not_applicable"}
+
+
+# ---------------------------------------------------------------- GR: changed values inside the usual range (4-a / 4-b)
+
+RANGE_SUBTYPES = ("4-a", "4-b")
+WINDOW_RANGE_CHANNELS = ("arrivals", "completions", "fail_rate", "elapsed_p95")
+LANDING_RANGE_CHANNELS = ("completions", "elapsed_p95")  # judged at the landing minutes (injection.landing_bins)
+
+
+def _key_ranges(table: pd.DataFrame, column: str, low_q: float, high_q: float, min_values: int) -> dict:
+    out = {}
+    for key, group in table.groupby(["adapter", "process"], sort=False):
+        values = group[column].to_numpy(dtype="float64")
+        values = values[np.isfinite(values)]
+        if len(values) >= min_values:
+            out[key] = (float(np.quantile(values, low_q)), float(np.quantile(values, high_q)))
+    return out
+
+
+def check_range(data: CellData, base: dataset.Base, rules: Mapping, segment: str) -> dict:
+    """GR (protocol validity.GR, user decision 2026-12-12): every value the generator changed lies inside the event
+    key's usual range = the training segment's [lowQuantile, highQuantile] of that value (window: the channel per active
+    minute; row: S-row elapsed). Pass = share inside >= minInRangeShare. A key with fewer than minValuesPerKey training
+    values has no range: its values count as OUTSIDE (blocking side; counted in valuesNoKeyRangeCountedOutside and
+    keysNotJudged). A window minute with no value (NaN) is left out and counted (windowMinutesNoValue); no value = fail.
+    Window cells also judge completions and elapsed p95 at the landing minutes (injection.landing_bins: where the
+    event's changed rows end outside its interval, e.g. delayed completions at end_bin + 1), pooled into the same share
+    and reported apart (`landing`); a window cache without that record fails (landing_minutes_not_recorded).
+    Reported beside it: the same share for the segment's clean values of the same keys (the evidence for the number)."""
+    _refuse_eval(segment, "GR")
+    low_q, high_q, min_values = rules["lowQuantile"], rules["highQuantile"], int(rules["minValuesPerKey"])
+    inside = total = 0
+    normal_inside = normal_total = 0
+    not_judged: set = set()
+    unjudged_values = nan_values = 0
+    by_column = {}
+    landing_info: dict = {"recorded": None, "note": "row frame: every changed row is judged wherever it ends (the row is "
+                                                    "the unit), so there is no separate landing minute"}
+    entry = data.entry or {}
+    if entry.get("frame") == "window":
+        if not len(data.bins) or not len(data.events):
+            return {"applies": True, "pass": False, "reason": "no_event_bins"}
+        key_of = dict(zip(data.events["event_id"], zip(data.events["adapter"], data.events["process"])))
+        bins = data.bins.assign(adapter=data.bins["event_id"].map(lambda e: key_of[e][0]),
+                                process=data.bins["event_id"].map(lambda e: key_of[e][1]))
+        train = base.bins["train"]
+        train = train[(train["arrivals"] > 0) | (train["completions"] > 0)]
+        clean = base.bins[segment]
+        clean = clean[(clean["arrivals"] > 0) | (clean["completions"] > 0)]
+        keys = set(key_of.values())
+        clean = clean[np.fromiter(((a, p) in keys for a, p in zip(clean["adapter"], clean["process"])), bool, len(clean))]
+        for channel in WINDOW_RANGE_CHANNELS:
+            target = f"target_{channel}"
+            if target not in bins:
+                continue
+            moved = bins[bins[target].notna()]
+            if not len(moved):
+                continue
+            ranges = _key_ranges(train, channel, low_q, high_q, min_values)
+            got = moved[channel].to_numpy(dtype="float64")
+            lows = np.array([ranges.get(k, (np.nan, np.nan))[0] for k in zip(moved["adapter"], moved["process"])])
+            highs = np.array([ranges.get(k, (np.nan, np.nan))[1] for k in zip(moved["adapter"], moved["process"])])
+            has_value = np.isfinite(got)
+            judged = np.isfinite(lows) & has_value
+            not_judged |= {k for k in zip(moved["adapter"], moved["process"]) if k not in ranges}
+            ok = judged & (got >= lows) & (got <= highs)
+            # a value with no key range counts as OUTSIDE (blocking side); a minute with no value (NaN: no row in
+            # the minute) cannot be placed in or out and is only counted
+            counted = has_value
+            inside += int(ok.sum()); total += int(counted.sum())
+            unjudged_values += int((counted & ~judged).sum()); nan_values += int((~has_value).sum())
+            c_got = clean[channel].to_numpy(dtype="float64")
+            c_lows = np.array([ranges.get(k, (np.nan, np.nan))[0] for k in zip(clean["adapter"], clean["process"])])
+            c_highs = np.array([ranges.get(k, (np.nan, np.nan))[1] for k in zip(clean["adapter"], clean["process"])])
+            c_judged = np.isfinite(c_lows) & np.isfinite(c_got)
+            normal_inside += int((c_judged & (c_got >= c_lows) & (c_got <= c_highs)).sum())
+            normal_total += int(c_judged.sum())
+            by_column[channel] = {"inRangeShare": float(ok.sum() / counted.sum()) if counted.any() else None,
+                                  "values": int(counted.sum()), "valuesNoKeyRange": int((counted & ~judged).sum()),
+                                  "minutesNoValue": int((~has_value).sum()),
+                                  "normalInRangeShare": float((c_judged & (c_got >= c_lows) & (c_got <= c_highs)).sum()
+                                                              / c_judged.sum()) if c_judged.any() else None}
+        # landing minutes (coordinator 2nd review, applied to every 4-a / 4-b window cell): the minutes outside the
+        # interval where the event's changed rows end (delayed completions at end_bin + 1, injection.landing_bins) are
+        # changed values too: completions and elapsed p95 there are judged against the same key ranges
+        if data.landing is None:
+            landing_info = {"recorded": False}
+        else:
+            landing = data.landing
+            landing = landing[landing["event_id"].isin(key_of)] if len(landing) else landing
+            kinds = landing["kind"] if "kind" in landing else pd.Series(injection.LANDING_END, index=landing.index)
+            moved = landing[(kinds == injection.LANDING_START).to_numpy()]
+            landing = landing[(kinds != injection.LANDING_START).to_numpy()]
+            landing_info = {"recorded": True, "minutes": int(len(landing)),
+                            "events": int(landing["event_id"].nunique()) if len(landing) else 0,
+                            "eventsTotal": int(len(key_of)),
+                            "rowsLanded": int(landing["rows_landed"].sum()) if len(landing) else 0}
+            land_inside = land_total = 0
+            for channel in LANDING_RANGE_CHANNELS:
+                if not len(landing):
+                    break
+                ranges = _key_ranges(train, channel, low_q, high_q, min_values)
+                keys_l = [key_of[e] for e in landing["event_id"]]
+                got = landing[channel].to_numpy(dtype="float64")
+                lows = np.array([ranges.get(k, (np.nan, np.nan))[0] for k in keys_l])
+                highs = np.array([ranges.get(k, (np.nan, np.nan))[1] for k in keys_l])
+                has_value = np.isfinite(got)
+                judged = np.isfinite(lows) & has_value
+                not_judged |= {k for k in keys_l if k not in ranges}
+                ok = judged & (got >= lows) & (got <= highs)
+                land_inside += int(ok.sum()); land_total += int(has_value.sum())  # judged apart from the interval
+                unjudged_values += int((has_value & ~judged).sum()); nan_values += int((~has_value).sum())
+                above = has_value & judged & (got > highs)
+                by_column[f"landing_{channel}"] = {
+                    "inRangeShare": float(ok.sum() / has_value.sum()) if has_value.any() else None,
+                    "values": int(has_value.sum()), "valuesNoKeyRange": int((has_value & ~judged).sum()),
+                    "minutesNoValue": int((~has_value).sum()), "aboveRange": int(above.sum()),
+                    "medianValue": float(np.nanmedian(got)) if has_value.any() else None,
+                    "medianBefore": (float(np.nanmedian(landing[f"{channel}_before"].to_numpy(dtype="float64")))
+                                     if np.isfinite(landing[f"{channel}_before"].to_numpy(dtype="float64")).any()
+                                     else None)}
+            landing_info["inRangeShare"] = land_inside / land_total if land_total else None
+            landing_info["values"] = int(land_total)
+            landing_info["pass"] = (None if not land_total
+                                    else bool(land_inside / land_total >= rules["minInRangeShare"]))
+            # START moved earlier (elapsed stretched past its END minute): arrivals change before the interval.
+            # Recorded only (coordinator review 3 advice), never judged
+            landing_info["startMoved"] = {
+                "minutes": int(len(moved)), "rows": int(moved["rows_landed"].sum()) if len(moved) else 0,
+                "arrivalsMedian": float(moved["arrivals"].median()) if len(moved) else None,
+                "arrivalsBeforeMedian": (float(moved["arrivals_before"].median())
+                                         if len(moved) and "arrivals_before" in moved else None),
+                "role": "report only"}
+    else:
+        changed = data.rows_changed
+        if "event_id" in changed:
+            changed = changed[changed["event_id"].notna()]
+        if not len(changed):
+            return {"applies": True, "pass": False, "reason": "no_injected_rows"}
+        train = base.segment_rows("train")
+        train = pd.DataFrame({"adapter": train["adapter"].to_numpy(), "process": train["process"].to_numpy(),
+                              "elapsed": np.where((train["status"] == "S").to_numpy(),
+                                                  train["elapsed_ms"].to_numpy(dtype="float64"), np.nan)})
+        ranges = _key_ranges(train, "elapsed", low_q, high_q, min_values)
+        got = (pd.to_datetime(changed["endTime"]) - pd.to_datetime(changed["startTime"])).dt.total_seconds().to_numpy() * 1000
+        keys_rows = list(zip(changed["adapter"], changed["process"]))
+        lows = np.array([ranges.get(k, (np.nan, np.nan))[0] for k in keys_rows])
+        highs = np.array([ranges.get(k, (np.nan, np.nan))[1] for k in keys_rows])
+        judged = np.isfinite(lows)
+        not_judged |= {k for k in keys_rows if k not in ranges}
+        ok = judged & (got >= lows) & (got <= highs)
+        inside, total = int(ok.sum()), int(len(got))  # a row with no key range counts as outside
+        unjudged_values = int((~judged).sum())
+        rows = base.segment_rows(segment)
+        keys = set(keys_rows)
+        keep = (rows["status"] == "S").to_numpy() & np.fromiter(((a, p) in keys for a, p in zip(rows["adapter"], rows["process"])),
+                                                               bool, len(rows))
+        c_got = rows.loc[keep, "elapsed_ms"].to_numpy(dtype="float64")
+        c_keys = list(zip(rows.loc[keep, "adapter"], rows.loc[keep, "process"]))
+        c_lows = np.array([ranges.get(k, (np.nan, np.nan))[0] for k in c_keys])
+        c_highs = np.array([ranges.get(k, (np.nan, np.nan))[1] for k in c_keys])
+        c_judged = np.isfinite(c_lows) & np.isfinite(c_got)
+        normal_inside = int((c_judged & (c_got >= c_lows) & (c_got <= c_highs)).sum())
+        normal_total = int(c_judged.sum())
+        by_column["elapsed"] = {"inRangeShare": inside / total if total else None, "values": total,
+                                "valuesNoKeyRange": unjudged_values,
+                                "normalInRangeShare": normal_inside / normal_total if normal_total else None}
+    share = inside / total if total else None
+    # interval values and landing values are judged APART (coordinator review 3): each share >= minInRangeShare
+    passed = bool(share is not None and share >= rules["minInRangeShare"]) and landing_info.get("pass") is not False
+    reason = None
+    if entry.get("frame") == "window" and not landing_info.get("recorded"):
+        passed, reason = False, "landing_minutes_not_recorded"  # a cache from before landing_bins: cannot be judged
+    elif landing_info.get("pass") is False:
+        reason = "landing_minutes_outside_range"
+    out = {"applies": True, "pass": passed, **({"reason": reason} if reason else {}),
+            "inRangeShare": share, "values": int(total), "valuesScope": "event interval (landing minutes apart)",
+            "keysNotJudged": int(len(not_judged)),
+            "valuesNoKeyRangeCountedOutside": int(unjudged_values), "windowMinutesNoValue": int(nan_values),
+            # report only (not a pass condition: a new blocking rule is a user decision)
+            "windowMinutesNoValueShare": (nan_values / (total + nan_values)) if (total + nan_values) else None,
+            "landing": landing_info,
+            "normalInRangeShare": normal_inside / normal_total if normal_total else None,
+            "byColumn": by_column, "range": f"training key p{low_q * 100:g}..p{high_q * 100:g}",
+            "minInRangeShare": rules["minInRangeShare"]}
+    return out
 
 
 # ---------------------------------------------------------------- FM main cell
@@ -894,6 +1179,70 @@ def check_fm(data: CellData, base: dataset.Base, normal: Normal, rules: Mapping,
             "normalRows": "later rows of transactions of >= 2 rows (the injected row set)"}
 
 
+def check_fm_window(data: CellData, normal: Normal, rules: Mapping, segment: str) -> dict:
+    """Window relation check (protocol validity.FM.window, user decision 2026-12-12): the FM row thresholds on the pair
+    (arrivals per minute, completions per minute) of the event key. Per key a Gaussian KDE on half of the key's normal
+    active minutes (`_relation_out`, standardized); a minute is outside the relation when its density is below the
+    densityQuantile of that half. Injected minutes = event minutes whose arrivals or completions the generator targeted.
+    Share over every injected minute: a minute of a key whose KDE cannot be fitted (too few minutes, or counts with a
+    single value / a singular spread) counts as not broken, as in the row check; those keys are counted. Pass = share
+    >= minRelationOutShare AND |Spearman| of the key-centred pair on injected minutes < the same on normal minutes."""
+    from scipy.stats import spearmanr
+
+    _refuse_eval(segment, "FM")
+    window = rules["window"]
+    if not len(data.bins) or not len(data.events):
+        return {"applies": True, "pass": False, "reason": "no_event_bins", "pair": window["pair"]}
+    key_of = dict(zip(data.events["event_id"], zip(data.events["adapter"], data.events["process"])))
+    bins = data.bins.assign(key=data.bins["event_id"].map(key_of))
+    targeted = np.zeros(len(bins), bool)
+    for column in ("target_arrivals", "target_completions"):
+        if column in bins:
+            targeted |= bins[column].notna().to_numpy()
+    injected = bins[targeted]
+    flags, floors, skipped, keys_skipped = [], [], {}, {}
+    centred_inj, centred_nor = [], []
+    for key, group in injected.groupby("key"):
+        mine = group[["arrivals", "completions"]].to_numpy(dtype="float64")
+        clean = normal.bins[(normal.bins["adapter"] == key[0]).to_numpy() & (normal.bins["process"] == key[1]).to_numpy()]
+        clean = clean[(clean["arrivals"] > 0).to_numpy() | (clean["completions"] > 0).to_numpy()]
+        values = clean[["arrivals", "completions"]].to_numpy(dtype="float64")
+        if len(values):
+            median = np.median(values, axis=0)
+            centred_inj.append(mine - median)
+            centred_nor.append(values - median)
+        if len(values) < rules["minNormalRowsPerKey"]:
+            skipped["too_few_normal_minutes"] = skipped.get("too_few_normal_minutes", 0) + len(mine)
+            keys_skipped["too_few_normal_minutes"] = keys_skipped.get("too_few_normal_minutes", 0) + 1
+            continue
+        if len(values) > rules["maxNormalRowsPerKey"]:
+            values = values[np.random.default_rng(SEED).choice(len(values), rules["maxNormalRowsPerKey"], replace=False)]
+        fitted = _relation_out(values, mine, rules["densityQuantile"])
+        if fitted is None:
+            skipped["kde_not_fitted"] = skipped.get("kde_not_fitted", 0) + len(mine)
+            keys_skipped["kde_not_fitted"] = keys_skipped.get("kde_not_fitted", 0) + 1
+            continue
+        outside, _, floor = fitted
+        flags.append(outside)
+        floors.append(floor)
+    flagged = np.concatenate(flags) if flags else np.zeros(0, bool)
+    share = float(flagged.sum() / len(injected)) if len(injected) else None
+    inj = np.concatenate(centred_inj) if centred_inj else np.zeros((0, 2))
+    nor = np.concatenate(centred_nor) if centred_nor else np.zeros((0, 2))
+    if len(nor) > SAMPLE_CAP:
+        nor = nor[np.sort(np.random.default_rng(SEED).choice(len(nor), SAMPLE_CAP, replace=False))]
+    rho_inj = float(spearmanr(inj[:, 0], inj[:, 1]).statistic) if len(inj) >= 3 and np.ptp(inj, axis=0).all() else np.nan
+    rho_nor = float(spearmanr(nor[:, 0], nor[:, 1]).statistic) if len(nor) >= 3 and np.ptp(nor, axis=0).all() else np.nan
+    passed, weaker = fm_pass(share, rho_inj, rho_nor, rules)
+    return {"applies": True, "pass": bool(passed), "pair": window["pair"], "decided": window.get("decided"),
+            "relationOutShare": share, "minutesInjected": int(len(injected)), "minutesJudged": int(len(flagged)),
+            "relationOutShareOfJudged": float(flagged.mean()) if len(flagged) else None,
+            "minutesSkipped": skipped, "keysNotJudged": keys_skipped, "keysInjected": int(injected["key"].nunique()),
+            "eventMinutesAll": int(len(bins)), "normalFloorMedian": float(np.nanmedian(floors)) if floors else None,
+            "spearmanInjected": rho_inj, "spearmanNormal": rho_nor, "rankCorrelationWeaker": weaker,
+            "injectedMinutes": "event minutes whose arrivals or completions the generator targeted"}
+
+
 def fm_pass(share: float | None, rho_injected: float, rho_normal: float, rules: Mapping) -> tuple[bool, bool]:
     """(pass, rank correlation weaker): relation-out share over every injected row >= minRelationOutShare and
     |Spearman| of the injected pairs below the normal's."""
@@ -906,7 +1255,7 @@ def fm_pass(share: float | None, rho_injected: float, rho_normal: float, rules: 
 def decide_status(role: str | None, checks: Mapping, blocking: Sequence[str]) -> tuple[str, list[str]]:
     """Cell status from its role and the blocking checks (pass False = failed; None = not applicable)."""
     failed = [name for name in blocking if checks.get(name, {}).get("pass") is False]
-    if role not in injection.CONCLUSION_ROLES:
+    if role not in injection.STATUS_ROLES:
         return "reference_cell", failed
     if failed:
         return "validity_failed", failed
@@ -918,7 +1267,7 @@ def decide_eval_status(checks: Mapping, role: str | None = "main") -> tuple[str,
     """Evaluation recheck (G2, G3, G7 only): a conclusion cell stays usable (`recheck_pass`) unless one fails; a cross,
     reference or fallback cell is a reference cell whatever its checks say."""
     failed = [name for name in EVAL_CHECKS if checks.get(name, {}).get("pass") is False]
-    if role not in injection.CONCLUSION_ROLES:
+    if role not in injection.STATUS_ROLES:
         return "reference_cell", failed
     return ("reference_cell" if failed else "recheck_pass"), failed
 
@@ -964,6 +1313,12 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
             checks["G6"] = check_g6(item, normal, cases, rules["G6"], segment, extra)
             if (item.cell.generator, item.cell.type) == FM_MAIN:
                 checks["FM"] = check_fm(item, base, normal, rules["FM"], segment)
+            elif item.cell.type in FM_WINDOW_TYPES and "window" in rules["FM"]:
+                checks["FM"] = check_fm_window(item, normal, rules["FM"], segment)
+            elif item.cell.type == "feature_mismatch_variance":  # reference cell: the row check recorded, not claimed
+                checks["FM"] = check_fm(item, base, normal, rules["FM"], segment)
+            if (item.entry or {}).get("subType") in RANGE_SUBTYPES and "GR" in rules:
+                checks["GR"] = check_range(item, base, rules["GR"], segment)
         if side_on:  # report value: not in `blocking`, so it never decides a status
             removed = pd.DataFrame({"uid": item.removed, "batch": item.removed_batch}) if len(item.removed) \
                 else pd.DataFrame(columns=["uid", "batch"])
@@ -994,7 +1349,10 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
         failed_rows = failed_rows_report(item.events)
         if failed_rows is not None:  # Numalogic window FM cell: weak events shown, not blocking
             cells_out[cell_id]["failedRows"] = failed_rows
-        if entry.get("role") == "fallback":  # its own status as if it were the main cell (used when the switch is on)
+        cells_out[cell_id]["subType"] = entry.get("subType")
+        if entry.get("role") not in injection.STATUS_ROLES:
+            # cross / reference / fallback cell: its status as if it were a main cell (shown, never used; a fallback
+            # cell's is used when the switch is on)
             cells_out[cell_id]["statusIfUsed"] = (decide_status("main", checks, rules["blocking"])[0] if tune
                                                   else decide_eval_status(checks, "main")[0])
     # the switch is decided on the tuning segment only: an evaluation file never decides (nor copies) it, so evaluation
@@ -1005,6 +1363,8 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
         for user_type in FALLBACK_SWITCH}
     return {"version": rules["version"], "plan": plan, "segment": segment, "seed": int(seed), "attempt": int(attempt),
             "protocolVersion": protocol.get("version"),
+            # when this file was made (KST): merges of several files (subtype_report) order by it, not by argument order
+            "createdAt": pd.Timestamp.now(tz="Asia/Seoul").isoformat(timespec="seconds"),
             "adbenchEquivalence": protocol["injection"]["adbench"].get("equivalence"),
             "fallbackSwitches": switches, "thresholds": rules, "cells": cells_out,
             "strengthCurve": strength_curve(cells_out) if tune else [],
@@ -1013,8 +1373,106 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
             "observedCases": observed_case_list(burst, extra) if tune else [],
             "protocolSideEffect": ({**protocol_effect.definition(effect_rules), "segment": segment,
                                     "maxUnitsPerCell": int(side["maxUnitsPerCell"])} if side_on else None),
+            "subTypes": subtype_summary(cells_out, protocol) if tune else None,
             "note": "aggregate values only; a pass means 'plausible within the customer data constraints', not that a "
                     "real fault looks the same"}
+
+
+PUBLIC_PASS, CUSTOM_PASS, NOT_MADE = "public_generator_pass", "custom_only_pass", "not_made"
+BY_CONSTRUCTION_WORDS = "크기 맞춤으로 통과 — G7은 구성상 1, 실현 확인만 함"
+SUBTYPE_WORDS = {PUBLIC_PASS: "공개 생성기로 통과", CUSTOM_PASS: "직접 구현으로만 통과", NOT_MADE: "만들지 못함",
+                 "not_run": "이번 실행에 칸 없음"}
+
+
+def _cell_passes(cell: Mapping) -> bool:
+    status = cell.get("status")
+    if status in ("pass", "pass_no_observation"):
+        return True
+    return cell.get("statusIfUsed") in ("pass", "pass_no_observation")
+
+
+def _shape_checked(cell: Mapping) -> bool:
+    """The sub-type's shape check ran on the cell and passed: FM and GR for 4-a / 4-b, G7 otherwise. A window cell's GR
+    counts only with the landing-minute record (`GR.landing.recorded` true): a result from before it (or from a cache
+    recorded only in part) is not a shape check, whatever order the files are merged in."""
+    checks = cell.get("checks") or {}
+    if cell.get("subType") in RANGE_SUBTYPES:
+        if not all((checks.get(name) or {}).get("pass") is True for name in ("FM", "GR")):
+            return False
+        if cell.get("frame") == "window":
+            return ((checks.get("GR") or {}).get("landing") or {}).get("recorded") is True
+        return True
+    g7 = checks.get("G7") or {}
+    return bool(g7.get("applies")) and g7.get("pass") is True
+
+
+def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
+    """Per sub-type (protocol validity.subTypes): public_generator_pass when one cell of a public generator
+    (modification other than 'custom') passes every judged point it has, custom_only_pass when only a custom cell does,
+    not_made otherwise, not_run when the run has no cell of it. A cell counts when its own status passes (statusIfUsed
+    for cross / reference / fallback cells) AND its sub-type's shape check ran and passed (`_shape_checked`) at every
+    judged point (reference-role cells never count: listed in passingReferenceOnly); a cell that passes without that check (row cells have no G7; a file from before GR) is listed in
+    passingWithoutShapeCheck and does not count. Reference strength points (x1_2, x1_5, a Hard point below 2x) are not
+    judged.
+    Categories (userType) list their sub-types' answers. Report only: never changes a cell's status."""
+    lookup = {(e["generator"], e["type"]): e.get("subType") for e in protocol["injection"]["cells"]}
+    frame_of = {(e["generator"], e["type"]): e.get("frame") for e in protocol["injection"]["cells"]}
+    # cells whose G7 is 1 by construction (protocol cell field shapeCheckByConstruction): listed, never counted
+    construction = {(e["generator"], e["type"]) for e in protocol["injection"]["cells"]
+                    if e.get("shapeCheckByConstruction")}
+    attempt_of = {(e["generator"], e["type"]): int(e.get("attempt", 1)) for e in protocol["injection"]["cells"]}
+    groups: dict[tuple, list] = {}
+    attempts_seen: dict[str, int] = {}
+    for cell_id, cell in cells.items():
+        key = (cell.get("generator"), cell.get("type"))
+        cell = {**cell, "subType": cell.get("subType") or lookup.get(key), "frame": cell.get("frame") or frame_of.get(key),
+                "byConstruction": key in construction}
+        if not cell.get("subType") or cell.get("pointKind") == "reference":
+            continue
+        parts = cell_id.split("/")
+        name = "/".join(parts[:2] + parts[3:])  # the cell without its strength point (input / variant / native kept)
+        groups.setdefault((cell["subType"], name, cell.get("modification"), cell.get("role")), []).append(cell)
+        attempts_seen[name] = attempt_of.get((cell.get("generator"), cell.get("type")), 1)
+    out = {}
+    for sub, spec in protocol["validity"]["subTypes"]["types"].items():
+        everything = {name: (mod, role, items) for (s, name, mod, role), items in groups.items() if s == sub}
+        # reference cells (native size, partial drop, variance, ...) are shown, never a sub-type's evidence
+        reference_ok = sorted(name for name, (mod, role, items) in everything.items() if role == "reference"
+                              and all(_cell_passes(c) and _shape_checked(c) for c in items))
+        by_construction = sorted(name for name, (mod, role, items) in everything.items() if role != "reference"
+                                 and items[0].get("byConstruction")
+                                 and all(_cell_passes(c) and _shape_checked(c) for c in items))
+        mine = {name: (mod, items) for name, (mod, role, items) in everything.items() if role != "reference"
+                and not (items and items[0].get("byConstruction"))}
+        passing = {name: mod for name, (mod, items) in mine.items()
+                   if all(_cell_passes(c) and _shape_checked(c) for c in items)}
+        unchecked = sorted(name for name, (mod, items) in mine.items()
+                           if name not in passing and all(_cell_passes(c) for c in items))
+        public = sorted(n for n, m in passing.items() if m != "custom")
+        custom = sorted(n for n, m in passing.items() if m == "custom")
+        verdict = "not_run" if not everything else PUBLIC_PASS if public else CUSTOM_PASS if custom else NOT_MADE
+        out[sub] = {"category": spec["category"], "name": spec["name"], "verdict": verdict, "words": SUBTYPE_WORDS[verdict],
+                    "passingPublic": public, "passingCustom": custom, "passingWithoutShapeCheck": unchecked,
+                    "passingReferenceOnly": reference_ok,
+                    # G7 is 1 by construction (the generator sizes to the target mean and the realization matches each
+                    # minute): shown as BY_CONSTRUCTION_WORDS, never counted
+                    "passingByConstruction": by_construction, "byConstructionWords": BY_CONSTRUCTION_WORDS,
+                    "notPassing": sorted([n for n in mine if n not in passing and n not in unchecked]
+                                         + [n for n, (m, r, items) in everything.items() if r != "reference"
+                                            and items and items[0].get("byConstruction") and n not in by_construction]),
+                    # attempt number per cell (protocol cell field attempt): which try each cell is
+                    "attempts": {name: attempts_seen[name] for name in sorted(everything)}}
+    return out
+
+
+def merge_subtype_cells(*files: Mapping) -> dict:
+    """Cells of several tuning validity.json bodies (later files win per cell id), for one sub-type table. Callers order
+    the bodies by when they were made (`subtype_report.ordered`), so the argument order does not matter there."""
+    cells: dict = {}
+    for body in files:
+        for cell_id, cell in body["cells"].items():
+            cells[cell_id] = cell
+    return cells
 
 
 def observed_case_list(burst: Mapping | None, extra: Sequence[Mapping]) -> list[dict]:
@@ -1135,7 +1593,7 @@ def cell_rows(result: Mapping) -> list[dict]:
         g7 = checks.get("G7", {})
         g7_value = next((g7[k] for k in ("realizedOverTargetMedian", "zeroMinuteShare", "spearmanEventMedian") if k in g7), None)
         fm = checks.get("FM", {})
-        main_pair = next(iter(fm.get("pairs", {}).values()), {}) if fm else {}
+        main_pair = (next(iter(fm.get("pairs", {}).values()), {}) if fm.get("pairs") else fm) if fm else {}
         rows.append({"cell": cell_id, "status": item["status"], "role": item["role"], "userType": item["userType"],
                      "generator": item["generator"], "type": item["type"], "point": item["point"],
                      "pointKind": item["pointKind"], "input": item["input"], "modification": item["modification"],
@@ -1226,7 +1684,11 @@ def summary_checks(checks: Mapping, rules: Mapping) -> dict[str, str]:
             measured, criterion = (g7.get("reason") or "-"), "-"
         out["G7"] = f"{measured} / {criterion} / {_verdict(g7.get('pass'))}"
     fm = checks.get("FM")
-    if fm is not None:
+    if fm is not None and "pairs" not in fm and "pair" in fm:  # window relation check
+        out["FM"] = (f"창 관계 밖 비율 {_num(fm.get('relationOutShare'))}, 순위 상관 주입 {_num(fm.get('spearmanInjected'))}"
+                     f" / 정상 {_num(fm.get('spearmanNormal'))}, 판정 못 한 키 {fm.get('keysNotJudged') or {}} / 비율 >= "
+                     f"{rules['FM']['minRelationOutShare']}, |주입 상관| < |정상 상관| / {_verdict(fm.get('pass'))}")
+    elif fm is not None:
         main = next(iter((fm.get("pairs") or {}).values()), {})
         out["FM"] = (f"관계 밖 비율 {_num(main.get('relationOutShare'))}, 순위 상관 주입 {_num(main.get('spearmanInjected'))}"
                      f" / 정상 {_num(main.get('spearmanNormal'))} / 비율 >= {rules['FM']['minRelationOutShare']}, "
@@ -1245,7 +1707,7 @@ def summary_rows(result: Mapping) -> list[dict]:
         g6 = checks.get("G6", {})
         extra = g6.get("extraCases") or []
         fm = checks.get("FM", {})
-        main_pair = next(iter((fm.get("pairs") or {}).values()), {}) if fm else {}
+        main_pair = (next(iter(fm.get("pairs", {}).values()), {}) if fm.get("pairs") else fm) if fm else {}
         failed = item.get("failedRows") or {}
         effect = item.get("protocolSideEffect") or {}
         new_kinds = {}

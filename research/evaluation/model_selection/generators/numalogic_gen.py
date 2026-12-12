@@ -60,10 +60,20 @@ TYPES = {
                            "length": 10, "direction": {"arrivals": 1}},
     "sudden_spike_count_elapsed": {"variant": "original", "kind": "collective", "columns": ["arrivals", "elapsed_p95"],
                                    "sign": "positive", "length": 10, "direction": {"arrivals": 1, "elapsed_p95": 1}},
+    # 1-b attempt 2: the same collective recipe, elapsed sized on the ARITHMETIC mean of the moved minutes (as the counts:
+    # mean of the moved minutes' elapsed p95 = the strength point x key median) instead of the log-space mean step
+    "sudden_spike_count_elapsed_mean": {"variant": "original", "kind": "collective", "columns": ["arrivals", "elapsed_p95"],
+                                        "sign": "positive", "length": 10, "direction": {"arrivals": 1, "elapsed_p95": 1},
+                                        "elapsedSizing": "arithmetic"},
     # fail-rate part: the fail-rate sigma sits on its floor for almost every key, so k x sigma is a fixed rate step per
     # level ("fixed_value" variant, a reference cell, not a main result cell)
     "feature_mismatch_window": {"variant": "fixed_value", "kind": "causal", "columns": ["completions", "fail_rate"],
                                 "sign": "positive", "length": 10, "direction": {"completions": -1, "fail_rate": 1}},
+    # FM window candidate (type-generator mapping): Numalogic causal on completions (down) and elapsed p95 (up), arrivals
+    # unchanged; both columns rescaled to the strength point (completions: k sigma, elapsed: the elapsed difficulty)
+    "feature_mismatch_window_elapsed": {"variant": "original", "kind": "causal", "columns": ["completions", "elapsed_p95"],
+                                        "sign": "positive", "length": 10,
+                                        "direction": {"completions": -1, "elapsed_p95": 1}},
     "partial_drop": {"variant": "original", "kind": "global", "columns": ["arrivals"], "sign": "negative", "length": 10,
                      "direction": {"arrivals": -1}, "countMultiple": difficulty.PARTIAL_DROP_MULTIPLE},
     # zero-drop main cell: Numalogic global, sign -, its own size (never rescaled), floored at 0; length = level minutes.
@@ -75,6 +85,27 @@ TYPES = {
     # drift: Numalogic SyntheticTSGenerator.trend() (slope x time) added inside the interval only (structure change)
     "gradual_drift": {"variant": "structure_change", "kind": "trend", "columns": ["elapsed_p95"], "length": 60},
 }
+
+
+# protocol cell entries may override a recipe (`injection.cells[].recipe`: columns, direction, sign, length, kind) so a
+# cell's setting changes in the protocol, not in code; the batch builder sets them and hands them to this script
+RECIPE_KEYS = frozenset({"columns", "direction", "sign", "length", "kind"})
+RECIPE_OVERRIDES: dict[str, dict] = {}
+
+
+def set_recipe_overrides(overrides: dict | None) -> None:
+    """Replace the recipe overrides ({type: {key: value}}, keys from RECIPE_KEYS only)."""
+    RECIPE_OVERRIDES.clear()
+    for name, override in (overrides or {}).items():
+        unknown = set(override) - RECIPE_KEYS
+        if name not in TYPES or unknown:
+            raise ValueError(f"invalid_recipe_override:{name}:{sorted(unknown)}")
+        RECIPE_OVERRIDES[name] = dict(override)
+
+
+def recipe_of(plan_type: str) -> dict:
+    """The recipe of a type with its protocol override (`set_recipe_overrides`)."""
+    return {**TYPES[plan_type], **RECIPE_OVERRIDES.get(plan_type, {})}
 
 
 def recipe_length(recipe: dict, level: str) -> int:
@@ -238,7 +269,7 @@ def _count_factor(before: np.ndarray, step: np.ndarray, direction: int, target_m
     return high
 
 
-COUNT_SPIKE_TYPES = frozenset({"sudden_spike_count", "sudden_spike_count_elapsed"})
+COUNT_SPIKE_TYPES = frozenset({"sudden_spike_count", "sudden_spike_count_elapsed", "sudden_spike_count_elapsed_mean"})
 
 
 def _strength_rule(plan_type: str, recipe: dict, level: str, elapsed_mode: str) -> str:
@@ -253,9 +284,15 @@ def _strength_rule(plan_type: str, recipe: dict, level: str, elapsed_mode: str) 
         return rule + " (below 2x: reference point, not judged)" if difficulty.is_reference_point(level, plan_type) else rule
     if plan_type == "feature_mismatch_window":
         return f"fail rate +{difficulty.SIGMA_STEPS.get(level, float('nan')):g} sigma (floor)"
+    if plan_type == "feature_mismatch_window_elapsed":
+        return (f"completions -{difficulty.SIGMA_STEPS.get(level, float('nan')):g} sigma; elapsed "
+                + difficulty.strength_rule(level, "elapsed", elapsed_mode))
     rule = difficulty.strength_rule(level, "elapsed", elapsed_mode)
     if plan_type == "sudden_spike_count_elapsed":
         return "arrivals " + difficulty.strength_rule(level, "count") + "; elapsed " + rule
+    if plan_type == "sudden_spike_count_elapsed_mean":
+        return ("arrivals " + difficulty.strength_rule(level, "count") + "; elapsed " + rule
+                + " (arithmetic mean of the moved minutes)")
     if plan_type == "gradual_drift":
         return "linear trend whose last minute reaches " + rule
     return rule
@@ -283,7 +320,7 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
     """basis: `reference_basis` of the key (the size reference: the placing segment by protocol); None -> the series'
     own values (marked 'segment'). record: a second basis the size is also expressed against (training), recorded only.
     elapsed_mode: elapsed difficulty (`difficulty.elapsed_steps`): 'sigma' or 'sigma_or_multiple'."""
-    recipe = TYPES[plan["type"]]
+    recipe = recipe_of(plan["type"])
     magnitude = recipe.get("magnitude") or plan.get("magnitude") or magnitude
     if magnitude not in MAGNITUDES:
         raise ValueError("invalid_magnitude")
@@ -302,6 +339,7 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
              "scaled": False, "direction_forced": False, "note": "", "elapsed_mode": elapsed_mode,
              # always present (NaN when the type moves no count) so per-cell summaries never miss the column
              "realized_multiple": np.nan, "x_median_elapsed": np.nan, "zero_minute_share": np.nan,
+             "g7_target_elapsed": np.nan,
              "strength_rule": _strength_rule(plan["type"], recipe, level, elapsed_mode),
              "trend_slope_ms": np.nan}
     target = pd.DataFrame(np.nan, index=series.index, columns=list(CHANNELS))
@@ -363,6 +401,15 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
                 # counts: the moved minutes' MEAN reaches multiple x the active training median (arithmetic, so a
                 # Numalogic shape that moves some minutes far more than others does not overshoot the multiple)
                 factor = _count_factor(before[moved], np.abs(delta[moved]), direction, multiple * basis["countMedian"])
+            elif channel == "elapsed_p95" and recipe.get("elapsedSizing") == "arithmetic":
+                # 1-b attempt 2: the moved minutes' arithmetic MEAN elapsed p95 reaches expm1(center + steps x sigma)
+                # (the G7 target), as the counts above; the upstream sizes in log space (mean step = steps x sigma)
+                steps = difficulty.elapsed_steps(scale, level, elapsed_mode)
+                if not np.isfinite(steps):
+                    event["note"] += "elapsed_p95:no_strength;"
+                    continue
+                factor = _count_factor(before[moved], np.abs(delta[moved]), direction,
+                                       float(np.expm1(scale.center + steps * scale.sigma)))
             else:
                 steps = difficulty.elapsed_steps(scale, level, elapsed_mode) if channel == "elapsed_p95" else target_sigma
                 factor = steps * scale.sigma / size
@@ -370,6 +417,8 @@ def make_event(series: pd.DataFrame, plan: dict, magnitude: str = "rescaled", ba
                 steps = difficulty.elapsed_steps(scale, level, elapsed_mode) if magnitude == "rescaled" else size / scale.sigma
                 event["x_median_elapsed"] = difficulty.multiple_of_median(scale, steps)
                 event["target_sigma"] = steps
+                # G7 of 1-b (validity.G7.sudden_spike_elapsed): k x key median p95 every minute = the strength point
+                event["g7_target_elapsed"] = float(np.expm1(scale.center + steps * scale.sigma))
             shifted = before + direction * np.abs(delta) * factor
             column = np.full(mask.sum(), np.nan)
             column[moved] = _inverse(channel, shifted[moved])
@@ -478,10 +527,12 @@ def main() -> None:
     parser.add_argument("--reference-bins", type=Path,
                         help="bins the size is computed against (sigma and count medians; the placing segment by protocol)")
     parser.add_argument("--record-bins", type=Path, help="second reference the size is also recorded against (training)")
+    parser.add_argument("--recipes", type=Path, help="recipe overrides {type: {columns, direction, sign, length, kind}}")
     parser.add_argument("--allow-segment-reference", action="store_true",
                         help="wiring checks only: without --reference-bins use the segment itself as the reference")
     args = parser.parse_args()
     environment = check_environment()
+    set_recipe_overrides(json.loads(args.recipes.read_text(encoding="utf-8")) if args.recipes else None)
     reference = pd.read_parquet(args.reference_bins) if args.reference_bins else None
     if reference is None and not args.allow_segment_reference:
         parser.error("--reference-bins is required")

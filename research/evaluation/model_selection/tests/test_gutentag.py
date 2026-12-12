@@ -1,0 +1,648 @@
+"""GutenTAG port (generators/gutentag.py): upstream formulas, window events, transaction-unit use, the cell filter,
+Numalogic recipe overrides and the sharp-drop / window-FM checks."""
+from __future__ import annotations
+
+import json
+import numpy as np
+import pandas as pd
+import pytest
+
+from research.evaluation.model_selection import _paths, difficulty, injection, run_eval, validity
+from research.evaluation.model_selection.generators import gutentag, numalogic_gen
+
+
+def _series(counts, elapsed=None, first_bin=1000):
+    counts = np.asarray(counts, dtype="float64")
+    frame = pd.DataFrame({"arrivals": counts, "completions": counts, "fail_rate": 0.0,
+                          "elapsed_p95": np.full(len(counts), 100.0) if elapsed is None else np.asarray(elapsed, float)})
+    frame.attrs["first_bin"] = first_bin
+    return frame
+
+
+def _basis(median=10.0):
+    scale = difficulty.Scale(center=float(np.log1p(100.0)), sigma=0.2, raw_sigma=0.2, basis="key", n=100)
+    return {"scales": {"elapsed_p95": scale, "arrivals": scale, "completions": scale, "fail_rate": scale},
+            "countMedian": median, "basis": "key"}
+
+
+def _plan(event_type, level, start_bin=1010, event_id="E0"):
+    return {"event_id": event_id, "adapter": "A", "process": "p", "type": event_type, "level": level,
+            "start_bin": start_bin, "seed": 3}
+
+
+def test_upstream_formulas():
+    assert np.array_equal(gutentag.platform(4, 0.0), np.zeros(4))
+    assert np.allclose(gutentag.creeping(5, 3), [0, 0.5, 1, 1, 1])
+    bell = gutentag.amplitude_bell(10, 2.0)
+    assert bell[0] == pytest.approx(1.0) and bell[-1] == pytest.approx(1.0) and np.allclose(bell[2:8], 2.0)
+    assert np.allclose(gutentag.mean(np.zeros(6), 0, 6, 3.0, 3), [0, 1.5, 3, 3, 3, 3])
+    # variance with no creeping: the new noise is N(0, variance x amplitude) (curve = 1 / amplitude x amplitude)
+    noise = gutentag.variance_noise(np.random.default_rng(0), 20000, 2.0, 0.5, 1.0)
+    assert np.std(noise) == pytest.approx(2.0, rel=0.03)
+
+
+def test_spike_amplitude_event_targets_and_g7_target():
+    event, rows = gutentag.make_window_event(_series(np.full(40, 10.0)), _plan("spike_amplitude", "easy"), _basis())
+    assert event["changed"] and len(rows) == 10 and event["start_bin"] == 1010 and event["end_bin"] == 1019
+    assert rows["arrivals"].iloc[0] == 10 and rows["arrivals"].iloc[-1] == 10  # bell ends stay 1x
+    assert rows["arrivals"].iloc[2:8].eq(50).all()
+    assert event["g7_target_arrivals"] == pytest.approx(50.0)  # 5 x key median, not the bell
+
+
+def test_sharp_drop_never_adds_rows_and_zero_platform():
+    counts = np.full(40, 9.0)
+    counts[12] = 1.0  # a minute already below the platform keeps its own count
+    event, rows = gutentag.make_window_event(_series(counts), _plan("sharp_drop_platform", "hard"), _basis(9.0))
+    assert rows["arrivals"].tolist()[:3] == [5.0, 5.0, 1.0] and event["capped_minutes"] == 1  # round_half_up(4.5) = 5
+    assert event["g7_target_arrivals"] == pytest.approx(4.5)
+    event, rows = gutentag.make_window_event(_series(counts), _plan("zero_drop_platform", "medium"), _basis(9.0))
+    assert len(rows) == difficulty.ZERO_DROP_MINUTES["medium"] and rows["arrivals"].eq(0).all()
+    assert event["zero_minute_share"] == 1.0
+
+
+def test_drift_mean_creep_reaches_point_at_end():
+    event, rows = gutentag.make_window_event(_series(np.full(80, 10.0)), _plan("drift_mean_creep", "medium", 1005),
+                                             _basis(), "sigma")
+    values = rows["elapsed_p95"].to_numpy()
+    assert len(values) == 60 and values[0] == pytest.approx(100.0)
+    assert np.all(np.diff(values[:54]) > 0) and np.allclose(values[53:], values[-1])
+    assert values[-1] == pytest.approx(np.expm1(np.log1p(100.0) + 3 * 0.2))
+
+
+def test_transaction_unit_covers_gutentag_count_cells():
+    protocol = _paths.load_protocol()
+    unit = injection.transaction_unit_types(protocol)
+    assert {"spike_amplitude", "zero_drop_platform", "sharp_drop_platform"} <= unit
+    assert "throughput_decline_creep" in unit
+    assert not unit & {"drift_mean_creep", "feature_mismatch_variance", "feature_mismatch_window_elapsed"}
+
+
+def test_gutentag_window_realize_uses_transaction_unit(monkeypatch):
+    """Count-changing GutenTAG cells go through spread_to_transactions (realize_window_targets transaction_unit=True);
+    the elapsed drift does not."""
+    import types as pytypes
+
+    protocol = _paths.load_protocol()
+    seen = {}
+    events = pd.DataFrame({"event_id": ["E0"]})
+    monkeypatch.setattr(injection, "gutentag_window_targets", lambda context, plan: (events, pd.DataFrame(), {}))
+
+    def fake(rows, table, targets, seed, *, transaction_unit=False, lookback=0):
+        seen["unit"] = transaction_unit
+        return injection.Realization(pd.DataFrame(), rows, rows, log={})
+    monkeypatch.setattr(injection, "realize_window_targets", fake)
+    context = pytypes.SimpleNamespace(protocol=protocol, seed=1, base=pytypes.SimpleNamespace(lookback=0))
+    for cell_type, expected in (("spike_amplitude", True), ("zero_drop_platform", True),
+                                ("sharp_drop_platform", True), ("drift_mean_creep", False)):
+        injection.realize_gutentag_window(context, injection.Cell("gutentag", cell_type, "medium", None,
+                                                                  "parameters_only"), pd.DataFrame(), pd.DataFrame())
+        assert seen.pop("unit") is expected, cell_type
+
+
+def test_new_cells_roles_and_catalog():
+    protocol = _paths.load_protocol()
+    entries = {(e["generator"], e["type"]): e for e in protocol["injection"]["cells"]}
+    assert entries[("gutentag", "sharp_drop_platform")]["role"] == "candidate"
+    assert entries[("gutentag", "zero_drop_platform")]["role"] == "cross"
+    assert entries[("gutentag", "feature_mismatch_variance")]["role"] == "reference"
+    for e in entries.values():
+        assert e["causeCard"] in protocol["injection"]["causeCards"], e["type"]
+        assert e["subType"] in protocol["validity"]["subTypes"]["types"], e["type"]
+    assert entries[("numalogic", "zero_drop_global")]["subType"] == "2-a"  # not moved to 2-b
+    assert injection.claim_flags(injection.Cell("gutentag", "sharp_drop_platform", "medium", None, "parameters_only"),
+                                 protocol)[0] is False
+    # zero_drop_global keeps its own G7 rule; the sharp drop rule has the Spike numbers
+    g7 = protocol["validity"]["G7"]
+    assert g7["sharp_drop"]["medianRatio"] == g7["sudden_spike"]["medianRatio"]
+    assert "zero_drop_global" in g7["zero_drop"]["appliesTo"]
+
+
+def test_cell_filter():
+    cells = [injection.Cell("gutentag", "spike_amplitude", "hard", None, "parameters_only"),
+             injection.Cell("numalogic", "feature_mismatch_window", "medium")]
+    assert run_eval.filter_cells(cells, None) == cells
+    assert run_eval.filter_cells(cells, []) == cells
+    assert run_eval.filter_cells(cells, ["^gutentag/"]) == cells[:1]
+    with pytest.raises(ValueError, match="matches_nothing"):
+        run_eval.filter_cells(cells, ["^gutentag/", "nothing_here"])
+
+
+def test_recipe_override_from_protocol():
+    protocol = _paths.load_protocol()
+    overrides = injection.recipe_overrides(protocol)
+    assert overrides["feature_mismatch_window_elapsed"]["columns"] == ["completions", "elapsed_p95"]
+    try:
+        numalogic_gen.set_recipe_overrides({"feature_mismatch_window_elapsed": {"length": 7}})
+        assert numalogic_gen.recipe_of("feature_mismatch_window_elapsed")["length"] == 7
+        with pytest.raises(ValueError):
+            numalogic_gen.set_recipe_overrides({"feature_mismatch_window_elapsed": {"magnitude": 1}})
+    finally:
+        numalogic_gen.set_recipe_overrides(None)
+    assert numalogic_gen.recipe_of("feature_mismatch_window_elapsed") == numalogic_gen.TYPES["feature_mismatch_window_elapsed"]
+
+
+def _cell_data(cell_type, events, bins):
+    cell = injection.Cell("gutentag", cell_type, "medium", None, "parameters_only")
+    return validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {})
+
+
+def test_sharp_drop_g7_uses_fraction_target():
+    rules = _paths.load_protocol()["validity"]["G7"]
+    events = pd.DataFrame({"event_id": ["E0", "E1"], "g7_target_arrivals": [5.0, 5.0]})
+    bins = pd.DataFrame({"event_id": ["E0"] * 3 + ["E1"] * 3, "target_arrivals": [5.0] * 6,
+                         "arrivals": [5, 5, 5, 4, 4, 4]})
+    out = validity.check_g7(_cell_data("sharp_drop_platform", events, bins), rules, 0)
+    assert out["pass"] and out["realizedOverTargetMedian"] == pytest.approx(0.9)
+    bins["arrivals"] = [9, 9, 9, 9, 9, 9]  # nothing dropped: realized 9 / target 5
+    assert not validity.check_g7(_cell_data("sharp_drop_platform", events, bins), rules, 0)["pass"]
+
+
+def test_window_fm_check_counts_unfitted_keys_as_not_broken():
+    rules = _paths.load_protocol()["validity"]["FM"]
+    rng = np.random.default_rng(1)
+    arrivals = rng.poisson(20, 400).astype(float)
+    normal_bins = pd.DataFrame({"adapter": "A", "process": "p", "arrivals": arrivals,
+                                "completions": arrivals - rng.integers(0, 2, 400)})
+    normal_bins = pd.concat([normal_bins, pd.DataFrame({"adapter": "B", "process": "q", "arrivals": [3.0] * 50,
+                                                        "completions": [3.0] * 50})], ignore_index=True)
+    normal = validity.Normal("tune", {}, pd.DataFrame(), normal_bins, {}, {}, pd.DataFrame())
+    events = pd.DataFrame({"event_id": ["E0", "E1"], "adapter": ["A", "B"], "process": ["p", "q"]})
+    bins = pd.DataFrame({"event_id": ["E0"] * 10 + ["E1"] * 10, "arrivals": [20.0] * 10 + [3.0] * 10,
+                         "completions": [2.0] * 10 + [0.0] * 10, "target_completions": [2.0] * 10 + [0.0] * 10})
+    data = _cell_data("feature_mismatch_window_elapsed", events, bins)
+    out = validity.check_fm_window(data, normal, rules, "tune")
+    assert out["minutesInjected"] == 20 and out["keysNotJudged"] == {"kde_not_fitted": 1}  # key B: a single value
+    assert out["relationOutShare"] == pytest.approx(0.5)  # key A broken, key B counted as not broken
+    with pytest.raises(validity.EvaluationSegmentRefused):
+        validity.check_fm_window(data, normal, rules, "eval")
+
+
+def test_throughput_decline_event_and_g7():
+    event, rows = gutentag.make_window_event(_series(np.full(80, 10.0)), _plan("throughput_decline_creep", "medium", 1005),
+                                             _basis(10.0))
+    values = rows["arrivals"].to_numpy()
+    assert len(values) == 60 and values[0] == 10 and values[-1] == 3  # 10 + (1/3 - 1) x 10 = 3.33 -> 3
+    assert np.all(np.diff(values) <= 0) and event["g7_target_arrivals"] == pytest.approx(10 / 3)
+    rules = _paths.load_protocol()["validity"]["G7"]
+    events = pd.DataFrame({"event_id": ["E0"], "g7_target_arrivals": [10 / 3]})
+    bins = pd.DataFrame({"event_id": "E0", "bin": np.arange(60), "target_arrivals": values, "arrivals": values})
+    out = validity.check_g7(_cell_data("throughput_decline_creep", events, bins), rules, 0)
+    assert out["pass"] and out["spearmanEventMedian"] < -0.8 and out["endRatioEventMedian"] == pytest.approx(0.9)
+    bins["arrivals"] = 10.0 - np.r_[np.zeros(59), 1.0]  # nothing declined
+    assert not validity.check_g7(_cell_data("throughput_decline_creep", events, bins), rules, 0)["pass"]
+
+
+def test_range_check_window_counts_values_outside_training_range():
+    import types as pytypes
+
+    rules = _paths.load_protocol()["validity"]["GR"]
+    rng = np.random.default_rng(3)
+    train = pd.DataFrame({"adapter": "A", "process": "p", "arrivals": rng.poisson(20, 500).astype(float),
+                          "completions": rng.poisson(20, 500).astype(float), "fail_rate": 0.0, "elapsed_p95": 100.0})
+    base = pytypes.SimpleNamespace(bins={"train": train, "tune": train.copy()})
+    events = pd.DataFrame({"event_id": ["E0"], "adapter": ["A"], "process": ["p"]})
+    bins = pd.DataFrame({"event_id": "E0", "arrivals": [20.0] * 10, "completions": [20.0] * 8 + [0.0] * 2,
+                         "target_completions": [20.0] * 8 + [0.0] * 2})
+    cell = injection.Cell("numalogic", "feature_mismatch_window_elapsed", "medium")
+    data = validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {})
+    out = validity.check_range(data, base, rules, "tune")
+    assert out["inRangeShare"] == pytest.approx(0.8) and not out["pass"] and out["normalInRangeShare"] > 0.95
+
+
+def test_subtype_summary_verdicts():
+    protocol = _paths.load_protocol()
+    g7 = {"G7": {"applies": True, "pass": True}}
+    cells = {"gutentag/sharp_drop_platform/hard": {"generator": "gutentag", "type": "sharp_drop_platform", "status": "pass",
+                                                   "modification": "structure_change", "pointKind": "judge", "checks": g7},
+             "numalogic/zero_drop_global/hard": {"generator": "numalogic", "type": "zero_drop_global",
+                                                 "status": "validity_failed", "modification": "structure_change",
+                                                 "pointKind": "judge"},
+             "numalogic/zero_drop/hard": {"generator": "numalogic", "type": "zero_drop", "status": "reference_cell",
+                                          "statusIfUsed": "pass", "modification": "custom", "pointKind": "judge",
+                                          "checks": g7},
+             "gutentag/drift_mean_creep/hard": {"generator": "gutentag", "type": "drift_mean_creep", "status": "pass",
+                                                "modification": "structure_change", "pointKind": "judge", "checks": g7},
+             "adbench/adbench_local/single/B/log_space": {"generator": "adbench", "type": "adbench_local", "input": "B",
+                                                          "status": "pass", "modification": "structure_change",
+                                                          "pointKind": "judge", "checks": {}},
+             "gutentag/drift_mean_creep/easy": {"generator": "gutentag", "type": "drift_mean_creep",
+                                                "status": "validity_failed", "modification": "structure_change",
+                                                "pointKind": "judge"}}
+    out = validity.subtype_summary(cells, protocol)
+    assert out["2-b"]["verdict"] == validity.PUBLIC_PASS
+    assert out["2-a"]["verdict"] == validity.CUSTOM_PASS and out["2-a"]["notPassing"] == ["numalogic/zero_drop_global"]
+    assert out["3-a"]["verdict"] == validity.NOT_MADE  # one failed judged point fails the cell
+    assert out["4-c"]["verdict"] == "not_run"
+    # passes its gates but has no FM / GR result: listed apart, not counted
+    assert out["4-b"]["verdict"] == validity.NOT_MADE
+    assert out["4-b"]["passingWithoutShapeCheck"] == ["adbench/adbench_local/B/log_space"]
+
+
+@pytest.mark.generation_env
+def test_gutentag_transcription_equals_upstream_wheel(tmp_path):
+    """The upstream 1.5.0 wheel (kept outside Git; path in GUTENTAG_UPSTREAM_WHEEL) has the pinned hash and file
+    hashes; its own modules — read from the wheel in memory: the custom-input base oscillation (one series column as
+    the base, noise / offset / variance 0), `Anomaly.generate` and the amplitude, mean, platform and variance kinds —
+    give bit-identical subsequences (variance: the base noise it writes) to the port. Stubbed, never called: the
+    package root (imports the whole generator), the other base oscillations (only their KIND names are read) and the
+    anomaly kind enum (imports every other kind)."""
+    import hashlib
+    import os
+    import sys
+    import types
+    import zipfile
+    from pathlib import Path
+
+    path = os.environ.get("GUTENTAG_UPSTREAM_WHEEL")
+    if not path or not Path(path).is_file():
+        pytest.skip("GUTENTAG_UPSTREAM_WHEEL not set (upstream wheel not present)")
+    assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == gutentag.WHEEL_SHA256
+    wheel = zipfile.ZipFile(path)
+    for name, digest in gutentag.UPSTREAM_FILES.items():
+        assert hashlib.sha256(wheel.read(name)).hexdigest() == digest, name
+
+    saved = {k: v for k, v in sys.modules.items() if k == "gutenTAG" or k.startswith("gutenTAG.")}
+    for k in saved:
+        del sys.modules[k]
+
+    def module(name, file=None, package=False):
+        mod = types.ModuleType(name)
+        mod.__package__ = name if package else name.rpartition(".")[0]
+        if package:
+            mod.__path__ = []
+        sys.modules[name] = mod
+        if file is not None:
+            mod.__file__ = f"{path}!{file}"
+            exec(compile(wheel.read(file).decode("utf-8"), mod.__file__, "exec"), mod.__dict__)
+        return mod
+
+    try:
+        module("gutenTAG", package=True)
+        module("gutenTAG.utils", "gutenTAG/utils/__init__.py", package=True)
+        for sub in ("global_variables", "default_values", "types", "logger"):
+            module(f"gutenTAG.utils.{sub}", f"gutenTAG/utils/{sub}.py")
+        bo = module("gutenTAG.base_oscillations", package=True)
+        bo.BaseOscillationInterface = module("gutenTAG.base_oscillations.interface",
+                                             "gutenTAG/base_oscillations/interface.py").BaseOscillationInterface
+        bo.BaseOscillation = module("gutenTAG.base_oscillations.base_oscillation",
+                                    "gutenTAG/base_oscillations/base_oscillation.py").BaseOscillation
+        for kind_name, kind in (("Polynomial", "polynomial"), ("Formula", "formula"),
+                                ("RandomModeJump", "random-mode-jump"), ("CylinderBellFunnel", "cylinder-bell-funnel")):
+            setattr(bo, kind_name, type(kind_name, (), {"KIND": kind}))
+        custom = module("gutenTAG.base_oscillations.custom_input", "gutenTAG/base_oscillations/custom_input.py")
+        module("gutenTAG.anomalies", package=True)
+        module("gutenTAG.anomalies.types", "gutenTAG/anomalies/types/__init__.py", package=True)
+        module("gutenTAG.anomalies.types.kind").AnomalyKind = None
+        anomalies = sys.modules["gutenTAG.anomalies"]
+        exec(compile(wheel.read("gutenTAG/anomalies/__init__.py").decode("utf-8"),
+                     f"{path}!gutenTAG/anomalies/__init__.py", "exec"), anomalies.__dict__)
+        kinds = {kind: module(f"gutenTAG.anomalies.types.{kind}", f"gutenTAG/anomalies/types/{kind}.py")
+                 for kind in ("amplitude", "mean", "platform", "variance")}
+        utypes = sys.modules["gutenTAG.utils.types"]
+
+        series = np.random.default_rng(5).poisson(12, 200).astype("float64")
+        csv = tmp_path / "series.csv"
+        pd.DataFrame({"value": series}).to_csv(csv, index=False)
+        base = custom.CustomInput(**{"length": 200, "variance": 0.0, "amplitude": 1.0, "offset": 0.0,
+                                     "input-timeseries-path-test": str(csv), "use-column-test": "value"})
+        base.generate_timeseries_and_variations(utypes.GenerationContext(np.random.SeedSequence(1)).to_bo())
+        assert np.array_equal(np.asarray(base.timeseries), series) and not np.asarray(base.noise).any()
+
+        def run(kind, parameters, start, length, creeping=0, seed=9):
+            module_ = kinds[kind]
+            cls = next(v for k, v in vars(module_).items() if k.startswith("Anomaly") and not k.endswith("Parameters")
+                       and isinstance(v, type) and v.__module__ == module_.__name__)
+            ctx = utypes.GenerationContext(np.random.SeedSequence(seed)).to_anomaly(base, [])
+            anomaly = anomalies.Anomaly(anomalies.Position.Middle, start, length, creeping_length=creeping)
+            return anomaly.set_anomaly(cls(cls.get_parameter_class()(**parameters))).generate(ctx)
+
+        for factor in (1.5, 2.0, 5.0):
+            got = np.asarray(run("amplitude", {"amplitude_factor": factor}, 50, 10).subsequences[0])
+            assert np.array_equal(got, gutentag.amplitude(series, 50, 60, factor)), factor
+        for value in (0.0, 4.5):
+            got = np.asarray(run("platform", {"value": value}, 40, 10).subsequences[0])
+            assert np.array_equal(got, gutentag.platform(10, value)), value
+        got = np.asarray(run("mean", {"offset": 37.5}, 20, 60, creeping=54).subsequences[0])
+        assert np.array_equal(got, gutentag.mean(series, 20, 80, 37.5, 54))
+        base.variance = 0.3
+        run("variance", {"variance": 0.9}, 70, 10, seed=13)
+        rng = utypes.GenerationContext(np.random.SeedSequence(13)).rng
+        assert np.array_equal(np.asarray(base.noise)[70:80], gutentag.variance_noise(rng, 10, 0.9, 0.3, 1.0))
+    finally:
+        for k in [k for k in sys.modules if k == "gutenTAG" or k.startswith("gutenTAG.")]:
+            del sys.modules[k]
+        sys.modules.update(saved)
+
+
+def test_subtype_report_reads_validity_files(tmp_path):
+    from research.evaluation.model_selection import subtype_report
+
+    body = {"cells": {"gutentag/sharp_drop_platform/hard": {
+        "generator": "gutentag", "type": "sharp_drop_platform", "status": "pass", "modification": "structure_change",
+        "pointKind": "judge", "checks": {"G7": {"applies": True, "pass": True}}}}}
+    path = tmp_path / "validity.json"
+    path.write_text(__import__("json").dumps(body), encoding="utf-8")
+    out = subtype_report.table([path]).set_index("subType")
+    assert out.loc["2-b", "verdict"] == "public_generator_pass" and out.loc["1-a", "verdict"] == "not_run"
+
+
+def test_protocol_has_no_duplicate_keys():
+    import json
+
+    def strict(pairs):
+        keys = [key for key, _ in pairs]
+        duplicated = sorted({key for key in keys if keys.count(key) > 1})
+        assert not duplicated, duplicated
+        return dict(pairs)
+    json.loads(_paths.PACKAGE_DIR.joinpath("protocol.json").read_text(encoding="utf-8"), object_pairs_hook=strict)
+
+
+def test_range_check_counts_keys_without_range_as_outside():
+    import types as pytypes
+
+    rules = _paths.load_protocol()["validity"]["GR"]
+    rng = np.random.default_rng(4)
+    train = pd.DataFrame({"adapter": ["A"] * 400 + ["B"] * 5, "process": ["p"] * 400 + ["q"] * 5,
+                          "arrivals": np.r_[rng.poisson(20, 400), [3] * 5].astype(float),
+                          "completions": np.r_[rng.poisson(20, 400), [3] * 5].astype(float),
+                          "fail_rate": 0.0, "elapsed_p95": 100.0})
+    base = pytypes.SimpleNamespace(bins={"train": train, "tune": train.copy()})
+    events = pd.DataFrame({"event_id": ["E0", "E1"], "adapter": ["A", "B"], "process": ["p", "q"]})
+    bins = pd.DataFrame({"event_id": ["E0"] * 10 + ["E1"] * 10, "arrivals": 20.0,
+                         "completions": [20.0] * 10 + [3.0] * 10, "target_completions": [20.0] * 10 + [3.0] * 10,
+                         "elapsed_p95": [100.0] * 9 + [np.nan] + [100.0] * 10,
+                         "target_elapsed_p95": [100.0] * 10 + [np.nan] * 10})
+    cell = injection.Cell("gutentag", "completion_shortfall_platform", "medium", None, "parameters_only")
+    data = validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {})
+    out = validity.check_range(data, base, rules, "tune")
+    # key B has 5 training minutes (< 30): its 10 values count as outside; the NaN minute is left out and counted
+    assert out["valuesNoKeyRangeCountedOutside"] == 10 and out["keysNotJudged"] == 1
+    assert out["windowMinutesNoValue"] == 1 and out["values"] == 29
+    assert out["inRangeShare"] == pytest.approx(19 / 29) and not out["pass"]
+
+
+def test_elapsed_spike_g7_uses_elapsed_multiple_and_keeps_count_part():
+    rules = _paths.load_protocol()["validity"]["G7"]
+    events = pd.DataFrame({"event_id": ["E0", "E1"], "g7_target_elapsed": [300.0, 300.0]})
+    bins = pd.DataFrame({"event_id": ["E0"] * 2 + ["E1"] * 2, "target_arrivals": [20.0] * 4, "arrivals": [20.0] * 4,
+                         "target_elapsed_p95": [250.0] * 4, "elapsed_p95": [290.0, 310.0, 150.0, 150.0]})
+    cell = injection.Cell("numalogic", "sudden_spike_count_elapsed", "medium")
+    data = validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {})
+    out = validity.check_g7(data, rules, 0)
+    assert out["column"] == "elapsed_p95" and out["realizedOverTargetMedian"] == pytest.approx(0.75)
+    assert out["shareAtLeast"] == pytest.approx(1.0) and out["pass"]
+    assert out["countPart"]["pass"] and out["countPart"]["column"] == "arrivals"
+    bins["elapsed_p95"] = [100.0] * 4  # elapsed not raised: fails although the count part passes
+    out = validity.check_g7(data, rules, 0)
+    assert not out["pass"] and out["countPart"]["pass"]
+
+
+def test_decline_amplitude_and_completion_shortfall_events():
+    event, rows = gutentag.make_window_event(_series(np.full(80, 10.0)),
+                                             _plan("throughput_decline_amplitude", "easy", 1005), _basis(10.0))
+    values = rows["arrivals"].to_numpy()
+    assert values[0] == 10 and values[-1] == 2 and np.all(np.diff(values) <= 0)
+    assert event["g7_target_arrivals"] == pytest.approx(2.0)
+    basis = {**_basis(10.0), "completionsQuantiles": {"hard": 7.2, "medium": 6.0, "easy": 4.4}}
+    event, rows = gutentag.make_window_event(_series(np.full(40, 10.0)),
+                                             _plan("completion_shortfall_platform", "medium"), basis)
+    assert rows["completions"].eq(6.0).all() and rows["arrivals"].isna().all()  # arrivals not targeted
+    event, rows = gutentag.make_window_event(_series(np.full(40, 10.0)),
+                                             _plan("completion_shortfall_platform", "medium"), _basis(10.0))
+    assert not event["changed"] and "no_training_quantile" in event["note"]
+
+
+def test_subtype_summary_reference_cells_never_count():
+    cells = {"numalogic/sudden_spike_count_elapsed/medium/native": {
+        "generator": "numalogic", "type": "sudden_spike_count_elapsed", "variant": "native", "role": "reference",
+        "status": "reference_cell", "statusIfUsed": "pass", "modification": "structure_change", "pointKind": "judge",
+        "checks": {"G7": {"applies": True, "pass": True}}}}
+    out = validity.subtype_summary(cells, _paths.load_protocol())["1-b"]
+    assert out["verdict"] == validity.NOT_MADE
+    assert out["passingReferenceOnly"] == ["numalogic/sudden_spike_count_elapsed/native"]
+
+
+def _gr_world(seed=5):
+    import types as pytypes
+
+    rng = np.random.default_rng(seed)
+    train = pd.DataFrame({"adapter": "A", "process": "p", "arrivals": rng.poisson(20, 500).astype(float),
+                          "completions": rng.poisson(20, 500).astype(float), "fail_rate": 0.0,
+                          "elapsed_p95": rng.normal(100, 5, 500)})
+    return pytypes.SimpleNamespace(bins={"train": train, "tune": train.copy()})
+
+
+def test_range_check_judges_landing_minutes_of_delayed_rows():
+    """GR (coordinator review 2): completions and elapsed p95 at the minute where delayed rows land (after the
+    interval) are judged with the interval values; a window cache without the landing record fails."""
+    rules = _paths.load_protocol()["validity"]["GR"]
+    base = _gr_world()
+    events = pd.DataFrame({"event_id": ["E0"], "adapter": ["A"], "process": ["p"]})
+    bins = pd.DataFrame({"event_id": "E0", "arrivals": 20.0, "completions": [15.0] * 10,
+                         "target_completions": [15.0] * 10, "elapsed_p95": 100.0})
+    cell = injection.Cell("gutentag", "completion_shortfall_platform", "medium", None, "parameters_only")
+    missing = validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {})
+    out = validity.check_range(missing, base, rules, "tune")
+    assert out["inRangeShare"] == 1.0 and not out["pass"] and out["reason"] == "landing_minutes_not_recorded"
+    landing = pd.DataFrame({"event_id": ["E0"], "bin": [10], "arrivals": [20.0], "completions": [70.0],
+                            "fail_rate": [0.0], "elapsed_p95": [60_000.0], "rows_landed": [50],
+                            "completions_before": [20.0], "elapsed_p95_before": [100.0]})
+    data = validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {},
+                             landing=landing)
+    out = validity.check_range(data, base, rules, "tune")
+    # judged apart (review 3): the 10 interval values are all inside, the 2 landing values (completions 70, elapsed
+    # 60 s) are both outside -> the landing share 0 < 0.9 fails GR on its own
+    assert out["values"] == 10 and out["inRangeShare"] == 1.0 and not out["pass"]
+    assert out["reason"] == "landing_minutes_outside_range" and out["landing"]["pass"] is False
+    assert out["landing"]["minutes"] == 1 and out["landing"]["inRangeShare"] == 0.0 and out["landing"]["rowsLanded"] == 50
+    assert out["byColumn"]["landing_completions"]["aboveRange"] == 1
+    assert out["windowMinutesNoValueShare"] == 0.0
+    # nothing landed outside (empty record): the interval alone decides
+    empty = validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {},
+                              landing=landing.iloc[0:0])
+    out = validity.check_range(empty, base, rules, "tune")
+    assert out["pass"] and out["landing"]["minutes"] == 0
+
+
+def test_ratio_g7_counts_targeted_minutes_without_value():
+    rules = _paths.load_protocol()["validity"]["G7"]
+    events = pd.DataFrame({"event_id": ["E0"], "g7_target_elapsed": [300.0]})
+    bins = pd.DataFrame({"event_id": "E0", "bin": np.arange(10), "arrivals": 10.0, "target_arrivals": 10.0,
+                         "elapsed_p95": [300.0] * 8 + [np.nan] * 2, "target_elapsed_p95": 300.0})
+    out = validity.check_g7(_cell_data("sudden_spike_count_elapsed_mean", events, bins), rules, 0)
+    assert out["pass"] and out["targetedMinutes"] == 10 and out["targetedMinutesNoValue"] == 2
+
+
+def test_decline_g7_records_low_median_keys():
+    rules = _paths.load_protocol()["validity"]["G7"]
+    events = pd.DataFrame({"event_id": ["E0", "E1"], "adapter": ["A", "B"], "process": ["p", "q"],
+                           "g7_target_arrivals": [1.0, 4.0], "count_median": [2.0, 8.0]})
+    bins = pd.concat([pd.DataFrame({"event_id": e, "bin": np.arange(60),
+                                    "arrivals": np.linspace(m, t, 60).round()}) for e, m, t in (("E0", 2, 1), ("E1", 8, 4))])
+    out = validity.check_g7(_cell_data("throughput_decline_amplitude", events, bins), rules, 0)
+    assert out["keysMedianBelow3PerMinute"] == 1 and out["eventsMedianBelow3PerMinute"] == 1 and out["keys"] == 2
+    assert "weak check" in out["endRatioNote"]
+
+
+def test_subtype_summary_records_attempt_numbers():
+    protocol = _paths.load_protocol()
+    ok = {"status": "pass", "checks": {"G7": {"applies": True, "pass": True}}}
+    cells = {"gutentag/throughput_decline_creep/easy": {**ok, "generator": "gutentag", "type": "throughput_decline_creep",
+                                                         "role": "candidate", "modification": "structure_change",
+                                                         "status": "validity_failed"},
+             "gutentag/throughput_decline_amplitude/easy": {**ok, "generator": "gutentag",
+                                                             "type": "throughput_decline_amplitude", "role": "candidate",
+                                                             "modification": "structure_change"}}
+    out = validity.subtype_summary(cells, protocol)["3-b"]
+    assert out["attempts"] == {"gutentag/throughput_decline_amplitude": 2, "gutentag/throughput_decline_creep": 1}
+    assert out["verdict"] == validity.PUBLIC_PASS
+
+
+def test_elapsed_mean_cell_is_registered_like_the_elapsed_cell():
+    protocol = _paths.load_protocol()
+    entry = next(c for c in protocol["injection"]["cells"] if c["type"] == "sudden_spike_count_elapsed_mean")
+    assert entry["subType"] == "1-b" and entry["attempt"] == 2 and entry["role"] == "candidate"
+    assert "arithmetic" in entry["modificationParts"]["size"].lower()
+    assert "sudden_spike_count_elapsed_mean" in injection.transaction_unit_types(protocol)
+    assert injection.DESIGN_TYPES["sudden_spike_count_elapsed_mean"] == "sudden_spike_count_elapsed"
+    assert "sudden_spike_count_elapsed_mean" in validity.ELAPSED_SPIKE_TYPES
+
+
+@pytest.mark.generation_env
+def test_elapsed_mean_cell_sizes_on_the_arithmetic_mean():
+    """1-b attempt 2: the moved minutes' mean elapsed p95 target = expm1(center + steps x sigma) (= g7_target_elapsed);
+    the attempt-1 recipe (log-space step) lands above it on the same series and seed."""
+    from research.evaluation.model_selection.generators import numalogic_gen
+
+    rng = np.random.default_rng(9)
+    n = 400
+    segment = pd.DataFrame({"adapter": "DB.READER", "process": "P_A", "bin": 30_001_000 + np.arange(n),
+                            "arrivals": rng.poisson(20, n).astype(float), "completions": rng.poisson(20, n).astype(float),
+                            "fail_rate": 0.0, "elapsed_p95": np.exp(rng.normal(np.log(200), 0.3, n))})
+    plan = pd.DataFrame([{"event_id": f"S{i}", "adapter": "DB.READER", "process": "P_A",
+                          "start_bin": 30_001_000 + 100, "type": kind, "level": "easy", "seed": 21,
+                          "magnitude": "rescaled"}
+                         for i, kind in enumerate(("sudden_spike_count_elapsed_mean", "sudden_spike_count_elapsed"))])
+    events, targets, _ = numalogic_gen.generate(segment, plan, reference_bins=segment)
+    events = events.set_index("event_id")
+    mean_new = targets.loc[targets["event_id"] == "S0", "elapsed_p95"].mean()
+    mean_old = targets.loc[targets["event_id"] == "S1", "elapsed_p95"].mean()
+    assert events.loc["S0", "g7_target_elapsed"] == pytest.approx(events.loc["S1", "g7_target_elapsed"])
+    assert mean_new == pytest.approx(events.loc["S0", "g7_target_elapsed"], rel=1e-3)
+    assert mean_old > mean_new
+    assert "arithmetic" in events.loc["S0", "strength_rule"]
+
+
+def test_range_check_landing_and_interval_must_each_pass():
+    """Interval 9/10 inside and landing 1/2 inside: pooled it would be 10/12 (< 0.9 anyway); with interval 10/10 and
+    landing 1/2 the pooled share 11/12 = 0.917 would pass, the separate landing share 0.5 fails."""
+    rules = _paths.load_protocol()["validity"]["GR"]
+    base = _gr_world()
+    events = pd.DataFrame({"event_id": ["E0"], "adapter": ["A"], "process": ["p"]})
+    bins = pd.DataFrame({"event_id": "E0", "arrivals": 20.0, "completions": [15.0] * 10, "target_completions": [15.0] * 10,
+                         "elapsed_p95": 100.0})
+    landing = pd.DataFrame({"event_id": ["E0", "E0"], "bin": [10, 3], "kind": ["end_landing", "start_moved"],
+                            "arrivals": [20.0, 30.0], "completions": [20.0, 20.0], "fail_rate": [0.0, 0.0],
+                            "elapsed_p95": [60_000.0, 100.0], "rows_landed": [5, 4], "arrivals_before": [20.0, 21.0],
+                            "completions_before": [20.0, 20.0], "elapsed_p95_before": [100.0, 100.0]})
+    cell = injection.Cell("gutentag", "completion_shortfall_platform", "medium", None, "parameters_only")
+    data = validity.CellData(cell, {"frame": "window"}, events, pd.DataFrame(), np.zeros(0), bins, pd.DataFrame(), {},
+                             landing=landing)
+    out = validity.check_range(data, base, rules, "tune")
+    assert out["inRangeShare"] == 1.0 and out["landing"]["inRangeShare"] == 0.5 and not out["pass"]
+    # the start-moved minute is recorded only (arrivals there), never judged
+    assert out["landing"]["minutes"] == 1 and out["landing"]["startMoved"]["minutes"] == 1
+    assert out["landing"]["startMoved"]["arrivalsMedian"] == 30.0 and out["landing"]["startMoved"]["arrivalsBeforeMedian"] == 21.0
+
+
+def _window_gr_cell(recorded, gr_pass=True):
+    gr = {"pass": gr_pass, "landing": {"recorded": True}} if recorded else {"pass": gr_pass}
+    return {"generator": "gutentag", "type": "completion_shortfall_platform", "status": "pass" if gr_pass else "validity_failed",
+            "role": "candidate", "modification": "structure_change", "pointKind": "judge",
+            "checks": {"FM": {"pass": True}, "GR": gr}}
+
+
+def test_window_range_cell_needs_landing_record_to_count():
+    protocol = _paths.load_protocol()
+    old = {"gutentag/completion_shortfall_platform/hard": _window_gr_cell(recorded=False)}
+    out = validity.subtype_summary(old, protocol)["4-a"]
+    assert out["verdict"] == validity.NOT_MADE
+    assert out["passingWithoutShapeCheck"] == ["gutentag/completion_shortfall_platform"]
+    new = {"gutentag/completion_shortfall_platform/hard": _window_gr_cell(recorded=True)}
+    assert validity.subtype_summary(new, protocol)["4-a"]["verdict"] == validity.PUBLIC_PASS
+
+
+def test_subtype_report_does_not_depend_on_file_order(tmp_path):
+    """An older file (GR without landing, 'passing') and a newer one (GR with landing, failing) give the same table in
+    either argument order: files merge by createdAt, and the old result is not a shape check anyway."""
+    from research.evaluation.model_selection import subtype_report
+
+    older = {"createdAt": "2026-12-12T15:00:00+09:00",
+             "cells": {"gutentag/completion_shortfall_platform/hard": _window_gr_cell(recorded=False)}}
+    newer = {"createdAt": "2026-12-12T15:30:00+09:00",
+             "cells": {"gutentag/completion_shortfall_platform/hard": _window_gr_cell(recorded=True, gr_pass=False)}}
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_text(json.dumps(older), encoding="utf-8")
+    b.write_text(json.dumps(newer), encoding="utf-8")
+    one, two = subtype_report.table([a, b]), subtype_report.table([b, a])
+    pd.testing.assert_frame_equal(one, two)
+    row = one.set_index("subType").loc["4-a"]
+    assert row["verdict"] == validity.NOT_MADE and row["notPassing"] == "gutentag/completion_shortfall_platform"
+    # without createdAt the file time decides (older file written first)
+    del older["createdAt"], newer["createdAt"]
+    a.write_text(json.dumps(older), encoding="utf-8")
+    import os
+    os.utime(a, (1_000_000, 1_000_000))
+    b.write_text(json.dumps(newer), encoding="utf-8")
+    pd.testing.assert_frame_equal(subtype_report.table([a, b]), subtype_report.table([b, a]))
+
+
+def test_partial_landing_record_counts_as_not_recorded(tmp_path):
+    """A cell whose batches have the landing file only in part has no landing record (GR then fails)."""
+    events = pd.DataFrame({"event_id": ["E0"], "adapter": ["A"], "process": ["p"], "start_bin": [0], "end_bin": [9]})
+    landing = pd.DataFrame({"event_id": ["E0"], "bin": [10], "kind": ["end_landing"]})
+    cell = injection.Cell("gutentag", "completion_shortfall_platform", "medium", None, "parameters_only")
+    manifest = {"batches": {}}
+    for name, with_landing in (("b1", True), ("b2", False)):
+        folder = tmp_path / name
+        folder.mkdir()
+        events.to_parquet(folder / "events.parquet", index=False)
+        if with_landing:
+            landing.to_parquet(folder / "landing_bins.parquet", index=False)
+        manifest["batches"][name] = {"cell": cell.id, "status": "ok", "planned": 1, "log": {}}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    data = validity.load_cells(tmp_path, [cell], _paths.load_protocol())[cell.id]
+    assert data.landing is None
+    (tmp_path / "b2" / "landing_bins.parquet").write_bytes((tmp_path / "b1" / "landing_bins.parquet").read_bytes())
+    assert validity.load_cells(tmp_path, [cell], _paths.load_protocol())[cell.id].landing is not None
+
+
+def test_by_construction_cells_are_listed_not_counted():
+    protocol = _paths.load_protocol()
+    g7 = {"G7": {"applies": True, "pass": True}}
+    base = {"status": "pass", "modification": "structure_change", "pointKind": "judge", "checks": g7}
+    cells = {"numalogic/sudden_spike_count_elapsed_mean/hard": {**base, "generator": "numalogic",
+                                                                 "type": "sudden_spike_count_elapsed_mean",
+                                                                 "role": "candidate"},
+             "numalogic/sudden_spike_count/hard": {**base, "generator": "numalogic", "type": "sudden_spike_count",
+                                                   "role": "main"},
+             "gutentag/spike_amplitude/medium": {**base, "generator": "gutentag", "type": "spike_amplitude",
+                                                 "role": "cross", "status": "reference_cell", "statusIfUsed": "pass"}}
+    out = validity.subtype_summary(cells, protocol)
+    assert out["1-b"]["verdict"] == validity.NOT_MADE
+    assert out["1-b"]["passingByConstruction"] == ["numalogic/sudden_spike_count_elapsed_mean"]
+    assert out["1-a"]["verdict"] == validity.PUBLIC_PASS and out["1-a"]["passingPublic"] == ["gutentag/spike_amplitude"]
+    assert out["1-a"]["passingByConstruction"] == ["numalogic/sudden_spike_count"]
+    assert "구성상" in out["1-a"]["byConstructionWords"]
+
+
+def test_elapsed_amplitude_event_uses_the_upstream_bell_and_constant_target():
+    event, rows = gutentag.make_window_event(_series(np.full(40, 10.0)), _plan("elapsed_spike_amplitude", "medium"),
+                                             _basis(10.0))
+    median = float(np.expm1(np.log1p(100.0)))
+    k = event["g7_target_elapsed"] / median
+    assert event["target_multiple"] == pytest.approx(k) and k > 1
+    assert np.allclose(rows["factor"].to_numpy(), gutentag.amplitude_bell(10, k))
+    assert rows["factor"].iloc[0] == pytest.approx(1.0) and rows["factor"].max() == pytest.approx(k)
+    assert np.allclose(rows["elapsed_p95"].to_numpy(), 100.0 * rows["factor"].to_numpy())
+    assert rows["arrivals"].isna().all()  # arrivals untouched

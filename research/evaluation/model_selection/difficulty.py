@@ -28,6 +28,9 @@ ZERO_DROP_MINUTES = {"hard": 3, "medium": 10, "easy": 30}
 COUNT_LOSS = {"hard": 0.05, "medium": 0.20, "easy": 0.50}
 COUNT_MULTIPLES = {"hard": 1.5, "medium": 2.0, "easy": 5.0}
 PARTIAL_DROP_MULTIPLE = 0.5
+# sharp drop (급감, GutenTAG platform): the platform is this share of the key's active-minute median (the inverse of the
+# 2 / 3 / 5 count multiples; protocol difficulty.dropFractions)
+DROP_FRACTIONS = {"hard": 1 / 2, "medium": 1 / 3, "easy": 1 / 5}
 
 # type -> how the level is defined (design table, section 3.3)
 TABLE = {
@@ -103,7 +106,7 @@ SIZE_REFERENCES = ("placing_segment", "training")
 
 
 # protocol difficulty.strengthPoints.belowTwoTimes: judge-named points below 2x (recorded like reference points)
-BELOW_TWO_TIMES = {"sudden_spike_count": ("hard",)}
+BELOW_TWO_TIMES = {"sudden_spike_count": ("hard",), "spike_amplitude": ("hard",)}
 
 
 def is_reference_point(level: str, cell_type: str | None = None) -> bool:

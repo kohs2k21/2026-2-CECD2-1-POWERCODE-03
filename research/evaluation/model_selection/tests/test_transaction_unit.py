@@ -117,9 +117,12 @@ def test_realize_rows_keep_their_columns_and_other_types_stay_per_row(world):
     assert done.clone_shift is not None and set(done.clone_shift.index) == set(done.rows.loc[done.rows["origin"] == "clone", "uid"])
     protocol = _paths.load_protocol()
     unit_types = injection.transaction_unit_types(protocol)
-    assert unit_types == {"sudden_spike_count", "sudden_spike_count_elapsed", "zero_drop_global", "zero_drop"}
+    assert unit_types == {"sudden_spike_count", "sudden_spike_count_elapsed", "zero_drop_global", "zero_drop",
+                          "spike_amplitude", "zero_drop_platform", "sharp_drop_platform", "throughput_decline_creep",
+                          "throughput_decline_amplitude", "sudden_spike_count_elapsed_mean"}
     assert not unit_types & {"gradual_drift", "feature_mismatch_window", "partial_drop"}
-    assert not unit_types & {c["type"] for c in protocol["injection"]["cells"] if c["generator"] != "numalogic"}
+    assert not unit_types & {c["type"] for c in protocol["injection"]["cells"]
+                             if c["generator"] not in ("numalogic", "gutentag")}
     # a drift-like target (elapsed only) gives the same rows either way: no clone, no removal, nothing spread
     drift = _targets(start, 5, np.nan, elapsed=50_000.0)
     one = injection.realize_window_targets(rows, _event(KEY_A, start), drift, seed=3, transaction_unit=True)
@@ -193,3 +196,42 @@ def test_rows_of_the_event_key_in_the_source_transaction_are_never_partner_clone
     on_key = unit.rows[(unit.rows["process"] == "P_A").to_numpy() & unit.rows["event_id"].notna().to_numpy()]
     assert len(on_key) == len(clones)  # the event key's injected rows are the clones only
     assert not (partners["status"] == "F").any()
+
+
+def test_delayed_completions_are_recorded_at_their_landing_minute(world):
+    """A completions decrease moves END of rows to just after the event (realize note 3): `landing_bins` records that
+    minute with the rows that landed there and the key's realized completions / elapsed p95 (validity GR judges it)."""
+    rows = world[0]
+    start = _start(rows, KEY_A)
+    targets = _targets(start, 5, np.nan).assign(completions=0.0)
+    out = injection.realize_window_targets(rows, _event(KEY_A, start), targets, seed=3)
+    delayed = sum(e["completionsDelayed"] for e in out.log["realize"])
+    assert delayed > 0
+    landing = out.landing
+    assert list(landing["bin"]) == [start + 5] and int(landing["rows_landed"].sum()) == delayed
+    assert landing["completions"].iloc[0] >= delayed and landing["completions"].iloc[0] > landing["completions_before"].iloc[0]
+    assert landing["elapsed_p95"].iloc[0] > landing["elapsed_p95_before"].iloc[0]
+    # an arrivals-only spike lands nothing outside its interval when the clones end inside it
+    none = injection.realize_window_targets(rows, _event(KEY_A, start), _targets(start, 5, np.nan, elapsed=50_000.0), seed=3)
+    assert list(none.landing.columns) == injection.LANDING_COLUMNS and not len(none.landing)
+
+
+def test_multiply_elapsed_uses_the_multiplied_rows_not_a_matched_p95(world):
+    """1-b attempt 3: rows completing in each event minute get elapsed x factor; END held in its minute and START moved
+    earlier when needed (startTime then in `changed`); the window p95 is not forced to a target."""
+    rows = world[0]
+    start = _start(rows, KEY_A)
+    event = _event(KEY_A, start)
+    factors = pd.DataFrame({"event_id": "e1", "bin": np.arange(start, start + 5), "factor": [1.0, 2.0, 3.0, 2.0, 1.0]})
+    subset = rows[rows["process"] == "P_A"]
+    done = realize.multiply_elapsed(subset, event, factors)
+    before = subset.set_index("uid")
+    after = done.rows.set_index("uid")
+    hit = after[after["event_id"].notna()]
+    assert len(hit) and set(hit["end_bin"]) <= {start + 1, start + 2, start + 3}
+    want = before.loc[hit.index, "end_bin"].map({start + 1: 2.0, start + 2: 3.0, start + 3: 2.0})
+    assert np.allclose(hit["elapsed_ms"].to_numpy(), np.round(before.loc[hit.index, "elapsed_ms"].to_numpy() * want.to_numpy()))
+    assert (hit["end_bin"].to_numpy() == before.loc[hit.index, "end_bin"].to_numpy()).all()  # END minute kept
+    moved = hit["startTime"].to_numpy() != before.loc[hit.index, "startTime"].to_numpy()
+    assert (hit.loc[moved, "changed"].str.contains("startTime")).all()
+    assert not (hit.loc[~moved, "changed"].str.contains("startTime")).any()

@@ -13,7 +13,7 @@ from typing import Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from .generators import numalogic_gen
+from .generators import gutentag, numalogic_gen
 
 DEFAULT_GUARD = 40  # W 30 + grouping gap 10
 KST_OFFSET_MINUTES = 9 * 60  # bins are UTC epoch minutes; the source times are KST
@@ -36,10 +36,12 @@ def event_length(event_type: str, level: str) -> int:
 
     if event_type in ("zero_drop", "zero_drop_global"):
         return difficulty.ZERO_DROP_MINUTES[level]
+    if event_type in gutentag.TYPES:
+        return gutentag.event_length(event_type, level)
     local = {"time_burst": (5, 8, 12), "input_stop": (5, 10, 20), "gradual_degradation": (20, 30, 40)}
     if event_type in local:  # generators/local_benchmark lengths by level (earlier benchmark's constants)
         return local[event_type][("hard", "medium", "easy").index(level)]
-    recipe = numalogic_gen.TYPES.get(event_type, {})
+    recipe = numalogic_gen.recipe_of(event_type) if event_type in numalogic_gen.TYPES else {}
     if recipe.get("kind") == "causal":
         columns = len(recipe["columns"])
         return columns * (recipe["length"] + 1) + 20 * (columns - 1) + 21

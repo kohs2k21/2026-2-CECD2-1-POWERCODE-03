@@ -244,6 +244,8 @@ def _realize_events(rows: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFr
             frame.loc[index, "endTime"] = new_end
             _refresh_bins(frame, index)
             _mark(frame, index, event.event_id, "endTime")
+            if outside.any():  # START moved earlier: recorded in `changed` too
+                _mark(frame, index[outside.to_numpy()], event.event_id, "startTime")
             free &= ~positions
             entry["elapsedScaled"] += len(index)
         # 3. completions decrease (rows by END minute) -> END moved to just after the block (backlog)
@@ -362,3 +364,52 @@ def realized_gap(frame: pd.DataFrame, events: pd.DataFrame, targets: pd.DataFram
                             "maxRelDiff": float(np.nanmax(relative)) if np.isfinite(relative).any() else None,
                             "missingRealized": int(np.isnan(got).sum())})
     return pd.DataFrame(records)
+
+
+def multiply_elapsed(rows: pd.DataFrame, events: pd.DataFrame, factors: pd.DataFrame) -> Realized:
+    """Elapsed multiplied as generated (1-b GutenTAG amplitude on elapsed): each row of the event key whose END falls in
+    minute m of the event (the bin the server puts elapsed in) gets elapsed x factor(m), the generator's own multiplier
+    for that minute (`factors`: event_id, bin, factor). Same END handling as note 2 of this module (END = START + new
+    elapsed while inside the END minute, else END held at the minute's last millisecond and START moved earlier), but no
+    matching to a per-minute p95 target: the window value is whatever the multiplied rows give. A factor <= 1 changes
+    nothing. rows: `prepare_rows` output of the event keys."""
+    frame = rows.copy()
+    log = []
+    want = factors.set_index(["event_id", "bin"])["factor"] if len(factors) else pd.Series(dtype="float64")
+    for event in events.itertuples(index=False):
+        entry = {"event_id": event.event_id, "cloned": 0, "removed": 0, "elapsedScaled": 0, "elapsedStartShifted": 0,
+                 "startOutsideBlock": 0, "completionsDelayed": 0, "failuresSet": 0, "failuresExpected": 0.0,
+                 "unrealized": []}
+        key = ((frame["adapter"] == event.adapter) & (frame["process"] == event.process)
+               & frame["elapsed_ms"].notna() & (frame["event_id"].isna())).to_numpy()
+        end_bins = frame["end_bin"].to_numpy(dtype=np.int64)
+        for index_bin in range(int(event.start_bin), int(event.end_bin) + 1):
+            factor = float(want.get((event.event_id, index_bin), np.nan))
+            positions = key & (end_bins == index_bin)
+            if not np.isfinite(factor) or factor <= 1:
+                continue
+            if not positions.any():
+                entry["unrealized"].append({"bin": index_bin, "channel": "elapsed_p95", "reason": "no_rows"})
+                continue
+            index = frame.index[positions]
+            new_elapsed = pd.to_timedelta(np.round(frame.loc[index, "elapsed_ms"] * factor), unit="ms")
+            new_end = frame.loc[index, "startTime"] + new_elapsed
+            bin_end = bin_to_kst(index_bin + 1) - pd.Timedelta(milliseconds=1)
+            outside = new_end > bin_end
+            new_end = new_end.where(~outside, bin_end)
+            frame.loc[index, "startTime"] = new_end - new_elapsed
+            entry["elapsedStartShifted"] += int(outside.sum())
+            moved_start = windows.epoch_minutes(frame.loc[index, "startTime"])
+            entry["startOutsideBlock"] += int(((moved_start < int(event.start_bin)) & outside.to_numpy()).sum())
+            frame.loc[index, "endTime"] = new_end
+            _refresh_bins(frame, index)
+            _mark(frame, index, event.event_id, "endTime")
+            if outside.any():
+                _mark(frame, index[outside.to_numpy()], event.event_id, "startTime")
+            key = key & ~positions
+            entry["elapsedScaled"] += len(index)
+        log.append(entry)
+    frame["injected"] = frame["event_id"].notna()
+    frame = frame.reset_index(drop=True)
+    removed = frame.iloc[0:0]
+    return Realized(frame, removed, log, indirect_rows(frame, removed))

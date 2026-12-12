@@ -82,8 +82,10 @@ try {
   // 1) 필드 목록·인증·관리자·거절 코드. 거절은 행을 남기지 않는다.
   const list = await call('/api/jobs/feature-sets/fields', 'GET', userToken);
   assert.equal(list.status, 200);
-  assert.deepEqual(list.body.fields.map((field) => field.key), ['total_count', 'success_count', 'error_count', 'retry_count', 'elapsed_ms', 'error_ratio']);
-  assert.equal(list.body.version, 'ml-feature-fields-v1');
+  assert.deepEqual(list.body.fields.map((field) => field.key), ['total_count', 'success_count', 'error_count', 'retry_count', 'elapsed_key_ratio', 'error_ratio']);
+  assert.equal(list.body.version, 'ml-feature-fields-v2');
+  assert.equal(list.body.version, vectors.fieldsVersion, 'field list version matches the hash vectors');
+  // 옛 필드 `elapsed_ms` 거절(unknown_feature_field)은 아래 vectors.invalidRequests 반복이 단언한다.
   assert.equal((await call('/api/jobs/feature-sets/fields')).status, 401);
   assert.equal((await call('/api/jobs/feature-sets', 'POST', undefined, { fields: ['error_count'] })).status, 401);
   assert.deepEqual(await register(['error_count'], userToken), { status: 403, body: { code: 'admin_required' } });
@@ -181,11 +183,17 @@ try {
 
   // 5) 동시 같은 조합 8건: 생성 1건, 나머지는 같은 id 재사용. 다른 조합이 섞여도 버전 번호가 겹치지 않는다.
   const race = await Promise.all([...Array(8)].map((_, index) => register(index % 2 ? ['retry_count', 'success_count'] : ['success_count', 'retry_count']))
-    .concat([register(['retry_count', 'elapsed_ms']), register(['error_count', 'elapsed_ms', 'success_count'])]));
+    .concat([register(['retry_count', 'elapsed_key_ratio']), register(['error_count', 'elapsed_key_ratio', 'success_count'])]));
   const same = race.slice(0, 8);
   assert.deepEqual(same.map((item) => item.status).sort(), [200, 200, 200, 200, 200, 200, 200, 201]);
   assert.equal(new Set(same.map((item) => item.body.id)).size, 1);
   assert.deepEqual(race.slice(8).map((item) => item.status), [201, 201]);
+  // fit 식(group_ratio) 필드가 든 세트: elapsed_key_ratio 멤버만 requires_fit=true로 저장된다.
+  for (const item of race.slice(8)) {
+    const fits = Object.fromEntries((await membersOf(item.body.id)).map((row) => [row.output_name, row.requires_fit]));
+    assert.equal(fits.elapsed_key_ratio, true, JSON.stringify(fits));
+    assert.ok(Object.entries(fits).every(([name, fit]) => fit === (name === 'elapsed_key_ratio')), JSON.stringify(fits));
+  }
   assert.equal(Number((await pool.query('SELECT count(*) AS n FROM ml_feature_sets WHERE content_hash=$1', [same[0].body.contentHash])).rows[0].n), 1);
   assert.equal(Number((await pool.query('SELECT count(*) AS n FROM ml_feature_set_members WHERE feature_set_id=$1', [same[0].body.id])).rows[0].n), 2);
 

@@ -1577,7 +1577,7 @@
   "validity": {
     "subTypes": {
       "decided": "user decision 2026-12-12",
-      "rule": "four categories (userType) hold sub-types; G1..G6 are common, each sub-type has one shape check (G7 or, for 4-a / 4-b, the relation check FM plus GR). Every catalog cell carries subType. A cell keeps its own result when it is attached to a sub-type (zero_drop_global stays a failed 2-a main cell, not moved to 2-b). Report per sub-type: public_generator_pass / custom_only_pass / not_made (validity.subtype_summary), with each cell's attempt number (cell field attempt, 1 when absent; a later attempt is a new cell, the earlier cell keeps its result). A cell with shapeCheckByConstruction (G7 is 1 by construction) is listed as passingByConstruction ('크기 맞춤으로 통과 — G7은 구성상 1, 실현 확인만 함') and never counted. A window 4-a / 4-b cell counts only with a GR landing record (GR.landing.recorded). Several files merge in the order they were made (createdAt, else file time)",
+      "rule": "four categories (userType) hold sub-types; G1..G6 are common, each sub-type has one shape check (G7 or, for 4-a / 4-b, the relation check FM plus GR). Every catalog cell carries subType. A cell keeps its own result when it is attached to a sub-type (zero_drop_global stays a failed 2-a main cell, not moved to 2-b). Report per sub-type: public_generator_pass / custom_only_pass / not_made, or excluded for a sub-type the user took out of the goals (types.<id>.excluded; its cells are still listed) (validity.subtype_summary), with each cell's attempt number (cell field attempt, 1 when absent; a later attempt is a new cell, the earlier cell keeps its result). A cell with shapeCheckByConstruction (G7 is 1 by construction) is listed as passingByConstruction ('크기 맞춤으로 통과 — G7은 구성상 1, 실현 확인만 함') and never counted. A window 4-a / 4-b cell counts only with a GR landing record (GR.landing.recorded). Several files merge in the order they were made (createdAt, else file time)",
       "types": {
         "1-a": {
           "category": "sudden_spike",
@@ -1633,7 +1633,13 @@
           "name": "elapsed / result mismatch",
           "definition": "elapsed and processed count each in the normal range but not matching",
           "cause": "external API timeout",
-          "shapeCheck": "FM (row) + GR"
+          "shapeCheck": "FM (row) + GR",
+          "excluded": {
+            "decided": "user decision 2026-12-12 (night)",
+            "words": "대상에서 제외(사용자 12/12) — 이 자료는 실패 행이 하루 1행 수준이라 처리시간·결과 짝 어긋남을 만들기도 검사하기도 어려움",
+            "reason": "the later rows of multi-row transactions (the 4-b row set) hold 1 failed row in each of the training and tuning days, so the result column is almost constant: an elapsed / result mismatch can be neither built nor checked on this data",
+            "effect": "the sub-type is not a goal: its verdict is excluded (not counted as passing or not made); its cells, definitions and checks stay as they are and keep their results as records (platform_low and the PyGOD cells stay reference cells, never counted); the proposed 4-b check bundle is withdrawn from the user decisions, kept as a record"
+          }
         },
         "4-c": {
           "category": "feature_mismatch",

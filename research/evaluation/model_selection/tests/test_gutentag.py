@@ -210,8 +210,41 @@ def test_range_check_window_counts_values_outside_training_range():
     assert out["inRangeShare"] == pytest.approx(0.8) and not out["pass"] and out["normalInRangeShare"] > 0.95
 
 
-def test_subtype_summary_verdicts():
+def _without_exclusion(protocol: dict) -> dict:
+    """A protocol copy with no sub-type excluded (validity.subTypes.types.<id>.excluded): the tests of the verdict
+    mechanics (not_made, fit unconfirmed, roles) on 4-b keep testing them after the user took 4-b out of the goals."""
+    copy = json.loads(json.dumps(protocol))
+    for spec in copy["validity"]["subTypes"]["types"].values():
+        spec.pop("excluded", None)
+    return copy
+
+
+def test_excluded_subtype_is_reported_as_excluded():
+    """4-b is out of the goals (user 2026-12-12): even with cells of 4-b in the results that would pass, the verdict
+    is `excluded` with the protocol words; the cells stay listed; other sub-types are unaffected."""
     protocol = _paths.load_protocol()
+    spec = protocol["validity"]["subTypes"]["types"]["4-b"]["excluded"]
+    assert spec["decided"].startswith("user decision 2026-12-12") and spec["words"].startswith("대상에서 제외(사용자 12/12)")
+    passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
+    cells = {f"adbench/adbench_dependency/{p}/Bx/log_space": {
+        "generator": "adbench", "type": "adbench_dependency", "input": "Bx", "role": "main", "status": "pass",
+        "modification": "structure_change", "pointKind": "judge", "checks": passing} for p in ("hard", "medium", "easy")}
+    cells.update({f"gutentag/feature_mismatch_platform_low/{p}": {
+        "generator": "gutentag", "type": "feature_mismatch_platform_low", "role": "reference", "status": "reference_cell",
+        "statusIfUsed": "pass", "modification": "structure_change", "pointKind": "judge", "checks": passing}
+        for p in ("hard", "medium", "easy")})
+    out = validity.subtype_summary(cells, protocol)
+    assert out["4-b"]["verdict"] == validity.EXCLUDED and out["4-b"]["words"] == spec["words"]
+    assert out["4-b"]["verdict"] not in (validity.PUBLIC_PASS, validity.CUSTOM_PASS, validity.NOT_MADE)
+    assert out["4-b"]["passingPublic"] and "gutentag/feature_mismatch_platform_low" in out["4-b"]["passingFitUnconfirmed"]
+    assert out["4-a"]["verdict"] == "not_run" and "excluded" not in protocol["validity"]["subTypes"]["types"]["4-a"]
+    # the same cells with the exclusion removed: 4-b would be a public-generator pass (the mark alone decides)
+    assert validity.subtype_summary(cells, _without_exclusion(protocol))["4-b"]["verdict"] == validity.PUBLIC_PASS
+    assert [k for k, v in protocol["validity"]["subTypes"]["types"].items() if v.get("excluded")] == ["4-b"]
+
+
+def test_subtype_summary_verdicts():
+    protocol = _without_exclusion(_paths.load_protocol())  # the 4-b mechanics, 4-b is out of the goals now
     g7 = {"G7": {"applies": True, "pass": True}, "AB": {"pass": True}}  # 2-a / 2-b also need AB (v11)
     cells = {"gutentag/sharp_drop_platform/hard": {"generator": "gutentag", "type": "sharp_drop_platform", "status": "pass",
                                                    "modification": "structure_change", "pointKind": "judge", "checks": g7},
@@ -851,7 +884,7 @@ def test_fit_unconfirmed_reference_cell_keeps_subtype_not_made():
     """4-b platform-low (coordinator decision 2026-12-12): reference role, its blocking checks pass but the fit to the
     definition is not shown -> listed in passingFitUnconfirmed, never counted; the sub-type stays not_made with the
     'user decision waits' words."""
-    protocol = _paths.load_protocol()
+    protocol = _without_exclusion(_paths.load_protocol())  # the 4-b mechanics, 4-b is out of the goals now
     entry = {(e["generator"], e["type"]): e for e in protocol["injection"]["cells"]}[("gutentag", "feature_mismatch_platform_low")]
     assert entry["role"] == "reference" and entry["definitionFitUnconfirmed"] is True
     passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
@@ -871,7 +904,7 @@ def test_fit_unconfirmed_reference_cell_keeps_subtype_not_made():
 def test_role_comes_from_the_protocol_not_the_result_file():
     """A result file written while platform-low was a candidate (role 'candidate', status 'pass') must not make 4-b a
     public-generator pass: the protocol role is used (definitionFitUnconfirmed -> reference) and the mismatch warned."""
-    protocol = _paths.load_protocol()
+    protocol = _without_exclusion(_paths.load_protocol())  # the 4-b mechanics, 4-b is out of the goals now
     passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
     cells = {f"gutentag/feature_mismatch_platform_low/{p}": {
         "generator": "gutentag", "type": "feature_mismatch_platform_low", "role": "candidate", "status": "pass",
@@ -893,7 +926,7 @@ def test_role_comes_from_the_protocol_not_the_result_file():
 def test_fit_unconfirmed_cell_stays_reference_for_any_variant_or_input():
     """A cell whose (generator, type) is marked definitionFitUnconfirmed is a reference cell even when its variant or
     input matches no catalog entry (a native-size or synthetic cell must not bypass the mark)."""
-    protocol = _paths.load_protocol()
+    protocol = _without_exclusion(_paths.load_protocol())  # the 4-b mechanics, 4-b is out of the goals now
     passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
     for variant, inp in (("native", None), ("original", "Bx")):
         cells = {f"gutentag/feature_mismatch_platform_low/{p}/{variant}": {

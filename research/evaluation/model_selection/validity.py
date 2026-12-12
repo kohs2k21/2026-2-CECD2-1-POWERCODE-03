@@ -1640,6 +1640,8 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
 
 
 PUBLIC_PASS, CUSTOM_PASS, NOT_MADE = "public_generator_pass", "custom_only_pass", "not_made"
+# a sub-type the user took out of the goals (protocol validity.subTypes.types.<id>.excluded): neither passing nor not made
+EXCLUDED = "excluded"
 BY_CONSTRUCTION_WORDS = "크기 맞춤으로 통과 — G7은 구성상 1, 실현 확인만 함"
 BY_DEFINITION_WORDS = "공개 생성기로 통과 — 정의상 모양, 실현 확인 + 급변 확인"
 # 4-c counted shape-by-definition cell (protocol byConstructionCounted "GR+serverRules"): G7 is 1 by construction, the
@@ -1655,7 +1657,7 @@ class SubtypeRoleWarning(UserWarning):
 
 
 SUBTYPE_WORDS = {PUBLIC_PASS: "공개 생성기로 통과", CUSTOM_PASS: "직접 구현으로만 통과", NOT_MADE: "만들지 못함",
-                 "not_run": "이번 실행에 칸 없음"}
+                 "not_run": "이번 실행에 칸 없음", EXCLUDED: "대상에서 제외"}
 
 
 def _cell_passes(cell: Mapping) -> bool:
@@ -1717,6 +1719,8 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     judged.
     A cell's role is the CURRENT protocol's (a protocol cell with definitionFitUnconfirmed is always a reference cell);
     a result file that records another role is warned about (SubtypeRoleWarning) and listed in roleChanged.
+    A sub-type with protocol `excluded` (taken out of the goals by the user) gets verdict `excluded` and the protocol
+    words whatever its cells did; its cell lists stay as records.
     Categories (userType) list their sub-types' answers. Report only: never changes a cell's status."""
     lookup = {(e["generator"], e["type"]): e.get("subType") for e in protocol["injection"]["cells"]}
     frame_of = {(e["generator"], e["type"]): e.get("frame") for e in protocol["injection"]["cells"]}
@@ -1792,6 +1796,10 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
                        and all(_cell_passes(c) and _shape_checked(c) for c in items)}
         if verdict == NOT_MADE and unconfirmed:
             words = FIT_UNCONFIRMED_WORDS
+        excluded = spec.get("excluded")
+        if excluded:
+            # out of the goals: the cells below stay as records, the verdict is neither a pass nor not_made
+            verdict, words = EXCLUDED, excluded.get("words") or SUBTYPE_WORDS[EXCLUDED]
         out[sub] = {"category": spec["category"], "name": spec["name"], "verdict": verdict, "words": words,
                     "passingPublic": public, "passingCustom": custom, "passingWithoutShapeCheck": unchecked,
                     "passingReferenceOnly": reference_ok,

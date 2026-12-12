@@ -1,5 +1,5 @@
 Created: 2026-10-17T01:49:42+09:00
-Updated: 2026-11-15T19:40:40+09:00
+Updated: 2026-12-13T21:00:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: current
 
@@ -105,6 +105,16 @@ Status: current
 - 결과 끝 키 `protocolPathDrafts`(실험): 인터페이스별 train 분할 관측 채널 경로 초안(경로마다 거래 수·비율·`rare`·`fromBranching`·예시 참조 ≤ 5, 인터페이스 경로 거래 30 미만 `insufficient_evidence`, 자동 채택 없음), 인터페이스별 출력 경로 ≤ 64(거래 수 내림차순, 나머지는 `omittedPaths {paths, transactions}` — 경로별 거래 수 합이라 갈래 거래는 중복될 수 있음, 비율·상태는 자르기 전 기준), 거래 단위 제외 사유별 건수(`excludedReasons`)·행 단위 `transactionIdMissingRows`·`endpoint_mismatch` 정보 건수. 경로 정의·사유·상한은 Detector `protocol-rules.md` 3·9절(`trainer/protocol_paths.py`)
 - 거래 행 선택이 모호한(TRANSACTION 실행 재시도 번호 동률 등) 거래는 작업 오류가 아니라 후보별 `undetermined` 사유 `transaction_row_ambiguous`로 센다
 - 오류: 위 코드는 모두 `ValueError` → 재시도 없이 작업 `failed`(`errorCode`). 그 밖의 예외는 기존 학습 작업과 같이 시도 한도(3회) 안에서 재시도
+
+## 창 변화 규칙 기준 학습 작업 — `trend_rule_reference`(12/13)
+
+- 접수: API `POST /api/rule-set/trend-references/jobs`(관리자, [rule-set.md](rule-set.md) v4.4)만 만든다. `run_jobs` v03 training 모양(`recommend_relations`와 같음), 큐 payload `{schemaVersion: 1, jobId, enqueuedAt}`. DB는 migration 039(`job_kind` 값·`run_jobs_v03_contract` training 분기·결과 표 `ops_trend_rule_references`)
+- 꺼내기: training claim 목록(`job_kinds`)과 관리자 전용 목록에 포함(`requester_role=admin`만)
+- 입력 `input_spec`(`trainer/trend_rule_reference.py` `parse_input`): `{kind, snapshotId, sourceId, lookbackMinutes(15·30·60), alertBudgetPerDay(1~48 정수)}` 정확히. 그 밖은 `invalid_job_input`. 스냅샷 `ready`·`process-v1`이 아니면 `trend_rule_snapshot_not_ready`, 원천이 다르면 `snapshot_conditions_mismatch`
+- 실행: 시계열 학습(`trend_training`)과 같은 스냅샷 행 읽기·원천 시각 70/15/15 분할·후보 tick 표본(`trend_model.candidate_ticks`·`source_time_split`·`_key_reference_table`)을 그대로 쓴다. 학습 몫 앞 80% = 키 기준값(중앙값·MAD), 뒤 20% = 튜닝(판정선 추천), 검증+시험 몫 = 같은 판정선의 하루 경보 묶음. 공용 계산 `server/worker/trend_rules.py`(판정과 같은 함수)
+- 출력: `ops_trend_rule_references` 1행(document 형식 `trend-rule-reference-v1`, SHA-256 = 정규 JSON 기준)을 작업 성공과 같은 트랜잭션에. `resultSummary = {kind, referenceId, sourceId, snapshotId, lookbackMinutes, recommendation, counts}`. 같은 작업 재시도는 job_id 유일 행을 다시 쓴다
+- 추천 `recommendation`: `{policy: "trend-rule-alert-budget-v1", alertBudgetPerDay, maxAlertShare: 0.01, threshold(없으면 null = 추천값 없음), stoppedBy, tuning{ticks, days, episodes, episodesPerDay, alertShare}, heldOut{ticks, days, episodes, episodesPerDay}, percentiles[p95, p99 — 각 value·tuningEpisodesPerDay·heldOutEpisodesPerDay], saturation{ticksAtClip, share, byFeature{<특성>: {atClip, madZero}}}}`. `saturation`은 z가 ±10에 붙은 tick 수와 MAD 0 특성 때문에 붙은 수(숫자만, 조치 없음 — 결정 12/13 A안)
+- 실패: 튜닝 tick 500 미만 → `insufficient_trend_rule_ticks`(재시도 없음, `result_summary` = 건수 요약). 그 밖의 `ValueError`는 다른 학습 작업과 같다. 제외 구간은 받지 않는다(후속)
 
 ## 평가 세트·모델 버전 비교 작업 — `evaluation_set`·`compare`(v1, 11/13)
 

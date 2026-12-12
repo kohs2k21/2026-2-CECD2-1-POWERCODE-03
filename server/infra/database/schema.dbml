@@ -33,6 +33,7 @@ Enum job_kind {
   recommend_thresholds
   recommend_relations
   explain_protocol
+  trend_rule_reference
 }
 
 Enum job_status {
@@ -1716,7 +1717,7 @@ Table run_trend_episodes {
   adapter_type text [not null]
   process_id text [not null]
   method_id text [not null]
-  model_version_id uuid [not null]
+  model_version_id uuid
   lookback_minutes integer [not null]
   opened_at timestamptz [not null, default: `clock_timestamp()`]
   first_tick_at timestamptz [not null]
@@ -1726,10 +1727,14 @@ Table run_trend_episodes {
   anomalous_ticks integer [not null]
   not_ready_minutes integer [not null, default: 0]
   max_score float8 [not null]
+  method_family text [note: '039 생성 열 STORED(NULL 없음 — method_id NOT NULL): ml:* → ml, 그 밖 = method_id']
+  rule_set_revision bigint
+  reference_id uuid
+  severity text
   indexes {
     (opened_at, id) [name: 'run_trend_episodes_recent_idx', note: 'opened_at DESC, id DESC; 알림·시계열 이상 목록']
     (source_id, adapter_type, process_id, opened_at) [name: 'run_trend_episodes_key_idx', note: 'opened_at DESC; 키별 목록']
-    (source_id, adapter_type, process_id) [unique, name: 'run_trend_episodes_open_idx', note: 'partial: WHERE status = open']
+    (source_id, adapter_type, process_id, method_family) [unique, name: 'run_trend_episodes_open_idx', note: 'partial: WHERE status = open; 039 — 키 × 방법 가족(ML 1개 + 규칙마다 1개)']
   }
   Note: '035. 시계열 이상 구간(목록 1행 = 구간 1개 = 알림 1건). status open|closed(closed ⇔ closed_at 있음), 키당 열린 구간 최대 1. opened_at = INSERT 트랜잭션 clock_timestamp()(알림 시각). method_id ml:<key>(틀 접두는 강제하지 않음 — frame_mismatch 행·ml:eif), lookback_minutes 1~60, anomalous_ticks ≥ 1, max_score 유한. GENERATED ALWAYS identity(SSE trend 순번), Detector가 advisory lock(81744,0) 아래에서 써 id 순서 = 커밋 순서.'
 }
@@ -1742,9 +1747,9 @@ Table run_trend_decisions {
   tick_at timestamptz [not null]
   lookback_minutes integer [not null]
   method_id text [not null]
-  model_version_id uuid [not null]
+  model_version_id uuid
   frame text [not null]
-  active_model_set_revision bigint [not null]
+  active_model_set_revision bigint
   status text [not null]
   anomalous boolean
   code text
@@ -1756,12 +1761,34 @@ Table run_trend_decisions {
   episode_id bigint
   evidence jsonb [not null]
   decided_at timestamptz [not null, default: `clock_timestamp()`]
+  method_family text [note: '039 생성 열 STORED(NULL 없음 — method_id NOT NULL): ml:* → ml, 그 밖 = method_id']
+  rule_set_revision bigint
+  reference_id uuid
   indexes {
-    (source_id, adapter_type, process_id, tick_at) [unique, name: 'run_trend_decisions_key']
+    (source_id, adapter_type, process_id, tick_at, method_family) [unique, name: 'run_trend_decisions_key', note: '039 — 키 × tick × 방법 가족']
     (episode_id) [name: 'run_trend_decisions_episode_idx', note: 'partial: WHERE episode_id IS NOT NULL']
     (model_version_id, decided_at) [name: 'run_trend_decisions_model_decided_idx', note: '036; API 운영 상태 집계(모델 버전 + 최근 1시간·24시간)']
   }
   Note: '035. 키 × 1분 tick 판정 1행, 창 [tick_at − lookback_minutes분, tick_at). frame trend, status succeeded|not_ready|failed. not_ready cause coverage_unknown|new_key|insufficient_history|insufficient_traffic, failed cause frame_mismatch|failure(+ failure_code artifact_invalid|invalid_score|exception). anomalous·score·threshold·direction은 succeeded만, code(카탈로그 resultCode)·episode_id는 이상 tick만. evidence 객체 16KB 이하. 런타임 역할은 INSERT만(과거 판정 불변).'
+}
+
+// 039_trend_rules. 창 변화 규칙(robust z) 기준값, contracts/rule-set.md v4·trend-decision.md 17절. Trainer appends, Detector·API read.
+// 039 also widens run_trend_decisions/run_trend_episodes (method_family, rule_set_revision, reference_id, episode severity, kind CHECKs)
+// and ops_rule_set_revisions.content_hash_version CHECK to (1,2,3,4).
+Table ops_trend_rule_references {
+  id uuid [pk]
+  source_id uuid [not null]
+  job_id uuid [not null, unique]
+  snapshot_id uuid [not null]
+  lookback_minutes integer [not null]
+  format_version text [not null]
+  document jsonb [not null]
+  document_sha256 text [not null]
+  created_at timestamptz [not null, default: `clock_timestamp()`]
+  indexes {
+    (created_at, id) [name: 'ops_trend_rule_references_recent_idx', note: 'created_at DESC, id DESC']
+  }
+  Note: '039. 기준 학습 작업(trend_rule_reference) 1건 = 1행, 불변(erd_v03_immutable). lookback_minutes 15|30|60, format_version trend-rule-reference-v1, document = 키별 기준값·상수·판정선 추천, document_sha256 = 정규 JSON SHA-256.'
 }
 
 Table ops_user_trend_notification_reads {
@@ -1896,3 +1923,10 @@ Ref: run_trend_decisions.source_id > ops_sources.id
 Ref: run_trend_decisions.model_version_id > ml_config_versions.id
 Ref: run_trend_decisions.active_model_set_revision > ops_active_model_set_revisions.revision
 Ref: run_trend_decisions.episode_id >? run_trend_episodes.id
+Ref: ops_trend_rule_references.source_id > ops_sources.id
+Ref: run_jobs.id - ops_trend_rule_references.job_id
+Ref: ops_trend_rule_references.snapshot_id > data_snapshots.id
+Ref: run_trend_episodes.rule_set_revision > ops_rule_set_revisions.revision
+Ref: run_trend_episodes.reference_id > ops_trend_rule_references.id
+Ref: run_trend_decisions.rule_set_revision > ops_rule_set_revisions.revision
+Ref: run_trend_decisions.reference_id > ops_trend_rule_references.id

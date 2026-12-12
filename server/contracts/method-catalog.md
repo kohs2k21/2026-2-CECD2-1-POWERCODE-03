@@ -1,5 +1,5 @@
 Created: 2026-10-21T00:00:00+09:00
-Updated: 2026-12-01T18:00:00+09:00
+Updated: 2026-12-13T21:00:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: draft
 
@@ -7,6 +7,7 @@ Status: draft
 
 - 4차 개정(사용자 11/28 결정 — 이상 ML 두 틀): ML 방법 항목에 **`frame`**(`row`|`trend`)·**`resultCode`**, 카탈로그 최상위 **`frames.<frame>`**(틀 이름·틀별 추천) 추가, `catalogVersion` `method-catalog-v3`. 기존 방법 id·값은 바꾸지 않음. 규칙은 아래 "틀·결과 코드·틀별 추천" 절, 생성 시험이 고정. `executable.window`(v12 표시용)는 그대로 둠
 - 5차 개정(11/30 — 시계열 모델 1개): 방법 **`ml:trend-iforest`**(시계열 IF, `supported`, 서버 어댑터 `server/worker/trend_model.py`) 추가, `executable`에 **`trend`** 키(필수, 기존 항목은 false)·`executableReason.trend` 추가, `inputRequirements.window`(시계열 학습 창 규격, 화면이 읽음) 추가. `catalogVersion`은 v3 그대로(항목·선택 키 추가, 기존 값 불변). `frames.*` 추천은 계속 `null`(실험 전)
+- 6차 개정(12/13 — 창 변화 규칙): 최상위 선택 키 **`trendRule`** 추가(룰 세트 v4 `trendRules[]`의 종류·상한·판정선 범위·직렬화·특성 레시피·창 길이·기준값 형식·판정선 추천 정책 `trend-rule-alert-budget-v1`과 매개변수 `alertBudgetPerDay`). 레지스트리 `_trend_rule_block`이 공용 모듈 상수(`trend_aggregation`·`trend_rules`)에서 만든다. `catalogVersion`은 v3 그대로(선택 키 추가, 기존 값 불변 — 5차 개정과 같은 방식). 아래 "창 변화 규칙 `trendRule`" 절
 - 변경 요약(#94): 대분류를 **hard / soft / ml**로 재편(사용자 11/02). 통계 SR R00~R23 **전부 삭제**·`sr:*` 폐기(호환 표만), PROCESS SR 프로토타입(#75) 미등재 유지, HR 연구 8종·`hr:process-status`·`rule` 템플릿은 카탈로그에서 제거(하드룰은 detection-decision.md(#92)가 정의). 신규 **소프트룰 등록 필드 목록 `softRuleFields[]`**(단위·타입·원천 식). ML 카탈로그(IF 등)는 `ml:` 접두로 유지, `displayName` 유지(10/22 승인)
 - 2차 개정(사용자 11/02 9.4·WebUI 대조): `softRuleFields[].sourceMissingPolicy`(원천 열 누락 시 `not_applicable` = 이상 아님 / `unavailable` = 미판정) 추가 — `elapsed_ms`의 END_TIME 누락은 **null → 그 룰은 평가하지 않음**(하드룰 `hard:negative-duration`의 `not_applicable`과 같은 취지); `displayPrecisionMode`(`fixed`/`significant`) 추가 — ratio는 유효숫자 4
 - 3차 정정(Issue #116, 11/04): 예시 JSON의 `generatedFrom`(`generatedAt` 생략, `gitRef`는 계약 근거 ref 상수)·`ml:iforest`의 `defaultsSource`(레지스트리 `IFOREST_DEFAULTS` 우선 표기)를 #111 생성물 `method-catalog.json`과 일치시키고, 카탈로그 JSON 생성(`--write`)·검증(`--check`) 명령을 생성 절에 명시
@@ -103,6 +104,13 @@ Status: draft
 | `ml:eif` | `trend` | `ML_EIF` | 연구, 실행 불가, `ml:trend-` 접두 예외(실행 가능해질 때 `ml:trend-eif`) |
 | `ml:trend-iforest` | `trend` | `ML_TREND_IFOREST` | 지원(11/30), `executable.trend=true` |
 
+## 창 변화 규칙 `trendRule` [12/13 — 사용자 결정 "robust z는 SR 자리의 선택지"]
+
+- 대분류는 `soft`(이상 징후 규칙). 인스턴스 id는 `softRule.instanceIdPattern` 안의 `soft:trend_robust_z-<hex 8>`. PROCESS 행 판정 방법이 아니고 시계열 판정 작업이 판정한다([trend-decision.md](trend-decision.md) 17절)
+- 키: `displayName`(`창 변화 규칙(robust z)`), `kind`(`robust_z`), `methodVersion`, `instanceIdPattern`, `severities`, `maxRules`(4), `thresholdRange`(`exclusiveMinimum 0`, `maximum 10`), `thresholdSerialization`, `featureRecipe`(`trend-features-v1`), `featureNames`(6), `lookbackMinutes`([15, 30, 60]), `defaultLookbackMinutes`(30), `referenceFormat`(`trend-rule-reference-v1`), `thresholdPolicy`(`trend-rule-alert-budget-v1`), `parameterSchema`(`alertBudgetPerDay` 정수 1~48 기본 6, `lookbackMinutes` enum 기본 30), `maxAlertShare`(0.01), `percentiles`(`p95`, `p99`)
+- `alertBudgetPerDay`는 시계열 IF 판정선 정책 `train-alert-budget-v1`의 매개변수와 같은 이름·같은 뜻(하루 경보 묶음 예산). 창 규칙은 범위·기본값이 달라 정책 이름을 따로 둔다
+- API(`ruleSetContract.ts`)는 상수 `maxRules`·`kind`·판정선 범위를 코드에 두고, 시험이 이 카탈로그 값과 같은지 확인한다
+
 ## 레지스트리 인터페이스 [유지 10/21 Q-K]
 
 - 원본 `server/worker/methods/registry.py`(Trainer 소유 제안). ML 항목 = dataclass 1개 + 어댑터 프로토콜(`prepare/fit/score`). **소프트룰 필드** = 같은 모듈의 필드 dataclass(`fieldId`·AST·단위) + 값 계산 함수(`derived_expression.evaluate` 재사용) — Detector는 읽기만
@@ -112,7 +120,7 @@ Status: draft
 
 ## 조회 API
 
-- `GET /api/jobs/capabilities`에 `methodCatalog` [유지 10/21]: `{catalogVersion, generatedFrom: {gitRef}, categoryDisplayNames, hardRules, softRuleFields, softRule, frames, methods}`(생성 JSON 그대로 — `frames`·방법 `frame`·`resultCode`는 11/28 추가). 별도 엔드포인트 없음. 하드룰 실제 목록(id·조건·위험도)은 `GET /api/rule-set`([rule-set.md](rule-set.md))이 Detector 정의값을 투영
+- `GET /api/jobs/capabilities`에 `methodCatalog` [유지 10/21]: `{catalogVersion, generatedFrom: {gitRef}, categoryDisplayNames, hardRules, softRuleFields, softRule, trendRule, frames, methods}`(생성 JSON 그대로 — `frames`·방법 `frame`·`resultCode`는 11/28, `trendRule`은 12/13 추가). 별도 엔드포인트 없음. 하드룰 실제 목록(id·조건·위험도)은 `GET /api/rule-set`([rule-set.md](rule-set.md))이 Detector 정의값을 투영
 - 기존 `models[{key, displayName, supported}]` 유지: `key` = `ml:*`의 `<model_key>`, `supported` = 그 방법 틀의 실행 가능 키(행 `executable.process`, 시계열 `executable.trend` — 11/30). 틀은 `methodCatalog.methods[].frame`
 - API 구현(#128): `backend/src/ruleset/methodCatalog.ts`가 `method-catalog.json`을 읽어 `methodCatalog`로 노출하고 `models`를 `methods[]`에서 파생한다. 배포 이미지는 `backend/Dockerfile`이 같은 파일을 `/contracts`에 넣는다
 

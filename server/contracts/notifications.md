@@ -40,6 +40,7 @@
 
 ## 시계열 알림(035, contracts/trend-decision.md 12절, 사용자 11/30)
 
+- 창 변화 규칙 구간(trend-decision.md 17절, 12/13)도 같은 표·같은 알림이다(위험도로 거르지 않음 — 사용자 12/13 결정 4). 항목 모양은 그대로이고 바로가기 상세가 규칙 이름·위험도를 보인다
 - 대상: 시계열 이상 구간(`run_trend_episodes`) 1개 = 알림 1건. 항목 키 `trend:<구간 id>`, 알림 시각 `notifiedAt` = 구간 `opened_at`, 사유 `reason` = `opened`(구간이 커지거나 닫혀도 다시 알리지 않음). 위험도 없음
 - 모든 사용자(관리자 전용 아님) ∧ 설정 `includeTrend`(기본 true) ∧ `includeUnrated`(위험도 단계가 없는 항목이라 — `minRiskLevel`과 무관). 메일 알림 대상 아님
 - 조회 기간: `opened_at`이 지금 − `windowDays`일 이후(판정 이벤트 5,000개 상한과 무관). 정렬 순번 `seq`는 작업 알림과 같은 규칙(그 시각 이전 마지막 판정 이벤트 순번, 정렬에만 씀)

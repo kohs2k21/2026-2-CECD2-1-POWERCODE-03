@@ -431,6 +431,18 @@ SELECT r.rolname,
 - 시험: `backend/tests/read-model-parity.integration.mjs`(001~038, `qa_read_parity_service`) — 같은 DB 상태에서 기준 질의(알림 이벤트 CTE는 이전 본문 고정, 추이·목록은 이전 조립 방식 + 운영 모듈의 현재 재료 SCOPED_OBSERVATIONS·ITEMS_CTE)와 새 SQL의 판정 추이(기간·구성 21조합)·목록(필터 58개 × 관리자/일반)·알림·미확인 수(설정·범위·보기·쪽 넘김)를 행 단위로 비교하고, 새 조회 계획이 부분 색인을 쓰는지 본다(순차 탐색을 끈 작은 표 — 운영 크기 계획은 별도)
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` `later` 뒤에 038 한 줄·`qa_read_parity_service` 추가. `erd-v03.mjs`는 migration 폴더를 번호 순서로 적용하므로 변경 없음
 
+## 039 창 변화 규칙(robust z)
+
+- 파일 `039_trend_rules.sql`, 038 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 기존 표·함수 소유자로 실행. 이어서 DBA가 `scripts/database-roles.sql` 재적용(039 GRANT 블록 2줄). 계약: `contracts/rule-set.md` v4 절, `contracts/trend-decision.md` 17절
+- 바꾸는 것: ① `ops_rule_set_revisions.content_hash_version` CHECK `(1,2,3,4)` ② 새 표 `ops_trend_rule_references`(기준 학습 1건 = 1행, `erd_v03_immutable` 트리거로 불변) ③ `job_kind` 값 `trend_rule_reference`(트랜잭션 밖에서 먼저 커밋, 021·027 방식)와 `run_jobs_v03_contract` training 분기 ④ `run_trend_decisions`·`run_trend_episodes`: 생성 열 `method_family`(`ml:*` = `ml`, 그 밖 = `method_id`)·`rule_set_revision`·`reference_id`(구간은 `severity`도), `model_version_id`(판정 표는 `active_model_set_revision`도) NULL 허용 + 종류별 CHECK(`*_kind_check`), `method_id`·`code` CHECK 확장, 유일 키 `run_trend_decisions_key` = `(키, tick_at, method_family)`, 열린 구간 부분 UNIQUE `(키, method_family)`
+- 기존 행: 모두 ML 행이고 새 CHECK의 ML 분기를 그대로 만족한다(NOT VALID 없음). ML 행은 계속 키 × tick 1행·키당 열린 구간 1개
+- 잠금: COMMIT까지 `run_jobs`·`ops_rule_set_revisions`·두 시계열 표에 ACCESS EXCLUSIVE. STORED 생성 열 추가로 두 시계열 표를 다시 쓴다(행 수에 비례). Detector·Trainer·API를 멈추고 적용한다
+- 재실행: enum은 `IF NOT EXISTS`, 그 밖은 새 표 생성(42P07)에서 멈추고 전체 ROLLBACK. 중간 오류면 enum 값만 남고 같은 파일을 다시 실행하면 된다
+- 되돌리기: 자동 down 없음. 규칙 행(`method_id LIKE 'soft:%'`)과 v4 룰 세트 행이 하나도 없을 때만 새 열·표·CHECK를 지우고 035 정의로 다시 만든다(enum 값은 남음)
+- **배포 순서: migration 039 → 역할 스크립트 재적용 → Detector·Trainer → API(+ WebUI)**. 이전 Detector는 039 뒤에도 그대로 동작한다(`ON CONFLICT ON CONSTRAINT run_trend_decisions_key`는 이름으로 찾고, 쓰는 ML 행은 새 CHECK의 ML 분기를 만족). 규칙 행은 새 API가 v4 룰 세트를 저장한 뒤에만 생기므로 API를 맨 뒤에 둔다
+- 시험: `worker/tests/integration_trend_decision.py`(규칙 절 — 규칙 행·evidence `rule`·구간 위험도·ML 행과 같은 tick 공존·끄면 구간 닫힘), `worker/tests/integration_trend_training.py`(기준 학습 작업 성공·실패), `backend/tests/trend.integration.mjs` 10절(접수·권한·불변·CHECK·유일 키·읽기·알림), `rule-set*.integration.mjs`(hash 버전 4)
+- 함께 바꾼 기존 시험: `prepare-runtime-db.py` 039 한 줄. `schema.dbml`에 새 표·열·참조·enum 값
+
 ## 큐와 소유권
 
 - 001의 `detection_logs/training_jobs`는 기존 물리 큐. 기존 Python helper의 payload·물리 lease 경로 보존

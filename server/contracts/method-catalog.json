@@ -214,6 +214,65 @@
       "notes": "TOTAL_COUNT = 0 이면 unavailable. p95가 1e-4 미만일 수 있어 고정소수 직렬화 필수, 표시는 유효숫자 4"
     }
   ],
+  "trendRule": {
+    "displayName": "창 변화 규칙(robust z)",
+    "kind": "robust_z",
+    "methodVersion": "trend-robust-z-v1",
+    "instanceIdPattern": "^soft:trend_robust_z-[0-9a-f]{8}$",
+    "severities": [
+      "info",
+      "warning",
+      "critical"
+    ],
+    "maxRules": 4,
+    "thresholdRange": {
+      "exclusiveMinimum": 0,
+      "maximum": 10
+    },
+    "thresholdSerialization": "fixed-decimal-string",
+    "featureRecipe": "trend-features-v1",
+    "featureNames": [
+      "arrivals_w",
+      "arrivals_5",
+      "backlog_w",
+      "fail_rate_w",
+      "elapsed_p95_w",
+      "elapsed_shift"
+    ],
+    "lookbackMinutes": [
+      15,
+      30,
+      60
+    ],
+    "defaultLookbackMinutes": 30,
+    "referenceFormat": "trend-rule-reference-v1",
+    "thresholdPolicy": "trend-rule-alert-budget-v1",
+    "parameterSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "alertBudgetPerDay": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 48,
+          "default": 6
+        },
+        "lookbackMinutes": {
+          "enum": [
+            15,
+            30,
+            60
+          ],
+          "default": 30
+        }
+      }
+    },
+    "maxAlertShare": 0.01,
+    "percentiles": [
+      "p95",
+      "p99"
+    ]
+  },
   "frames": {
     "row": {
       "displayName": "행 단위 모델",

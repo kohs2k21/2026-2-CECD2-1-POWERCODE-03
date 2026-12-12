@@ -1,11 +1,11 @@
 Created: 2026-11-30T17:24:23+09:00
-Updated: 2026-11-30T21:08:24+09:00
+Updated: 2026-12-13T21:00:00+09:00
 Author: Claude Code (Detector 세션 builder)
 Status: draft — 계약·DB(migration 035·036)·Detector 판정 작업 구현, API·화면은 후속 구현
 
 # 시계열 판정 계약 v1 (이상 ML 시계열 틀)
 
-- 계약 버전: `trend-decision-v1`. 정의 대상: 시계열 틀(`frame=trend`) 모델의 판정 단위(키 × 1분 tick)·칸 규칙·판정 결과·근거(evidence)·이상 구간 묶음·PROCESS 판정과의 읽기 연결·등급·알림 `trend`·저장 표(migration 035)
+- 계약 버전: `trend-decision-v2`(12/13 — v1 + 17절 창 변화 규칙. v1 행·응답은 그대로 유효하고 v2는 더하기만 한다). 정의 대상: 시계열 틀(`frame=trend`) 모델의 판정 단위(키 × 1분 tick)·칸 규칙·판정 결과·근거(evidence)·이상 구간 묶음·PROCESS 판정과의 읽기 연결·등급·알림 `trend`·저장 표(migration 035)
 - 소유: Detector. 공통 계약이므로 바꿀 때는 Trainer·API·WebUI 조율이 필요하다
 - 관련 계약: 틀·방법 id·결과 코드는 [method-catalog.md](method-catalog.md) "틀·결과 코드·틀별 추천" 절, 활성 집합 틀당 1개·고정 시 불일치는 [model-version.md](model-version.md) "두 틀 — 활성 집합 규칙" 절, 시계열 모델 버전 산출물(창 설정·키 기준값·판정선)과 `executable.trend`는 model-version.md·method-catalog.md(Trainer 변경), PROCESS 판정 구조·등급·위험도는 [detection-decision.md](detection-decision.md), 원천 시각 해석은 [incidents.md](incidents.md) 3절, 작업 알림 방식은 [notifications.md](notifications.md) "작업 알림" 절
 - 범위: 틀마다 모델 1개로 시나리오대로 동작하는 최소판. 뒤로 미룬 것은 15절
@@ -110,6 +110,7 @@ Status: draft — 계약·DB(migration 035·036)·Detector 판정 작업 구현,
 | `evidence` | jsonb NOT NULL | 객체, 직렬화 16,384바이트 이하(7절) |
 | `decided_at` | timestamptz NOT NULL DEFAULT `clock_timestamp()` | 서버 시각 |
 
+- v2(17절, migration 039): `method_id`에 창 변화 규칙 id(`soft:…`)도 들어가고, 생성 열 `method_family`(`ml:*` = `'ml'`, 그 밖 = `method_id`)와 `rule_set_revision`·`reference_id` 열이 더해졌다. 아래 유일 키는 `(…, tick_at, method_family)`가 됐다 — ML 행은 지금과 같이 키 × tick 1행이다
 - 유일: `(source_id, adapter_type, process_id, tick_at)`. 같은 tick을 다시 처리해도 `INSERT … ON CONFLICT DO NOTHING`으로 첫 결과를 남긴다(과거 판정 불변). 판정 INSERT가 `RETURNING`으로 행을 돌려준 경우(실제로 들어간 경우)에만 그 tick으로 구간을 열거나 갱신한다(`anomalous_ticks`·`max_score`·`last_anomalous_tick_at`·`not_ready_minutes`). 0행이면 구간을 건드리지 않는다. 그래서 **그 tick으로 하는 모든 구간 닫기(8절 (a))·열기·갱신과 판정 INSERT**를 savepoint 하나로 묶고, 판정 INSERT가 0행이면 그 savepoint로 되돌린다(앞 구간을 닫은 동작까지 함께 되돌림). 런타임 역할에는 INSERT만 있다(UPDATE·DELETE 없음)
 - 색인: 유일 키(키·tick 범위 조회 — PROCESS 판정 연결·구간의 tick 목록), `episode_id`(부분 색인), `(model_version_id, decided_at)`(036 — API 운영 상태 집계, 모델 버전 + 최근 1시간·24시간, 12.1절)
 
@@ -196,6 +197,7 @@ Status: draft — 계약·DB(migration 035·036)·Detector 판정 작업 구현,
 | `max_score` | double precision NOT NULL, 유한 | T tick 점수 최댓값 |
 
 - 색인: `(opened_at DESC, id DESC)`(알림·목록), `(source_id, adapter_type, process_id, opened_at DESC)`(키별), 열린 구간 부분 UNIQUE
+- v2(17절, migration 039): `method_family`·`rule_set_revision`·`reference_id`·`severity` 열, `model_version_id` NULL 허용(규칙 구간). 열린 구간 부분 UNIQUE = `(키, method_family)` — ML 가족 1개 + 규칙마다 1개
 
 ## 9. 등급·위험도 [확정 11/30 — 구현 전]
 
@@ -293,7 +295,54 @@ Status: draft — 계약·DB(migration 035·036)·Detector 판정 작업 구현,
 - 로그(회차마다 한 줄, JSON): `{"event":"trend_round","status","reason","keys","ticks","decisions","lateRows","closedEpisodes","rowsRead","elapsedMs"}` — 키 수(tick당 최대), tick 수, 저장한 판정 수, `lateRows` 합, 읽은 행 수, 소요 ms
 - 시험: 단위 `worker/tests/test_trend_runner.py`(가짜 저장소)·`worker/tests/test_trend_bins.py`(공용 모듈과 같은 값), DB `worker/tests/integration_trend_decision.py`(migration 034·035 적용 DB)
 
+## 17. 창 변화 규칙(robust z) [v2 12/13 — 구현: migration 039·판정 작업·API]
+
+룰 세트 v4의 `trendRules[]`([rule-set.md](rule-set.md) v4 절) — 이상 징후 규칙(SR)의 창 규칙 종류. 시계열 ML과 같은 키·tick·칸·창 특성(`trend-features-v1` 6개)·evidence를 쓰고, 점수만 다르다.
+
+### 17.1 점수·판정
+
+- z = 시계열 학습과 같은 공용 계산(`trend_aggregation.window_values` → `transform`(log1p) → `normalize`(1.4826 × MAD, `MAD_FLOOR`, ±10 자름)). 키 기준값(중앙값·MAD)은 규칙의 `referenceId` 행(`ops_trend_rule_references.document.keyReference`)
+- 점수 = 최대 |z|(6개), 판정 `score ≥ threshold`(규칙 저장값), `direction = higher_is_anomaly`. 결과 코드 `SOFT_<규칙 id에서 'soft:' 뺀 대문자, '-'→'_'>`(예 `SOFT_TREND_ROBUST_Z_3F9A2C1D`)
+- 사유(3절)는 같다. 다만 `insufficient_history`의 `window` 세부는 쓰지 않는다 — 규칙의 이력 시작(17.3)이 첫 판정 tick을 정하고, 창이 그보다 앞서도 관측 행은 있으므로 그대로 점수를 낸다. `reference`(키 표에 없음·기준값 null)·`new_key`·`insufficient_traffic`(문서 `minTraffic`)은 같다
+- 기준값 문서가 형식·상수(공용 모듈 값)·SHA-256 검사를 통과하지 못하면 그 규칙의 대상 키를 `failed`·`failure_code = artifact_invalid`로 남긴다(4절과 같은 방식). 기준값 행이나 이력 시작 리비전을 읽지 못하면 그 규칙만 쓰기 없이 건너뛴다(회차 보고 `rules[].reason`)
+
+### 17.2 판정 행·구간 행(migration 039)
+
+| 열 | ML 행 | 규칙 행 |
+|---|---|---|
+| `method_id` | `ml:<key>` | 규칙 id(`^soft:…`) |
+| `method_family`(생성) | `'ml'` | 규칙 id |
+| `model_version_id`·`active_model_set_revision` | NOT NULL | NULL |
+| `rule_set_revision` | NULL | 그 회차가 고정한 룰 세트 리비전(NOT NULL) |
+| `reference_id` | NULL | 규칙의 기준값 행(NOT NULL) |
+| `code` | `ML_…` | `SOFT_…` |
+| `cause = frame_mismatch` | 가능 | 없음 |
+
+- CHECK `run_trend_decisions_kind_check`·`run_trend_episodes_kind_check`가 위 표를 강제한다. 구간 행의 `severity` = 규칙 위험도(구간을 열 때 값, ML 구간 NULL)
+- 유일 키 `(키, tick_at, method_family)`: 같은 키·tick에 ML 행 1개 + 규칙마다 1개. 열린 구간 부분 UNIQUE `(키, method_family)`
+- evidence(7절)에 키 **`rule`**이 더해진다(규칙 행만, 7개 키 그대로 + 1): `{kind: "robust_z", maxAbsZ, threshold, exceeded: [{feature, z}]}` — `exceeded` = |z| ≥ 판정선인 특성, |z| 내림차순(같으면 특성 순서). 점수를 내지 못한 행은 `rule: null`
+
+### 17.3 판정 작업(16절에 더함)
+
+- 회차 = ML 단계(지금과 같음, ML 가족만 다룸) → 규칙 단계. 규칙 단계는 고정한 룰 세트의 켜진 `trendRules`마다 따로 상태(창·커서)를 두고 같은 잠금·tick 단위 savepoint로 쓴다. ML 모델이 없어도 규칙 단계는 돈다
+- 이력 시작 = 규칙 `createdAtRevision` 리비전의 `saved_at`. 커서는 규칙 가족의 마지막 tick(없으면 이력 시작), 따라잡기 상한 60은 같다
+- 규칙이 꺼지거나 지워지거나 `referenceId`가 바뀌면 그 규칙(또는 옛 기준값)의 열린 구간을 닫는다(쓰기 없음 회차에서도). 창 규칙 판독 실패(`trend_rules_error`)면 그 회차 규칙 단계는 쓰기 없이 끝난다. 행 판정(PROCESS)은 창 규칙을 쓰지 않는다
+- 방법 수·`k`(detection-decision.md 6절)와 PROCESS 판정 결과·등급은 바뀌지 않는다(9절과 같음)
+
+### 17.4 읽기(API)
+
+- 구간 목록·상세: 항목에 `ruleSetRevision`·`referenceId`·`severity`, `methodName` = 그 구간을 연 리비전 스냅샷의 규칙 이름(ML = 카탈로그 이름). 상세 tick은 같은 방법 가족·같은 모델 버전·같은 기준값의 행만. tick에 `ruleSetRevision`·`referenceId`·`evidence.rule`
+- PROCESS 판정 연결(11절): `tick`·`episode`는 ML 가족 행만 그대로, 더해서 `rules[]` = 같은 키·tick의 규칙 행(규칙 id 순, `{methodName, tick, episode}`)
+- 알림 `trend`(12절): 규칙 구간도 같은 원천·같은 조건(위험도로 거르지 않음 — 시계열 알림은 `minRiskLevel`과 무관). SSE도 같다
+- 운영 상태 시계열 집계(12.1절)는 모델 버전으로 거르므로 규칙 행을 세지 않는다
+
+### 17.5 권한(039)
+
+- `ops_trend_rule_references`: Trainer SELECT·INSERT, Detector·API SELECT. 두 판정 표 권한은 035 그대로
+
 ## 이력
+
+- 2026-12-13(v2): 17절 신설 — 창 변화 규칙(robust z, 룰 세트 v4) 판정·저장(migration 039 생성 열 `method_family`·종류별 CHECK·유일 키 교체)·evidence `rule`·판정 작업 규칙 단계·API 읽기(`rules[]`)·알림. 6절·8.1절에 v2 한 줄
 
 - 2026-11-30(후속 정리): migration 036 판정 시각 색인 `(model_version_id, decided_at)`(6절·12.1절), 16절 리비전 문장에 커서 스냅샷 단서와 14절 한계 한 줄, 칸·키 항목 자체가 없을 때도 빼기 경고 로그
 - 2026-11-30(재검토 권고 반영): 같은 저장 시각 리비전은 낮은 번호부터 읽고 없는 기여 빼기는 경고만, 창 밖 칸만 가리키는 지연 행은 받을 때 버림, 메모리 추정에 창 변수 일시 몫, 14절 겹침 다시 읽기 문장(방금 닫힌 칸에 들 행은 읽은 뒤 커밋되면 빠짐)

@@ -1,5 +1,5 @@
 Created: 2026-11-02T18:00:00+09:00
-Updated: 2026-11-30T17:24:23+09:00
+Updated: 2026-12-13T21:00:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: draft
 
@@ -12,6 +12,7 @@ Status: draft
 - 3차 정정(Issue #106, 11/03): detection-decision.md(#92) 16절 후속 권고 반영 — 11/03 사용자 확정(U1·U2·U3)으로 식별자 절·호환 매핑·`hardRules[]` 예시·Q-R7 상태 표기 갱신, `softRules[].field`의 null 서술을 카탈로그 `sourceMissingPolicy = not_applicable`인 경우로 한정. 의미 변경 없음
 - 4차 정정(Issue #116, 11/04 — Detector·WebUI·DB 세 세션 합의용): 하드룰 내장 목록 **4개**(`hard:process-status`는 `process-status-hr-v2`로 교체 — 상태 코드 F·P·Z·H·N, END_TIME 없는 N은 이상 아님; `hard:success-with-error`·`hard:count-conservation` 추가, Detector 11/04); `hard:process-status`만 **위험도(`severity`) 편집 가능**; 하드룰 정규 항목에 `severity`를 넣는 **`contentHashVersion: 2`** 도입(v1은 r0 등 기존 행 전용으로 유지, 직렬화 규칙은 동일, hash 동일성은 같은 버전끼리만); **스냅샷에 없는 내장 규칙 = 꺼짐**(되돌리기 채움값도 꺼짐, 이전 "기본값 켬" 서술 정정); 저장소 `content_hash_version` 열과 시스템 행 r1(4개 켬·내장 기본 severity, v2 — DB 016); v2 시험 기준값 3개 추가(v1 기준값 유지). 새 하드룰 2개의 값은 Detector 정본(detection-decision.md #112 4.3)에서 옮김
 - 5차 초안(11/13, Detector 세션 — API 세션 확인 전): **룰 세트 v3 절** 추가 — `relationRules`·`protocolRules`·소프트룰 `scope` 저장 형식, `contentHashVersion: 3` 정규 객체·정렬·제외, 저장 검증·422 코드·경고, id 발급, 내장 하드룰 4개 → 6개(`hard:transaction-failed`·`hard:unregistered-interface`), 버전 전환(DB 020 → Detector v3 → API v3), v3 시험 기준값 3개. 판정 의미 정본은 [relation-rules.md](relation-rules.md)·[protocol-rules.md](protocol-rules.md). 이 절이 확정되기 전까지 다른 절의 "4개"·v2 서술은 현행(API v2) 그대로
+- 6차 개정(12/13, 사용자 결정 "robust z는 룰처럼, SR 자리의 선택지"): **룰 세트 v4 절** 추가 — 이상 징후 규칙의 창 규칙 종류 `trendRules[]`(창 변화 규칙 robust z), `contentHashVersion: 4` = v3 + `trendRules`, 저장 검증·변경 종류, 기준 학습 작업 `trend_rule_reference`·기준값 표(DB 039), v4 시험 기준값. 판정 의미 정본은 [trend-decision.md](trend-decision.md) v2. 기본/보조 탐지 구분은 두지 않는다
 - 제외(Detector 소유, detection-decision.md(#92, #112 정정)): 하드룰 내장 목록(id·조건·내장 위험도 — 단 `hard:process-status`의 코드별 위험도 **저장값**은 이 문서 저장 절), 소프트룰 실행 의미론(평가 시점·결측 처리), 종합 판정 `detectionPolicy` v2 `k:{hard,soft,ml}`의 의미(저장 위치는 운영 설정 전역 값 — [model-version.md](model-version.md) 운영 설정 절), 이상/이상 징후 등급, evidence v4(판정마다 기록하는 룰 리비전 필드명). 소프트룰 등록 필드 목록은 [method-catalog.md](method-catalog.md) `softRuleFields[]`
 - 표기: **[확정]** 사용자 확정(11/02) 또는 코드 사실 / **[제안]** 이 초안이 정한 값(결정 질문은 문서 끝)
 
@@ -372,9 +373,60 @@ Status: draft
 - (h) 이스케이프 순서 함정(시험 전용) — 경로를 `[["A:"], ["A%3A"]]` 순서로 줌. 올바른 순서(`%` → `%25` 다음 `:` → `%3A`)면 pathKey가 `A%3A`·`A%253A`로 갈려 `[["A%3A"], ["A:"]]`. 순서를 거꾸로 하면(`:` 먼저) 두 pathKey가 모두 `A%253A`로 같아져 정렬 결과가 입력 순서에 따라 달라지고 이 기준값과 어긋난다(Node로 확인). 직렬화 문자열 `{"hardRules":[],"protocolRules":[{"enabled":true,"id":"hard:proto-0000000b","interfaceId":"IF_D","paths":[["A%3A"],["A:"]],"severity":"warning"}],"relationRules":[],"softRules":[]}` → SHA-256 `73045b14ab8d6c81d814e164283f5432a54f7a9d997ec0c636b6d6f6de4ab895`
 - v1·v2 기준값은 위 v2 절 그대로(바뀌지 않음)
 
+## 룰 세트 v4 — 창 변화 규칙(robust z) (12/13, `contentHashVersion: 4`)
+
+이상 징후 규칙(SR)의 **창 규칙 종류**. 행 규칙(`softRules[]`, PROCESS 행 값 비교)과 달리 키(원천·어댑터 유형·PROCESS_ID) × 1분 tick의 W분 창 특성 6개로 판정한다. 그래서 행 판정(detection-decision.md)은 이 배열을 쓰지 않고(방법 수·k에도 세지 않음), **시계열 판정 작업**(trend-decision.md v2)이 같은 두 표에 판정·구간을 쓴다. HR·SR·ML 병렬 구조에서 SR 자리의 선택지이고 기본/보조 탐지 구분은 없다.
+
+### v4.1 저장 형식 (`snapshot.trendRules[]`, `GET /api/rule-set` 응답과 같은 형식)
+
+| 키 | 값 |
+|---|---|
+| `id` | `soft:trend_robust_z-<hex 8>` — 카탈로그 소프트룰 `instanceIdPattern`(`^soft:[a-z][a-z0-9_]{1,53}-[0-9a-f]{8}$`) 안. 서버 발급, 불변 |
+| `kind` | `robust_z`(지금 유일 값, 카탈로그 `trendRule.kind`) |
+| `name` | 화면 이름(앞뒤 공백 제거, 1~120자). 소프트룰 이름과 함께 유일. hash 밖 |
+| `threshold` | 최대 \|z\| 판정선, number, 0 < 값 ≤ 10(z를 ±10에서 자르므로 10 초과는 울리지 않음) |
+| `severity` | `info`·`warning`·`critical` |
+| `enabled` | boolean |
+| `referenceId` | 기준 학습 결과 행 `ops_trend_rule_references.id`(uuid). 키별 기준값(중앙값·MAD)·창 길이 W·원천을 정한다 |
+| `createdAtRevision`·`updatedAtRevision` | 소프트룰과 같은 감사 값(hash 밖). `createdAtRevision`의 저장 시각이 규칙의 판정 이력 시작이다 |
+
+- 최대 4개(카탈로그 `trendRule.maxRules`). `GET /api/rule-set` 응답만 항목마다 `lookbackMinutes`(기준값 행의 W, 표시 값 — 스냅샷·hash에 없음)를 더 싣는다. `counts`에 `trendRuleEnabled`·`trendRuleTotal`
+- v1~v3 행은 `trendRules` 키가 없다 = 창 규칙 없음(읽기·저장 계획 모두)
+
+### v4.2 정규 객체·hash
+
+- v4 정규 객체 = v3 정규 객체 + **`trendRules`(항상, 빈 배열 포함)**. 항목 = `{id, kind, threshold(고정소수 문자열 — 소프트룰과 같은 직렬화), severity, enabled, referenceId}`, `id` 코드 포인트 순. `name`·감사 값·`lookbackMinutes`는 빠진다
+- 직렬화·SHA-256은 v2·v3와 같다. hash 동일성은 같은 버전끼리만
+
+### v4.3 저장 — `PUT /api/rule-set` v4 추가 규칙
+
+- 본문 `trendRules`는 **선택**: 생략 = 지금 창 규칙 그대로(v4 전 화면의 저장이 창 규칙을 지우지 않음). 되돌리기에서 생략하면 그 리비전 스냅샷 값(v1~v3 = 없음)
+- 항목 = `{id(기존) | null + clientRef(새), kind, name, threshold, severity, enabled, referenceId}`. 그 밖의 키는 400 `invalid_rule_set_request`
+- 422 코드(검사 순서대로): `trend_rule_unknown:<id>`(없는 id) · `trend_rule_duplicate:<id>` · `trend_rule_client_ref_duplicate` · `trend_rule_kind_unknown:<ref>` · `trend_rule_threshold_invalid:<ref>` · `trend_rule_severity_invalid:<ref>` · `trend_rule_reference_unknown:<ref>`(기준값 행 없음·uuid 아님) · `trend_rule_name_invalid` · `trend_rule_name_duplicate`(소프트룰 이름 포함) · `trend_rule_limit_exceeded`(5개 이상). `<ref>` = id 또는 clientRef
+- 변경 종류 `trend_rule_added`·`trend_rule_removed`·`trend_rule_updated`(diff 키 `name`·`threshold`·`severity`·`referenceId`)·`trend_rule_enabled`·`trend_rule_disabled`, 요약 키 같은 이름 camelCase(`trendRuleAdded` …). 기준값을 바꾸는 것(`referenceId`)은 같은 규칙의 수정이다
+- `detection_methods_empty`는 창 규칙을 세지 않는다(행 판정 방법이 아님). `rule_set_unchanged`는 v4 hash + 소프트룰·창 규칙 이름 비교
+
+### v4.4 기준 학습 — `POST /api/rule-set/trend-references/jobs`(관리자)
+
+- 본문 `{snapshotId, lookbackMinutes?(15·30·60, 기본 30), alertBudgetPerDay?(1~48 정수, 기본 6)}`. 스냅샷은 `ready`·`process-v1`만(409 `snapshot_not_ready`). 멱등 `Idempotency-Key`(규칙 후보 작업과 같음). 응답 201(새 작업)·200(같은 키) = `{id, status, kind, inputSpec}`. DB 039 전이면 503 `trend_reference_job_unavailable`
+- Trainer 작업 `trend_rule_reference`(training 큐, [trainer-service.md](trainer-service.md)): 스냅샷 멤버 전부를 시계열 학습과 같은 원천 시각 70/15/15로 나누고, 학습 몫 앞 80%로 키별 기준값, 학습 몫 뒤 20%(튜닝)로 판정선 추천, 검증+시험 몫으로 같은 판정선의 하루 경보 묶음을 잰다. 결과 1행 = `ops_trend_rule_references`(불변). 작업 결과 요약 = `{kind, referenceId, sourceId, snapshotId, lookbackMinutes, recommendation, counts}`. 튜닝 tick 500 미만 → 종료 실패 `insufficient_trend_rule_ticks`(요약 = 건수)
+- 판정선 추천 정책 **`trend-rule-alert-budget-v1`**, 매개변수 이름 **`alertBudgetPerDay`**(시계열 IF의 `train-alert-budget-v1`과 같은 이름·같은 뜻 — 하루 경보 묶음 예산. 정책은 창 규칙 전용으로 따로 둔다): 점수(최대 \|z\|) 높은 값부터 같은 값끼리 묶어 내려가며, 경보 묶음 수(같은 키에서 틈 ≤ 10분이면 한 묶음)가 `alertBudgetPerDay × 튜닝 일수`를 넘거나 경보 tick 비율이 1%를 넘는 첫 값 바로 앞에서 멈춘다. 첫 값부터 넘으면 **추천값 없음**(`threshold: null`, 10 위 판정선을 저장하지 않음). 추천에는 p95·p99 점수와 각 값의 하루 경보 묶음(튜닝 / 검증)을 함께 싣는다
+- `GET /api/rule-set/trend-references/:id`(관리자): `{id, sourceId, snapshotId, jobId, lookbackMinutes, createdAt, recommendation}`(키 표는 내지 않음). 없음 404 `trend_reference_not_found`
+- 제한(지금): 제외 구간(알려진 장애 시간 빼기)은 받지 않는다. 튜닝 구간에 실제 실패 창이 섞이면 판정선이 높아질 수 있다
+
+### v4.5 버전 전환
+
+- 배포 순서: DB 039 → Detector·Trainer v4(같은 배포) → API v4(+ 같은 세션 WebUI). `CONTENT_HASH_VERSION = 4`이면 **모든 저장이 v4**(v3.7과 같은 방식, 내용이 같아도 첫 저장 hash가 바뀐다)
+- v1~v3 행은 그대로 읽는다. Detector는 v1~v3 행에 `trendRules` 키가 있으면 `trend_rules_require_v4`로 실패시킨다(행 판정 경로). 창 규칙 항목 판독 실패(`invalid_trend_rule:<id>`, `invalid_rule_set_snapshot:trendRules`)는 **행 판정을 멈추지 않고** 그 회차의 창 규칙 판정만 쓰기 없이 건너뛴다
+- 되돌림: 첫 v4 행 전에만 API v3 코드·DB CHECK `(1,2,3)`로 되돌릴 수 있다. 그 뒤는 앞으로만 고친다
+
+### v4.6 구현 시험 기준값 — v4
+
+- (v4-a) 시험 입력: 하드룰 `hard:unregistered-interface` 켬·`warning` 하나, 소프트·관계·프로토콜 빈 배열, 창 규칙 2개 — `soft:trend_robust_z-0000000b`(꺼짐·`critical`·5.22)과 `soft:trend_robust_z-0000000a`(켬·`warning`·3.71), 둘 다 `referenceId` `44444444-4444-4444-4444-444444444444`(저장 순서가 정렬 순서와 반대, 이름·감사 값은 hash 밖). 직렬화 문자열 `{"hardRules":[{"enabled":true,"id":"hard:unregistered-interface","severity":"warning"}],"protocolRules":[],"relationRules":[],"softRules":[],"trendRules":[{"enabled":true,"id":"soft:trend_robust_z-0000000a","kind":"robust_z","referenceId":"44444444-4444-4444-4444-444444444444","severity":"warning","threshold":"3.71"},{"enabled":false,"id":"soft:trend_robust_z-0000000b","kind":"robust_z","referenceId":"44444444-4444-4444-4444-444444444444","severity":"critical","threshold":"5.22"}]}` → SHA-256 `9c5d76b767fbaa7a274ff5599bec3465095e7b47b822d9e38efbbcdea181b4f7`. Python(`worker/tests/test_rule_set_v4.py`)·Node(`backend/tests/rule-set-v4.test.mjs`)가 같은 문자열·같은 값을 확인하고, Node 시험은 저장 경로가 만든 스냅샷을 Detector 함수로 다시 계산해 대조한다(배포 안전 장치)
+
 ## 저장소 요구사항(PostgreSQL 세션 구현, 이름은 가칭)
 
-- `ops_rule_set_revisions`(가칭): `revision bigint PK, content_hash text, content_hash_version smallint(1 또는 2 — DB 016: 기존 행 1, 이후 저장 2), snapshot jsonb(hardRules·softRules 전체, `GET /api/rule-set` 응답과 같은 형식 — `threshold`는 number), changes jsonb, summary jsonb, note text|null, restored_from_revision bigint|null, saved_by_actor_id text, saved_at timestamptz`. **append-only + UPDATE/DELETE 금지 트리거**(003/004의 `erd_v03_immutable`·`prevent_pipeline_immutable_mutation` 방식). r0 행은 마이그레이션이 시스템 기본값으로 삽입(하드룰 2개 켬, v1 hash — 이후 불변). **DB 016(#116)**: `content_hash_version` 열 추가(기존 행 = 1) + 시스템 행 **r1** 삽입 — 하드룰 **4개 전부 켬·내장 기본 severity**(`hard:process-status`는 F=critical·P·Z=warning·H·N=info), 소프트룰은 r0와 같이 없음, `content_hash_version = 2`, hash는 리비전 형식 절 v2 규칙으로 DB가 계산해 기준값 (a) `de6a2ad8d0dc…`와 일치해야 함, `restored_from_revision = null`; `saved_by_actor_id`·`note`·`changes`·`summary` 값은 DB 세션 결정. 처리는 DB 세션 결정(016: 최대 리비전이 0일 때만 r1 삽입, 아니면 명시적 실패). 016 이후 저장은 모두 `content_hash_version = 2`. **DB 020**: CHECK를 `(1,2,3)`으로 넓힘(DEFAULT 2 유지, 기존 행 불변) — API v3 배포 뒤 저장은 3(룰 세트 v3 절 v3.7)
+- `ops_rule_set_revisions`(가칭): `revision bigint PK, content_hash text, content_hash_version smallint(1 또는 2 — DB 016: 기존 행 1, 이후 저장 2), snapshot jsonb(hardRules·softRules 전체, `GET /api/rule-set` 응답과 같은 형식 — `threshold`는 number), changes jsonb, summary jsonb, note text|null, restored_from_revision bigint|null, saved_by_actor_id text, saved_at timestamptz`. **append-only + UPDATE/DELETE 금지 트리거**(003/004의 `erd_v03_immutable`·`prevent_pipeline_immutable_mutation` 방식). r0 행은 마이그레이션이 시스템 기본값으로 삽입(하드룰 2개 켬, v1 hash — 이후 불변). **DB 016(#116)**: `content_hash_version` 열 추가(기존 행 = 1) + 시스템 행 **r1** 삽입 — 하드룰 **4개 전부 켬·내장 기본 severity**(`hard:process-status`는 F=critical·P·Z=warning·H·N=info), 소프트룰은 r0와 같이 없음, `content_hash_version = 2`, hash는 리비전 형식 절 v2 규칙으로 DB가 계산해 기준값 (a) `de6a2ad8d0dc…`와 일치해야 함, `restored_from_revision = null`; `saved_by_actor_id`·`note`·`changes`·`summary` 값은 DB 세션 결정. 처리는 DB 세션 결정(016: 최대 리비전이 0일 때만 r1 삽입, 아니면 명시적 실패). 016 이후 저장은 모두 `content_hash_version = 2`. **DB 020**: CHECK를 `(1,2,3)`으로 넓힘(DEFAULT 2 유지, 기존 행 불변) — API v3 배포 뒤 저장은 3(룰 세트 v3 절 v3.7). **DB 039**: CHECK `(1,2,3,4)`(v4 절 v4.5), 창 규칙 기준값 표 `ops_trend_rule_references`(불변)
 - 현재 상태 = 최대 `revision` 행. 저장은 `SELECT … FOR UPDATE`(또는 advisory lock)로 현재 리비전을 잠근 뒤 `expectedRevision` 비교 → INSERT revision+1 → 같은 트랜잭션에서 Detector 통지(방식은 Detector/DB: `ops_system_state.revision`과 별개 카운터, 또는 NOTIFY) — 운영 룰이 "바뀌었다"는 사실과 새 리비전 행이 한 트랜잭션에서 확정
 - 잠금 키: `pg_advisory_xact_lock(81739, 0)`(룰 세트·활성 집합·정책 저장 공통, #109)
 - 소프트룰 id 생성은 서버(API) 책임, 유일성은 스냅샷 안에서만 검사하면 충분(삭제된 id 재사용 금지는 hex 난수로 사실상 보장)

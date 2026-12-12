@@ -147,6 +147,11 @@ GRANT SELECT,INSERT,UPDATE,DELETE ON ops_user_trend_notification_reads TO powerc
 -- the scan cursor is replaced in place, alert targets/deliveries are written by the API runner and pruned by it (DELETE).
 -- The runner reads the 022 per-account risk floor (ops_user_notification_settings SELECT is granted above). No other role reads them.
 GRANT SELECT,INSERT,UPDATE,DELETE ON ops_push_subscriptions,ops_push_alert_cursor,ops_push_alerts,ops_push_alert_incidents,ops_push_deliveries TO powercode_api;
+-- 039: trend rules (contracts/rule-set.md v4, contracts/trend-decision.md v2). Trainer appends window-rule references
+-- (job trend_rule_reference, immutable rows); Detector reads them to score rules and writes rule rows into the 035 trend tables
+-- (grants above cover the new columns); the API reads references for the rule editor and checks referenceId on save.
+GRANT SELECT,INSERT ON ops_trend_rule_references TO powercode_trainer;
+GRANT SELECT ON ops_trend_rule_references TO powercode_detector,powercode_api;
 -- #78-Q10 defense in depth: no session temp tables through PUBLIC in the database this script runs in
 -- (runtime code uses none). The database owner, superusers and explicit TEMP grantees keep TEMP.
 DO $$ BEGIN

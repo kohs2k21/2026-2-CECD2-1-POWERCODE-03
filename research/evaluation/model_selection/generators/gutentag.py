@@ -43,6 +43,16 @@ How the kinds are put on our per-minute series (GutenTAG's base oscillation = th
 - `feature_mismatch_variance` (row frame): log elapsed of later rows of multi-row transactions in a 10-minute interval
   = key log median + GutenTAG variance noise (variance = k x key sigma, base variance = key sigma, amplitude 1): the
   row's own noise is replaced by a wider one (realized in `injection.realize_variance`)
+- `feature_mismatch_variance_frontier` (row frame, 4-b reference probe): the same call with variance = 0.95 / 1.0 /
+  1.05 x key sigma (`VARIANCE_FRONTIER_K`), the narrow settings where the row relation check (FM) and the usual-range
+  check (GR) meet on this data; recorded, never claimed
+- `feature_mismatch_platform_low` (row frame, 4-b attempt 4): the same later rows in a 10-minute interval take the
+  GutenTAG platform value = the key's TRAINING S-row elapsed quantile q (0.075 / 0.05 / 0.02 for hard / medium /
+  easy, `PLATFORM_LOW_Q`): a constant short elapsed inside the usual range whatever the row's place in its
+  transaction (realized in `injection.realize_platform_elapsed`). How q was picked (protocol cell `pointChoice`): a
+  tuning-day simulation was looked at first and showed the low-side pass; the training segment was then used to
+  re-check and set hard and easy; medium was picked after seeing the results. Reference cell: its blocking checks
+  pass but its fit to the definition is not shown (protocol `definitionFitUnconfirmed`)
 """
 from __future__ import annotations
 
@@ -148,7 +158,23 @@ TYPES = {
     # 4-a: completions only, to a low quantile of the key's training completions (arrivals unchanged)
     "completion_shortfall_platform": {"kind": "platform", "channel": "completions", "frame": "window", "length": 10},
     "feature_mismatch_variance": {"kind": "variance", "channel": "elapsed", "frame": "row", "length": 10},
+    "feature_mismatch_variance_frontier": {"kind": "variance", "channel": "elapsed", "frame": "row", "length": 10},
+    "feature_mismatch_platform_low": {"kind": "platform", "channel": "elapsed", "frame": "row", "length": 10},
 }
+# 4-b attempt 4: platform value = this quantile of the key's training S-row elapsed. Found on a tuning-day simulation
+# first, re-checked on the training segment (hard / easy set there), medium picked after the results (pointChoice)
+PLATFORM_LOW_Q = {"hard": 0.075, "medium": 0.05, "easy": 0.02}
+# 4-b frontier probe: GutenTAG variance as a multiple of the key sigma (a smaller value = closer to normal = hard)
+VARIANCE_FRONTIER_K = {"hard": 0.95, "medium": 1.0, "easy": 1.05}
+VARIANCE_TYPES = frozenset({"feature_mismatch_variance", "feature_mismatch_variance_frontier"})
+ROW_ELAPSED_TYPES = VARIANCE_TYPES | {"feature_mismatch_platform_low"}  # later rows of multi-row transactions
+
+
+def variance_steps(event_type: str, level: str) -> float:
+    """The GutenTAG `variance` parameter as a multiple of the key sigma for a variance cell's point."""
+    if event_type == "feature_mismatch_variance_frontier":
+        return VARIANCE_FRONTIER_K[level]
+    return difficulty.SIGMA_STEPS[level]
 # 4-a strength: the platform value is this quantile of the key's training completions per active minute (inside the
 # usual range by construction: GR checks training p1..p99)
 COMPLETION_QUANTILES = {"hard": 0.10, "medium": 0.05, "easy": 0.01}
@@ -188,6 +214,10 @@ def strength_rule(event_type: str, level: str, elapsed_mode: str = "sigma_or_mul
         return f"GutenTAG platform on completions = training p{COMPLETION_QUANTILES[level] * 100:g} of the key"
     if event_type == "feature_mismatch_variance":
         return f"GutenTAG variance, new noise sd = {difficulty.SIGMA_STEPS[level]:g} x key sigma (log elapsed)"
+    if event_type == "feature_mismatch_variance_frontier":
+        return f"GutenTAG variance, new noise sd = {VARIANCE_FRONTIER_K[level]:g} x key sigma (log elapsed)"
+    if event_type == "feature_mismatch_platform_low":
+        return f"GutenTAG platform on row elapsed = training p{PLATFORM_LOW_Q[level] * 100:g} of the key's S-row elapsed"
     raise ValueError(f"unknown_gutentag_type:{event_type}")
 
 

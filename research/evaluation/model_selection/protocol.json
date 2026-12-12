@@ -1,5 +1,5 @@
 {
-  "version": "model-selection-protocol-v11",
+  "version": "model-selection-protocol-v12",
   "note": "No customer values here. Data paths and split dates are passed on the command line (--process, --transaction, --splits).",
   "splitsFileExample": {
     "note": "Fictitious dates; the real file lives outside Git and is passed with --splits. Plans: main (default) and later (sensitivity); the old plan with whole-system zero-traffic tuning days is not used",
@@ -862,6 +862,56 @@
         "causeCard": "fm_row_variance",
         "publicSource": "timeeval-gutentag 1.5.0 AnomalyVariance",
         "note": "reference only (type-generator mapping second choice): never FM evidence; the row FM check and its columnAuc are recorded, not claimed"
+      },
+      {
+        "generator": "gutentag",
+        "type": "feature_mismatch_variance_frontier",
+        "userType": "feature_mismatch",
+        "subType": "4-b",
+        "frame": "row",
+        "role": "reference",
+        "attempt": 3,
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "parameters_only",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "parameters_only: GutenTAG variance noise with variance = 0.95 / 1.0 / 1.05 x key sigma of ln elapsed (base variance = key sigma, amplitude 1) put in place of the row's own noise around the key log median",
+          "placement": "structure_change: later rows of multi-row transactions of one key in a 10-minute interval; START kept, END = START + elapsed",
+          "possibleRow": "draws below 1 ms are discarded (constrained draw, counted for G2)"
+        },
+        "causeCard": "fm_row_variance",
+        "publicSource": "timeeval-gutentag 1.5.0 AnomalyVariance",
+        "note": "4-b probe, reference only: the variance settings were chosen on the tuning day where the row relation check (FM share rises with the spread) and the usual-range check (GR share falls with it) meet, so a pass here would be selected on the judged day; recorded to confirm on the real pipeline that the public spread generators cannot meet both, never claimed"
+      },
+      {
+        "generator": "gutentag",
+        "type": "feature_mismatch_platform_low",
+        "userType": "feature_mismatch",
+        "subType": "4-b",
+        "frame": "row",
+        "role": "reference",
+        "attempt": 4,
+        "points": [
+          "hard",
+          "medium",
+          "easy"
+        ],
+        "variant": "parameters_only",
+        "modification": "structure_change",
+        "modificationParts": {
+          "generation": "parameters_only: GutenTAG platform, value = the key's training S-row elapsed quantile 0.075 / 0.05 / 0.02 (whole ms)",
+          "placement": "structure_change: later rows of multi-row transactions of one key in a 10-minute interval; START kept, END = START + the platform value"
+        },
+        "pointChoice": "q set from a TRAINING-segment simulation before the tuning run of this cell (row relation share there 0.222 / 0.282 / 0.668 for q 0.075 / 0.05 / 0.02; every 30-event draw above the FM line; q 0.1 at the edge, 0.15 below). Facts recorded as they happened: a tuning-day simulation (q 0.01, 0.02, 0.05 among others) was looked at FIRST and is where the low-side pass was found; the training simulation did not include q 0.01, and leaving 0.01 out rests on the tuning simulation (GR 0.625 after whole-ms rounding); medium = 0.05 was picked after seeing the results, with no rule written beforehand",
+        "definitionFitUnconfirmed": true,
+        "definitionFitText": "blocking checks pass — fit to the definition not confirmed (separated by elapsed alone, GR by construction, the result column unchanged)",
+        "causeCard": "fm_row_platform_low",
+        "publicSource": "timeeval-gutentag 1.5.0 AnomalyPlatform",
+        "note": "4-b attempt 4, reference (coordinator decision 2026-12-12: not counted, fit to the definition not shown): elapsed set to a constant short value inside the key's usual range whatever the row's place in its transaction. Its blocking checks pass on the tuning day, but (1) only END of S rows moves, the result column stays; (2) elapsed alone separates it (single-value AUC 0.94-0.99) while the offset does not (0.50); (3) the recorded pair (log_elapsed, predecessor_gap) is below the FM line at hard and medium; (4) the rank-correlation condition and GR 1.0 hold by construction; so in substance it is a 10-minute elapsed drop (1-b turned over). The definition names a mismatch with the RESULT, which the row FM pair does not contain (true of the earlier 4-b cells as well)"
       }
     ],
     "causeCards": {
@@ -1100,6 +1150,15 @@
         "direction": "both: wider spread around the key median",
         "duration": "10 minutes",
         "size": "noise sd = 2 / 3 / 5 x key sigma (ln elapsed)",
+        "causeFit": "weak"
+      },
+      "fm_row_platform_low": {
+        "userType": "feature_mismatch",
+        "fault": "external API timeout (source report 3.3 cause column), read as the call cut short: the step returns early (fast) whatever its usual time at that point of the transaction; our reading",
+        "value": "elapsed of later rows of multi-row transactions (10-minute interval of one key)",
+        "direction": "down: a constant short elapsed inside the usual range",
+        "duration": "10 minutes",
+        "size": "the key's training S-row elapsed p7.5 / p5 / p2",
         "causeFit": "weak"
       }
     },

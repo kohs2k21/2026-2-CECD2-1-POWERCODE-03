@@ -61,7 +61,8 @@ DESIGN_TYPES = {**LOCAL_SCENARIOS, "feature_mismatch_elapsed": "feature_mismatch
                 "feature_mismatch_window_elapsed": "feature_mismatch_window",
                 "sudden_spike_count_elapsed_mean": "sudden_spike_count_elapsed",
                 "elapsed_spike_amplitude": "sudden_spike_count_elapsed",
-                "feature_mismatch_variance": "feature_mismatch"}
+                "feature_mismatch_variance": "feature_mismatch", "feature_mismatch_variance_frontier": "feature_mismatch",
+                "feature_mismatch_platform_low": "feature_mismatch"}
 ROLES = ("main", "aux", "fallback", "cross", "reference", "candidate")  # protocol injection.roles
 CONCLUSION_ROLES = frozenset({"main", "aux"})
 # roles whose validity status is decided by the blocking checks (a candidate: checked like a main cell, never a
@@ -1323,7 +1324,7 @@ def _ready_for(cell: Cell, ready: pd.DataFrame, rows: pd.DataFrame, base: datase
     entry = cell_entry(cell, protocol) or {}
     # the GutenTAG variance reference cell changes the same row set as the FM main cell (later rows of multi-row
     # transactions): placed only on keys that have such rows, like the offset spaces
-    if entry.get("space") not in OFFSET_SPACES and cell.type != "feature_mismatch_variance":
+    if entry.get("space") not in OFFSET_SPACES and cell.type not in gutentag.ROW_ELAPSED_TYPES:
         return ready
     keep = (rows["status"] == "S").to_numpy() & offset_eligible(rows, base.time_values(segment))
     keys = set(zip(rows.loc[keep, "adapter"], rows.loc[keep, "process"]))
@@ -1468,6 +1469,8 @@ def _realize(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.Dat
             return realize_gutentag_elapsed(context, cell, plan, rows)
         if cell.type in gutentag.WINDOW_TYPES:
             return realize_gutentag_window(context, cell, plan, rows)
+        if cell.type == "feature_mismatch_platform_low":
+            return realize_platform_elapsed(context, cell, plan, rows)
         return realize_variance(context, cell, plan, rows)
     raise ValueError(f"unknown_generator:{cell.generator}")
 
@@ -1590,12 +1593,12 @@ def realize_variance(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows
     """GutenTAG variance on rows (`gutentag.variance_log_values`): every S row of the event key that STARTS in the
     10-minute interval and is a later row of a multi-row transaction (`offset_eligible`, the FM row set) keeps its START
     and takes elapsed = exp(key log median + noise), noise ~ the upstream variance noise with variance = k x key sigma
-    (k = sigma steps of the point). END = START + elapsed. A draw below 1 ms after rounding is discarded and the next one
+    (k = `gutentag.variance_steps` of the point: sigma steps, or the frontier probe settings). END = START + elapsed. A draw below 1 ms after rounding is discarded and the next one
     used (constrained draw, counted like ADBench discards: G2 discard share)."""
     base, segment = context.base, context.segment
     times = base.time_values(segment)
     scales = offset_log_scales(base, segment)
-    steps = difficulty.SIGMA_STEPS[cell.level]
+    steps = gutentag.variance_steps(cell.type, cell.level)
     subset = _key_rows(rows, zip(plan["adapter"], plan["process"])).copy()
     eligible = ((subset["status"] == "S").to_numpy() & subset["elapsed_ms"].notna().to_numpy()
                 & (subset["elapsed_ms"] >= 0).to_numpy() & offset_eligible(subset, times))
@@ -1648,6 +1651,63 @@ def realize_variance(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows
     used = counts["vectorsUsed"]
     log = {**counts, "vectorsConsumedAllDraws": used, "vectorsDiscardedAllDraws": counts["vectorsDiscarded"],
            "discardShare": counts["vectorsDiscarded"] / used if used else 0.0, "droppedEvents": dropped,
+           "rowsPlaced": int(sum(r["rows"] for r in records))}
+    return Realization(pd.DataFrame(records), subset, rows.iloc[0:0], log=log)
+
+
+def training_elapsed_quantile(base: dataset.Base, adapter: str, process: str, q: float) -> float | None:
+    """The key's TRAINING S-row elapsed quantile q (the same rows and quantile rule as the GR row range,
+    `validity._key_ranges`); None below MIN_VALUES_FOR_KEY rows."""
+    if "trainElapsedSorted" not in base._cache:
+        train = base.segment_rows("train")
+        keep = (train["status"] == "S").to_numpy() & train["elapsed_ms"].notna().to_numpy()
+        table = pd.DataFrame({"adapter": train.loc[keep, "adapter"].to_numpy(), "process": train.loc[keep, "process"].to_numpy(),
+                              "v": train.loc[keep, "elapsed_ms"].to_numpy(dtype="float64")})
+        base._cache["trainElapsedSorted"] = {k: np.sort(g["v"].to_numpy()) for k, g in table.groupby(["adapter", "process"])}
+    values = base._cache["trainElapsedSorted"].get((adapter, process))
+    if values is None or len(values) < difficulty.MIN_VALUES_FOR_KEY:
+        return None
+    return float(np.quantile(values, q))
+
+
+def realize_platform_elapsed(context: BuildContext, cell: Cell, plan: pd.DataFrame, rows: pd.DataFrame) -> Realization:
+    """GutenTAG platform on rows (4-b attempt 4): every S row of the event key that STARTS in the 10-minute interval
+    and is a later row of a multi-row transaction (`offset_eligible`, the FM row set, as `realize_variance`) keeps its
+    START and takes elapsed = the platform value = the key's training S-row elapsed quantile q of the point
+    (`gutentag.PLATFORM_LOW_Q`), whole milliseconds (at least MIN_ELAPSED_MS). END = START + elapsed."""
+    base, segment = context.base, context.segment
+    times = base.time_values(segment)
+    q = gutentag.PLATFORM_LOW_Q[cell.level]
+    subset = _key_rows(rows, zip(plan["adapter"], plan["process"])).copy()
+    eligible = ((subset["status"] == "S").to_numpy() & subset["elapsed_ms"].notna().to_numpy()
+                & (subset["elapsed_ms"] >= 0).to_numpy() & offset_eligible(subset, times))
+    records, dropped = [], {}
+    for item in plan.itertuples(index=False):
+        end = int(item.start_bin) + FEATURE_MISMATCH_LENGTH - 1
+        mask = (eligible & (subset["adapter"] == item.adapter).to_numpy() & (subset["process"] == item.process).to_numpy()
+                & (subset["start_bin"] >= item.start_bin).to_numpy() & (subset["start_bin"] <= end).to_numpy()
+                & subset["event_id"].isna().to_numpy())
+        index = subset.index[mask]
+        if not len(index):
+            dropped[item.event_id] = "no_row_in_interval"
+            continue
+        level = training_elapsed_quantile(base, item.adapter, item.process, q)
+        if level is None:
+            dropped[item.event_id] = "no_key_reference"
+            continue
+        value = max(float(np.round(level)), float(MIN_ELAPSED_MS))
+        values = gutentag.platform(len(index), value)  # upstream AnomalyPlatform.generate: the constant
+        subset.loc[index, "endTime"] = subset.loc[index, "startTime"] + pd.to_timedelta(values, unit="ms")
+        realize._refresh_bins(subset, index)
+        realize._mark(subset, index, item.event_id, "endTime")
+        records.append({"event_id": item.event_id, "adapter": item.adapter, "process": item.process,
+                        "start_bin": int(item.start_bin), "end_bin": end, "rows": int(len(index)),
+                        "target_quantile": q, "reference_basis": "key_training", "upstream_parameter": value,
+                        "strength_rule": gutentag.strength_rule(cell.type, cell.level)})
+    subset["injected"] = subset["event_id"].notna()
+    log = {"vectorsUsed": int(sum(r["rows"] for r in records)), "vectorsDiscarded": 0,
+           **{reason: 0 for reason in DISCARD_REASONS}, "vectorsConsumedAllDraws": int(sum(r["rows"] for r in records)),
+           "vectorsDiscardedAllDraws": 0, "discardShare": 0.0, "droppedEvents": dropped,
            "rowsPlaced": int(sum(r["rows"] for r in records))}
     return Realization(pd.DataFrame(records), subset, rows.iloc[0:0], log=log)
 

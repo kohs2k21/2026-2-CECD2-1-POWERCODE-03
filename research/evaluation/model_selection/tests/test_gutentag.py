@@ -741,7 +741,7 @@ def test_definitional_cells_count_only_with_the_abrupt_check():
     protocol = _paths.load_protocol()
     entry = next(c for c in protocol["injection"]["cells"] if c["type"] == "sharp_drop_platform")
     assert entry["shapeCheckByConstruction"] and entry["byConstructionCounted"] == "AB"
-    assert "AB" in protocol["validity"]["blocking"] and protocol["version"].endswith("v11")
+    assert "AB" in protocol["validity"]["blocking"] and int(protocol["version"].rsplit("-v", 1)[1]) >= 11
     cell = {"generator": "gutentag", "type": "sharp_drop_platform", "status": "pass", "role": "candidate",
             "modification": "structure_change", "pointKind": "judge",
             "checks": {"G7": {"applies": True, "pass": True}, "AB": {"pass": True}}}
@@ -752,3 +752,139 @@ def test_definitional_cells_count_only_with_the_abrupt_check():
     old = {**cell, "checks": {"G7": {"applies": True, "pass": True}}}
     out = validity.subtype_summary({"gutentag/sharp_drop_platform/hard": old}, protocol)["2-b"]
     assert out["verdict"] == validity.NOT_MADE and out["passingWithoutShapeCheck"] == ["gutentag/sharp_drop_platform"]
+
+
+def test_variance_frontier_probe_is_reference_with_its_own_settings():
+    """4-b probe: GutenTAG variance at 0.95 / 1.0 / 1.05 x key sigma (hard -> easy), reference role (never claimed),
+    placed like the variance reference cell and checked with the row FM check."""
+    protocol = _paths.load_protocol()
+    entries = {(e["generator"], e["type"]): e for e in protocol["injection"]["cells"]}
+    entry = entries[("gutentag", "feature_mismatch_variance_frontier")]
+    assert entry["role"] == "reference" and entry["subType"] == "4-b" and entry["frame"] == "row"
+    assert [gutentag.variance_steps("feature_mismatch_variance_frontier", p) for p in entry["points"]] == [0.95, 1.0, 1.05]
+    assert gutentag.variance_steps("feature_mismatch_variance", "hard") == 2.0  # the first variance cell is unchanged
+    assert "feature_mismatch_variance_frontier" in gutentag.VARIANCE_TYPES
+    # the same upstream noise: sd = k x sigma around the key log median
+    values = gutentag.variance_log_values(np.random.default_rng(3), 20000, 5.0, 0.4, 0.95)
+    assert abs(values.mean() - 5.0) < 0.01 and abs(values.std() - 0.95 * 0.4) < 0.01
+    assert validity.DIRECTIONS["feature_mismatch_variance_frontier"] == "both"
+
+
+def test_platform_low_uses_training_quantiles_and_records_how_q_was_picked():
+    """4-b attempt 4: GutenTAG platform on row elapsed = the key's TRAINING S-row elapsed quantile (inside the GR
+    range p1..p99 by choice of q). How q was picked is recorded as it happened (pointChoice): tuning-day simulation
+    first, training segment to re-check, medium after the results."""
+    protocol = _paths.load_protocol()
+    entries = {(e["generator"], e["type"]): e for e in protocol["injection"]["cells"]}
+    entry = entries[("gutentag", "feature_mismatch_platform_low")]
+    # reference since the coordinator decision 2026-12-12 (fit to the definition not shown); the point choice records
+    # that the tuning-day simulation was looked at first
+    assert entry["role"] == "reference" and entry["subType"] == "4-b" and "TRAINING" in entry["pointChoice"]
+    assert "FIRST" in entry["pointChoice"] and "after seeing the results" in entry["pointChoice"]
+    assert gutentag.PLATFORM_LOW_Q == {"hard": 0.075, "medium": 0.05, "easy": 0.02}
+    assert "feature_mismatch_platform_low" in gutentag.ROW_ELAPSED_TYPES
+    assert validity.DIRECTIONS["feature_mismatch_platform_low"] == "down"
+
+    class FakeBase:
+        _cache: dict = {}
+
+        def segment_rows(self, segment):
+            assert segment == "train"
+            values = np.arange(1, 101, dtype="float64")
+            return pd.DataFrame({"adapter": ["a"] * 100 + ["b"] * 10, "process": ["p"] * 110,
+                                 "status": ["S"] * 99 + ["F"] + ["S"] * 10,
+                                 "elapsed_ms": np.concatenate([values, np.ones(10)])})
+
+    fake = FakeBase()
+    # S rows only (the F row 100 ms is left out, as in the GR range)
+    assert injection.training_elapsed_quantile(fake, "a", "p", 0.05) == pytest.approx(np.quantile(np.arange(1, 100), 0.05))
+    assert injection.training_elapsed_quantile(fake, "b", "p", 0.05) is None  # fewer than MIN_VALUES_FOR_KEY rows
+    assert list(gutentag.platform(3, 7.0)) == [7.0, 7.0, 7.0]
+
+
+def test_realize_platform_elapsed_changes_only_target_rows_keeps_start():
+    """`realize_platform_elapsed`: only S rows that are later rows of a multi-row transaction, of the event key, starting
+    in the 10-minute interval get elapsed = round(training quantile) (END moves, START stays); the rest is untouched."""
+    from pathlib import Path
+
+    from research.evaluation.model_selection import windows
+
+    start = pd.Timestamp("2025-12-28 10:00:00")
+    times = [start + pd.Timedelta(seconds=5), start + pd.Timedelta(minutes=1, seconds=3),
+             start + pd.Timedelta(minutes=2), start + pd.Timedelta(minutes=12), start + pd.Timedelta(minutes=3)]
+    rows = pd.DataFrame({"uid": range(5), "adapter": ["a", "a", "a", "a", "b"], "process": ["p"] * 5,
+                         "status": ["S", "S", "F", "S", "S"], "startTime": times,
+                         "endTime": [t + pd.Timedelta(milliseconds=400) for t in times],
+                         "elapsed_ms": [400.0] * 5, "event_id": pd.Series([None] * 5, dtype="object"),
+                         "changed": [""] * 5})
+    rows["start_bin"] = windows.epoch_minutes(rows["startTime"])
+    rows["end_bin"] = windows.epoch_minutes(rows["endTime"])
+    timing = pd.DataFrame({"tx_rows": [2, 2, 2, 2, 2], "tx_offset": [0.0, 50.0, 50.0, 50.0, 50.0]}, index=rows.index)
+    train = pd.DataFrame({"adapter": ["a"] * 99, "process": ["p"] * 99, "status": ["S"] * 99,
+                          "elapsed_ms": np.arange(1, 100, dtype="float64")})
+
+    class FakeBase:
+        def __init__(self):
+            self._cache = {}
+
+        def time_values(self, segment):
+            return timing
+
+        def segment_rows(self, segment):
+            return train
+
+    context = injection.BuildContext(base=FakeBase(), protocol={}, out=Path("."), gen_python=None, seed=11, segment="tune")
+    plan = pd.DataFrame({"event_id": ["e1"], "adapter": ["a"], "process": ["p"], "start_bin": [int(rows["start_bin"][0])]})
+    cell = injection.Cell("gutentag", "feature_mismatch_platform_low", "hard")
+    out = injection.realize_platform_elapsed(context, cell, plan, rows)
+    got = out.rows.set_index("uid")
+    value = round(float(np.quantile(np.arange(1, 100), gutentag.PLATFORM_LOW_Q["hard"])))
+    assert got.loc[1, "event_id"] == "e1" and got.loc[1, "elapsed_ms"] == value
+    assert got.loc[1, "startTime"] == times[1] and got.loc[1, "endTime"] == times[1] + pd.Timedelta(milliseconds=value)
+    for uid in (0, 2, 3):  # first row of its transaction / failed row / outside the interval
+        assert pd.isna(got.loc[uid, "event_id"]) and got.loc[uid, "endTime"] == times[uid] + pd.Timedelta(milliseconds=400)
+    assert 4 not in got.index  # another key: not in the event key's rows
+    assert out.events["upstream_parameter"].tolist() == [value] and out.log["rowsPlaced"] == 1
+
+
+def test_fit_unconfirmed_reference_cell_keeps_subtype_not_made():
+    """4-b platform-low (coordinator decision 2026-12-12): reference role, its blocking checks pass but the fit to the
+    definition is not shown -> listed in passingFitUnconfirmed, never counted; the sub-type stays not_made with the
+    'user decision waits' words."""
+    protocol = _paths.load_protocol()
+    entry = {(e["generator"], e["type"]): e for e in protocol["injection"]["cells"]}[("gutentag", "feature_mismatch_platform_low")]
+    assert entry["role"] == "reference" and entry["definitionFitUnconfirmed"] is True
+    passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
+    cells = {f"gutentag/feature_mismatch_platform_low/{p}": {
+        "generator": "gutentag", "type": "feature_mismatch_platform_low", "role": "reference", "status": "reference_cell",
+        "statusIfUsed": "pass", "modification": "structure_change", "pointKind": "judge", "checks": passing}
+        for p in ("hard", "medium", "easy")}
+    cells["adbench/adbench_dependency/single/Bx/log_space"] = {
+        "generator": "adbench", "type": "adbench_dependency", "input": "Bx", "role": "main", "status": "validity_failed",
+        "modification": "structure_change", "pointKind": "judge", "checks": {"FM": {"pass": False}}}
+    out = validity.subtype_summary(cells, protocol)["4-b"]
+    assert out["verdict"] == validity.NOT_MADE and out["words"] == validity.FIT_UNCONFIRMED_WORDS
+    assert out["passingPublic"] == [] and list(out["passingFitUnconfirmed"]) == ["gutentag/feature_mismatch_platform_low"]
+    assert "not confirmed" in out["passingFitUnconfirmed"]["gutentag/feature_mismatch_platform_low"]
+
+
+def test_role_comes_from_the_protocol_not_the_result_file():
+    """A result file written while platform-low was a candidate (role 'candidate', status 'pass') must not make 4-b a
+    public-generator pass: the protocol role is used (definitionFitUnconfirmed -> reference) and the mismatch warned."""
+    protocol = _paths.load_protocol()
+    passing = {"FM": {"applies": True, "pass": True}, "GR": {"applies": True, "pass": True}}
+    cells = {f"gutentag/feature_mismatch_platform_low/{p}": {
+        "generator": "gutentag", "type": "feature_mismatch_platform_low", "role": "candidate", "status": "pass",
+        "modification": "structure_change", "pointKind": "judge", "checks": passing} for p in ("hard", "medium", "easy")}
+    with pytest.warns(validity.SubtypeRoleWarning):
+        out = validity.subtype_summary(cells, protocol)["4-b"]
+    assert out["verdict"] == validity.NOT_MADE and out["passingPublic"] == []
+    assert out["words"] == validity.FIT_UNCONFIRMED_WORDS
+    assert out["roleChanged"] == {"gutentag/feature_mismatch_platform_low": ["candidate", "reference"]}
+    # even with the field removed from a protocol copy, the file role is not trusted over the protocol role
+    copy = json.loads(json.dumps(protocol))
+    for e in copy["injection"]["cells"]:
+        if e["type"] == "feature_mismatch_platform_low":
+            e.pop("definitionFitUnconfirmed")
+    with pytest.warns(validity.SubtypeRoleWarning):
+        assert validity.subtype_summary(cells, copy)["4-b"]["passingPublic"] == []

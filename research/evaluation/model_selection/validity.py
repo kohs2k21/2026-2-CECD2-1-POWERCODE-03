@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -38,6 +39,7 @@ DIRECTIONS = {"sudden_spike_count": "up", "sudden_spike_count_elapsed": "up", "z
               "time_burst": "up", "input_stop": "down", "gradual_degradation": "up",
               "spike_amplitude": "up", "zero_drop_platform": "down", "sharp_drop_platform": "down",
               "drift_mean_creep": "up", "feature_mismatch_window_elapsed": "up", "feature_mismatch_variance": "both",
+              "feature_mismatch_variance_frontier": "both", "feature_mismatch_platform_low": "down",
               "throughput_decline_creep": "down", "throughput_decline_amplitude": "down",
               "completion_shortfall_platform": "down", "sudden_spike_count_elapsed_mean": "up",
               "elapsed_spike_amplitude": "up"}
@@ -1418,7 +1420,10 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
                 checks["FM"] = check_fm(item, base, normal, rules["FM"], segment)
             elif item.cell.type in FM_WINDOW_TYPES and "window" in rules["FM"]:
                 checks["FM"] = check_fm_window(item, normal, rules["FM"], segment)
-            elif item.cell.type == "feature_mismatch_variance":  # reference cell: the row check recorded, not claimed
+            elif item.cell.type in ("feature_mismatch_variance", "feature_mismatch_variance_frontier",
+                                    "feature_mismatch_platform_low"):
+                # the row check on the GutenTAG row cells (all reference cells: recorded, not claimed; the 4-b platform
+                # cell passes it but its fit to the definition is not shown, protocol definitionFitUnconfirmed)
                 checks["FM"] = check_fm(item, base, normal, rules["FM"], segment)
             if (item.entry or {}).get("subType") in RANGE_SUBTYPES and "GR" in rules:
                 checks["GR"] = check_range(item, base, rules["GR"], segment)
@@ -1489,6 +1494,13 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
 PUBLIC_PASS, CUSTOM_PASS, NOT_MADE = "public_generator_pass", "custom_only_pass", "not_made"
 BY_CONSTRUCTION_WORDS = "크기 맞춤으로 통과 — G7은 구성상 1, 실현 확인만 함"
 BY_DEFINITION_WORDS = "공개 생성기로 통과 — 정의상 모양, 실현 확인 + 급변 확인"
+# a sub-type not made while one of its reference cells passes every blocking check but its fit to the definition is
+# not shown (protocol cell definitionFitUnconfirmed): the verdict stays not_made, the words say a user decision waits
+FIT_UNCONFIRMED_WORDS = "만들지 못함(정의 적합 미확인 칸 있음, 사용자 판단 대기)"
+
+
+class SubtypeRoleWarning(UserWarning):
+    """A result file records a cell role that differs from the current protocol (the protocol role is used)."""
 SUBTYPE_WORDS = {PUBLIC_PASS: "공개 생성기로 통과", CUSTOM_PASS: "직접 구현으로만 통과", NOT_MADE: "만들지 못함",
                  "not_run": "이번 실행에 칸 없음"}
 
@@ -1531,6 +1543,8 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     judged point (reference-role cells never count: listed in passingReferenceOnly); a cell that passes without that check (row cells have no G7; a file from before GR) is listed in
     passingWithoutShapeCheck and does not count. Reference strength points (x1_2, x1_5, a Hard point below 2x) are not
     judged.
+    A cell's role is the CURRENT protocol's (a protocol cell with definitionFitUnconfirmed is always a reference cell);
+    a result file that records another role is warned about (SubtypeRoleWarning) and listed in roleChanged.
     Categories (userType) list their sub-types' answers. Report only: never changes a cell's status."""
     lookup = {(e["generator"], e["type"]): e.get("subType") for e in protocol["injection"]["cells"]}
     frame_of = {(e["generator"], e["type"]): e.get("frame") for e in protocol["injection"]["cells"]}
@@ -1541,16 +1555,35 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     definition = {(e["generator"], e["type"]) for e in protocol["injection"]["cells"]
                   if e.get("shapeCheckByConstruction") and e.get("byConstructionCounted")}
     attempt_of = {(e["generator"], e["type"]): int(e.get("attempt", 1)) for e in protocol["injection"]["cells"]}
+    # reference cells whose blocking checks pass but whose fit to the definition is not shown: listed, never counted
+    fit_text = {(e["generator"], e["type"]): e.get("definitionFitText", "") for e in protocol["injection"]["cells"]
+                if e.get("definitionFitUnconfirmed")}
+    # the role comes from the CURRENT protocol, not from the result file (a file written when the cell had another
+    # role must not count it); a cell marked definitionFitUnconfirmed is a reference cell whatever is written anywhere
+    def protocol_role(cell: Mapping) -> str | None:
+        # the catalog entry the cell was built from (generator, type, input, variant: `injection.cell_entry`), so the
+        # native-size reference cell of a type is not read as its main cell
+        entry = injection.cell_entry(injection.Cell(cell.get("generator"), cell.get("type"), cell.get("level") or "",
+                                                    cell.get("input"), cell.get("variant") or "original"), protocol)
+        if entry is None:
+            return cell.get("role")
+        return "reference" if entry.get("definitionFitUnconfirmed") else entry.get("role")
     groups: dict[tuple, list] = {}
     attempts_seen: dict[str, int] = {}
+    role_changed: dict[str, list] = {}
     for cell_id, cell in cells.items():
         key = (cell.get("generator"), cell.get("type"))
         cell = {**cell, "subType": cell.get("subType") or lookup.get(key), "frame": cell.get("frame") or frame_of.get(key),
-                "byConstruction": key in construction, "byDefinition": key in definition}
+                "byConstruction": key in construction, "byDefinition": key in definition, "fitText": fit_text.get(key)}
         if not cell.get("subType") or cell.get("pointKind") == "reference":
             continue
         name = subtype_cell_name(cell_id)
-        groups.setdefault((cell["subType"], name, cell.get("modification"), cell.get("role")), []).append(cell)
+        role = protocol_role(cell)
+        if cell.get("role") is not None and cell.get("role") != role and name not in role_changed:
+            role_changed[name] = [cell.get("role"), role]
+            warnings.warn(f"{name}: role {cell.get('role')!r} in the result file, {role!r} in the protocol (protocol used)",
+                          SubtypeRoleWarning, stacklevel=2)
+        groups.setdefault((cell["subType"], name, cell.get("modification"), role), []).append(cell)
         attempts_seen[name] = attempt_of.get((cell.get("generator"), cell.get("type")), 1)
     out = {}
     for sub, spec in protocol["validity"]["subTypes"]["types"].items():
@@ -1574,6 +1607,11 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
         words = SUBTYPE_WORDS[verdict]
         if verdict == PUBLIC_PASS and public and all(n in defined for n in public):
             words = BY_DEFINITION_WORDS  # every public pass is a shape-by-definition cell (counted with AB)
+        unconfirmed = {n: items[0]["fitText"] for n, (m, r, items) in everything.items()
+                       if r == "reference" and items and items[0].get("fitText") is not None
+                       and all(_cell_passes(c) and _shape_checked(c) for c in items)}
+        if verdict == NOT_MADE and unconfirmed:
+            words = FIT_UNCONFIRMED_WORDS
         out[sub] = {"category": spec["category"], "name": spec["name"], "verdict": verdict, "words": words,
                     "passingPublic": public, "passingCustom": custom, "passingWithoutShapeCheck": unchecked,
                     "passingReferenceOnly": reference_ok,
@@ -1582,6 +1620,10 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
                     "passingByConstruction": by_construction, "byConstructionWords": BY_CONSTRUCTION_WORDS,
                     # shape by definition, counted (AB passed too): listed with BY_DEFINITION_WORDS
                     "passingByDefinition": defined,
+                    # reference cells passing every blocking check, fit to the definition not shown (never counted)
+                    "passingFitUnconfirmed": {n: unconfirmed[n] for n in sorted(unconfirmed)},
+                    # cells whose result-file role differs from the protocol role ([file, protocol]; protocol used)
+                    "roleChanged": {n: r for n, r in sorted(role_changed.items()) if n in everything},
                     "notPassing": sorted([n for n in mine if n not in passing and n not in unchecked]
                                          + [n for n, (m, r, items) in everything.items() if r != "reference"
                                             and items and items[0].get("byConstruction") and n not in by_construction]),

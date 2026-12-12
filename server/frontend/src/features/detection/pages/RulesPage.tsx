@@ -13,14 +13,14 @@ import { stampText } from "@/features/operations/format";
 import { HttpError } from "@/services/api/client";
 import { useDraftStore } from "@/stores/draftStore";
 import { RuleBanner, type Banner } from "../rules/RuleBanner";
-import { ConfirmDialog, RuleAddDialog, RuleSaveDialog, type PendingSave } from "../rules/RuleDialogs";
+import { ConfirmDialog, RuleAddDialog, RuleSaveDialog, type NewTrendRule, type PendingSave } from "../rules/RuleDialogs";
 import { HardRulesCard, RelationRulesCard, RuleHistoryCard, SoftRulesCard } from "../rules/RuleTables";
 import {
-  HARD_TERM, PROTOCOL_ITEM_TERM, PROTOCOL_TERM, RELATION_TERM, SOFT_TERM, draftChangeCount, draftFromState, draftIssues, errorCode, restoreRequest, saveRequest, softCondition,
-  type DraftSoftRule, type RuleDraft,
+  HARD_TERM, PROTOCOL_ITEM_TERM, PROTOCOL_TERM, RELATION_TERM, SOFT_TERM, TREND_TERM, draftChangeCount, draftFromState, draftIssues, errorCode, restoreRequest, saveRequest,
+  softCondition, trendConditionText, trendOf, type DraftSoftRule, type DraftTrendRule, type RuleDraft,
 } from "../rules/ruleDraft";
 import { previewRuleSet, readRuleSetRevision, saveRuleSet, type RuleSetRequest, type RuleSetState, type Severity } from "../rules/ruleSetApi";
-import { useRuleSet, useSoftRuleFields } from "../rules/useRuleSet";
+import { useRuleSet, useSoftRuleFields, useTrendRuleCatalog } from "../rules/useRuleSet";
 import { RESPONSE_CODE_TERM, failedRule, summaryText } from "../rules/responsecodes/responseCodeLabels";
 import { RECOMMEND_DESCRIPTION } from "../rules/candidates/candidateLabels";
 import { RecommendLink, recommendSections, useRecommendationCounts } from "../rules/candidates/recommendations";
@@ -37,6 +37,7 @@ const RuleStatus = ({ state }: { state: RuleSetState }) => (
         켜진 규칙 · {HARD_TERM} {state.counts.hardEnabled}/{state.counts.hardTotal} · {SOFT_TERM} {state.counts.softEnabled}/{state.counts.softTotal}
         {state.counts.relationTotal !== undefined && <> · {RELATION_TERM} {state.counts.relationEnabled}/{state.counts.relationTotal}</>}
         {state.counts.protocolTotal !== undefined && <> · {PROTOCOL_ITEM_TERM} {state.counts.protocolEnabled}/{state.counts.protocolTotal}</>}
+        {Boolean(state.counts.trendRuleTotal) && <> · {TREND_TERM} {state.counts.trendRuleEnabled}/{state.counts.trendRuleTotal}</>}
       </span>
     </CardContent>
   </Card>
@@ -84,10 +85,13 @@ const RulesEditor = ({ state, reload, onSavedStale }: {
   const [pending, setPending] = useState<PendingSave | null>(null);
   const [adding, setAdding] = useState(false);
   const [deleting, setDeleting] = useState<DraftSoftRule | null>(null);
+  const [deletingTrend, setDeletingTrend] = useState<DraftTrendRule | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [busy, setBusy] = useState(false);
   const fields = useSoftRuleFields();
   const fieldList = fields.data ?? [];
+  const trendCatalog = useTrendRuleCatalog().data ?? null;
+  const trendRoom = trendCatalog !== null && trendOf(draft).length < trendCatalog.maxRules;
   const fieldName = (field: string) => fieldList.find((item) => item.fieldId === field)?.displayName ?? field;
   const changeCount = draftChangeCount(draft);
   const issues = draftIssues(draft, fieldName);
@@ -223,6 +227,12 @@ const RulesEditor = ({ state, reload, onSavedStale }: {
     setDraft((current) => ({ ...current, nextRef: current.nextRef + 1, soft: [...current.soft, { ...rule, key: `new-${current.nextRef}`, id: null, enabled: true, scope: null }] }));
     setAdding(false);
   };
+  const editTrend = (key: string, patch: Partial<DraftTrendRule>) =>
+    setDraft((current) => ({ ...current, trend: trendOf(current).map((rule) => (rule.key === key ? { ...rule, ...patch } : rule)) }));
+  const addTrend = (rule: NewTrendRule) => {
+    setDraft((current) => ({ ...current, nextRef: current.nextRef + 1, trend: [...trendOf(current), { ...rule, key: `new-${current.nextRef}`, id: null, enabled: true }] }));
+    setAdding(false);
+  };
 
   return (
     <>
@@ -251,7 +261,8 @@ const RulesEditor = ({ state, reload, onSavedStale }: {
         <SoftRulesCard
           draft={draft} fields={fieldList} fieldsError={fields.isError ? errorCode(fields.error) : null}
           recommend={<RecommendLink count={counts.anomaly} tab="anomaly" returnTo={back(detectionSections.rulesSoft)} />}
-          onEdit={editSoft} onAdd={() => setAdding(true)} onDelete={setDeleting}
+          canAdd={fieldList.length > 0 || trendRoom}
+          onEdit={editSoft} onAdd={() => setAdding(true)} onDelete={setDeleting} onEditTrend={editTrend} onDeleteTrend={setDeletingTrend}
         />
         <RelationRulesCard
           draft={draft}
@@ -293,7 +304,18 @@ const RulesEditor = ({ state, reload, onSavedStale }: {
       />
       <RuleHistoryCard key={state.revision} state={state} disabled={busy} onRevert={(revision) => void openRevert(revision)} />
       {pending && <RuleSaveDialog pending={pending} onCancel={() => setPending(null)} />}
-      {adding && <RuleAddDialog fields={fieldList} onAdd={addRule} onCancel={() => setAdding(false)} />}
+      {adding && <RuleAddDialog fields={fieldList} trendCatalog={trendRoom ? trendCatalog : null} onAdd={addRule} onAddTrend={addTrend} onCancel={() => setAdding(false)} />}
+      {deletingTrend && (
+        <ConfirmDialog
+          title={`${SOFT_TERM} 삭제`} destructive actionText="삭제"
+          message={`${deletingTrend.name} 규칙(${TREND_TERM} · ${trendConditionText(deletingTrend.threshold)})을 삭제합니다. 저장해야 운영에 반영됩니다.`}
+          onCancel={() => setDeletingTrend(null)}
+          onConfirm={() => {
+            setDraft((current) => ({ ...current, trend: trendOf(current).filter((rule) => rule.key !== deletingTrend.key) }));
+            setDeletingTrend(null);
+          }}
+        />
+      )}
       {deleting && (
         <ConfirmDialog
           title={`${SOFT_TERM} 삭제`} destructive actionText="삭제"

@@ -789,3 +789,39 @@ console.log("rules page ok");
   assert.deepEqual([restore.relationRules.length, restore.protocolRules[0].paths, restore.hardRules[3].severity], [1, [{ channels: ["CH_A", "CH_B"] }], "critical"]);
 }
 console.log("rules page v3 ok");
+
+// 12) 창 변화 규칙(rule-set.md v4): 이상 징후 규칙 표의 행(대상·창 길이·조건), 머리글 건수, 초안 편집·입력 확인·저장 본문·되돌리기, 변경 기록 문구.
+{
+  const trendRule = { id: "soft:trend_robust_z-0000000a", kind: "robust_z", name: "창 변화", threshold: 3.71, severity: "warning", enabled: true,
+    referenceId: "44444444-4444-4444-4444-444444444444", lookbackMinutes: 30, createdAtRevision: 13, updatedAtRevision: 13 };
+  const trendCatalog = { displayName: "창 변화 규칙(robust z)", kind: "robust_z", maxRules: 4, lookbackMinutes: [15, 30, 60], defaultLookbackMinutes: 30,
+    parameterSchema: { properties: { alertBudgetPerDay: { type: "integer", minimum: 1, maximum: 48, default: 6 }, lookbackMinutes: { enum: [15, 30, 60], default: 30 } } } };
+  const v4 = state(13, { contentHashVersion: 4, trendRules: [trendRule], counts: { hardEnabled: 2, hardTotal: 2, softEnabled: 1, softTotal: 1, trendRuleEnabled: 1, trendRuleTotal: 1 } });
+  routes = baseRoutes({ "GET /api/rule-set": () => json(v4), "GET /api/jobs/capabilities": () => json({ methodCatalog: { ...capabilities.methodCatalog, trendRule: trendCatalog } }) });
+  const app = await mount();
+  await wait(() => app.shown().includes("현재 운영 버전 13"), "v4 header");
+  const row = () => app.renderer.root.find((node) => node.type === "tr" && node.props["data-trend-rule"] === trendRule.id);
+  assert.ok(text(row().children).includes("창 변화 규칙(robust z)창 특성 6개 · 30분최대 |z| ≥"), "target, window and condition");
+  assert.ok(app.shown().includes("창 변화 규칙(robust z) 1/1"), "header count");
+  for (const forbidden of ["리비전", "r13"]) assert.ok(!app.shown().includes(forbidden), `${forbidden} is not on the screen`);
+  await act(async () => app.renderer.root.findAll((node) => node.type === "input" && node.props["aria-label"] === "창 변화 임계값")[0].props.onChange({ target: { value: "4.5" } }));
+  await wait(() => app.shown().includes("변경 1건"), "threshold edit is one change");
+  await app.cleanup();
+
+  const base = draft.draftFromState(v4);
+  assert.deepEqual(draft.saveRequest(base, false).trendRules, [{ id: trendRule.id, kind: "robust_z", name: "창 변화", threshold: 3.71, severity: "warning", enabled: true, referenceId: trendRule.referenceId }]);
+  assert.equal(draft.saveRequest(draft.draftFromState(state()), false).trendRules, undefined, "a v3 server state sends no trendRules key");
+  const added = { ...base, nextRef: 2, trend: [...draft.trendOf(base), { key: "new-1", id: null, name: "새 창 규칙", threshold: "5.22", severity: "critical", enabled: true, referenceId: trendRule.referenceId, lookbackMinutes: 30 }] };
+  assert.equal(draft.draftChangeCount(added), 1);
+  assert.deepEqual(draft.saveRequest(added, false).trendRules[1], { id: null, clientRef: "new-1", kind: "robust_z", name: "새 창 규칙", threshold: 5.22, severity: "critical", enabled: true, referenceId: trendRule.referenceId });
+  const bad = { ...base, trend: [{ ...draft.trendOf(base)[0], name: " ", threshold: "10.5" }] };
+  assert.deepEqual(draft.draftIssues(bad, (id) => id), ["창 변화 규칙(robust z) 규칙: 이름을 입력해 주세요", "창 변화 규칙(robust z): 임계값을 0보다 크고 10 이하인 숫자로 입력해 주세요"]);
+  assert.equal(draft.trendThresholdValid("10"), true);
+  assert.equal(draft.trendThresholdValid("0"), false);
+  assert.equal(draft.draftChangeCount({ ...base, trend: [] }), 1, "removal is one change");
+  const restore = draft.restoreRequest({ ...historyItem(9), snapshot: { hardRules: hardRules(), softRules: [] } }, v4, false);
+  assert.deepEqual(restore.trendRules, [], "restoring a v1~v3 snapshot removes the window rules");
+  const line = draft.changeLine({ type: "trend_rule_updated", id: trendRule.id, name: "창 변화", diff: { threshold: [3.71, 4.5], referenceId: ["a", "b"] } });
+  assert.ok(line.startsWith("창 변화 규칙(robust z) 수정 · 창 변화") && line.includes("기준값"), line);
+}
+console.log("rules page v4 ok");

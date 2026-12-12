@@ -218,4 +218,11 @@ const decisionsBody = { observedAt: "x", counts: {}, total: 0, page: 1, pageSize
   assert.equal(trendMethodBadge(stat({ runs: 0, succeeded: 0, notReady: 0 }), 3_600_000, now).label, "점검 필요", "no runs after the wait = same as rows");
 }
 
+// 창 변화 규칙 구간(trend-decision.md 17절): 종류 · 규칙 이름 · 위험도. 시계열 ML 구간은 지금 문구 그대로.
+{
+  const { trendModelText } = await import("../src/features/trend/TrendEpisodeDetailView.tsx");
+  assert.equal(trendModelText({ methodId: "soft:trend_robust_z-0000000a", methodName: "창 변화", severity: "critical" }), "창 변화 규칙(robust z) · 창 변화 · 위험");
+  assert.equal(trendModelText({ methodId: "soft:trend_robust_z-0000000a", methodName: null, severity: null }), "창 변화 규칙(robust z) · soft:trend_robust_z-0000000a");
+  assert.ok(trendModelText({ methodId: "ml:trend-iforest", methodName: "Isolation Forest", severity: null }).endsWith(" · Isolation Forest"));
+}
 console.log("trend analysis QA passed: sidebar, list, detail, decision link card, trend notifications, trend status badge");

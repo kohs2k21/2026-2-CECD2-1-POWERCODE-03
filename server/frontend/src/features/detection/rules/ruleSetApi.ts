@@ -60,6 +60,22 @@ export type SoftRule = {
   /** v3 응답은 항상 키가 있다(전역 = null). */
   scope?: SoftRuleScope;
 };
+/** 창 변화 규칙(robust z, rule-set.md v4): 이상 징후 규칙의 창 규칙 종류. 판정은 시계열 판정 작업이 한다. */
+export type TrendRule = {
+  id: string;
+  kind: "robust_z";
+  name: string;
+  /** 최대 |z| 판정선(0 < 값 ≤ 10). */
+  threshold: number;
+  severity: Severity;
+  enabled: boolean;
+  /** 기준 학습 결과(ops_trend_rule_references) id. */
+  referenceId: string;
+  createdAtRevision: number;
+  updatedAtRevision: number;
+  /** 조회 응답 표시 값(기준값 행의 창 길이, 분). 이력 스냅샷에는 없다. */
+  lookbackMinutes?: number | null;
+};
 export type RuleSetState = {
   revision: number;
   contentHash: string;
@@ -70,17 +86,21 @@ export type RuleSetState = {
   counts: {
     hardEnabled: number; hardTotal: number; softEnabled: number; softTotal: number;
     relationEnabled?: number; relationTotal?: number; protocolEnabled?: number; protocolTotal?: number;
+    trendRuleEnabled?: number; trendRuleTotal?: number;
   };
   hardRules: HardRule[];
   softRules: SoftRule[];
   /** v1·v2 행은 서버가 빈 배열로 읽는다. */
   relationRules: RelationRule[];
   protocolRules: ProtocolRule[];
+  /** v4 응답만 키가 있다(v1~v3 행은 빈 배열). */
+  trendRules?: TrendRule[];
 };
 export type RuleSetChangeType =
   | "hard_enabled" | "hard_disabled" | "hard_updated" | "soft_added" | "soft_updated" | "soft_removed" | "soft_enabled" | "soft_disabled"
   | "relation_added" | "relation_removed" | "relation_updated" | "relation_enabled" | "relation_disabled"
-  | "protocol_added" | "protocol_removed" | "protocol_updated" | "protocol_enabled" | "protocol_disabled";
+  | "protocol_added" | "protocol_removed" | "protocol_updated" | "protocol_enabled" | "protocol_disabled"
+  | "trend_rule_added" | "trend_rule_removed" | "trend_rule_updated" | "trend_rule_enabled" | "trend_rule_disabled";
 export type RuleSetChange = {
   type: RuleSetChangeType;
   id: string | null;
@@ -133,6 +153,16 @@ export type ProtocolRuleRequest = {
   enabled: boolean;
   source?: unknown;
 };
+export type TrendRuleRequest = {
+  id: string | null;
+  clientRef?: string;
+  kind: "robust_z";
+  name: string;
+  threshold: number;
+  severity: Severity;
+  enabled: boolean;
+  referenceId: string;
+};
 export type RuleSetRequest = {
   expectedRevision: number;
   confirmHardRuleDisable: boolean;
@@ -142,6 +172,8 @@ export type RuleSetRequest = {
   softRules: SoftRuleRequest[];
   relationRules: RelationRuleRequest[];
   protocolRules: ProtocolRuleRequest[];
+  /** 생략 = 지금 창 변화 규칙 그대로(rule-set.md v4). */
+  trendRules?: TrendRuleRequest[];
 };
 export type RuleSetPreview =
   | { valid: true; changes: RuleSetChange[]; hardDisabledAfterSave: string[]; warnings?: RuleSetWarning[] }
@@ -160,7 +192,10 @@ export type HistoryItem = {
 export type HistoryPage = { items: HistoryItem[]; pagination: { limit: number; hasMore: boolean; nextCursor: string | null } };
 /** 이력 스냅샷은 저장 당시 그대로(v1·v2 행은 관계·프로토콜 배열·scope가 없다). */
 export type HistoryDetail = HistoryItem & {
-  snapshot: { hardRules: { id: string; enabled: boolean; severity?: unknown }[]; softRules: SoftRule[]; relationRules?: RelationRule[]; protocolRules?: ProtocolRule[] };
+  snapshot: {
+    hardRules: { id: string; enabled: boolean; severity?: unknown }[]; softRules: SoftRule[]; relationRules?: RelationRule[]; protocolRules?: ProtocolRule[];
+    trendRules?: TrendRule[];
+  };
 };
 export type SoftRuleField = {
   fieldId: string;
@@ -265,3 +300,29 @@ export type ProtocolDrafts =
   };
 export const readProtocolDrafts = (interfaceId: string | null, signal?: AbortSignal) =>
   httpClient.get<ProtocolDrafts>("/api/rule-set/protocol-drafts", { params: interfaceId === null ? {} : { interfaceId }, signal });
+
+/** 창 변화 규칙 카탈로그 블록(method-catalog `trendRule`). 없으면 null(창 규칙을 만들 수 없음 — 서버가 지원하지 않음). */
+export type TrendRuleCatalog = {
+  displayName: string;
+  maxRules: number;
+  thresholdRange: { exclusiveMinimum: number; maximum: number };
+  lookbackMinutes: number[];
+  defaultLookbackMinutes: number;
+  parameterSchema: { properties: { alertBudgetPerDay: { minimum: number; maximum: number; default: number } } };
+};
+export const readTrendRuleCatalog = async (signal?: AbortSignal): Promise<TrendRuleCatalog | null> => {
+  const capabilities = await httpClient.get<{ methodCatalog?: { trendRule?: TrendRuleCatalog } }>("/api/jobs/capabilities", { signal });
+  return capabilities.methodCatalog?.trendRule ?? null;
+};
+/** 기준 학습 결과의 판정선 추천(trend-rule-alert-budget-v1). 값은 서버 계산 그대로, 하루 묶음 수는 일수로 나눈 값. */
+export type TrendRecommendation = {
+  policy: string;
+  alertBudgetPerDay: number;
+  threshold: number | null;
+  tuning: { episodesPerDay: number | null };
+  heldOut: { episodesPerDay: number | null };
+  percentiles: { name: "p95" | "p99"; value: number | null; tuningEpisodesPerDay: number | null; heldOutEpisodesPerDay: number | null }[];
+};
+export type TrendReferenceJobRequest = { snapshotId: string; lookbackMinutes: number; alertBudgetPerDay: number };
+export const startTrendReference = (body: TrendReferenceJobRequest) =>
+  httpClient.post<{ id: string; status: string; kind: string }>("/api/rule-set/trend-references/jobs", body);

@@ -1,6 +1,6 @@
 import { useAccountQuery } from "@/lib/query";
 import { restoreRequest } from "./ruleDraft";
-import { previewRuleSet, readRuleSet, readRuleSetHistory, readRuleSetRevision, readSoftRuleFields, type RuleSetState } from "./ruleSetApi";
+import { previewRuleSet, readRuleSet, readRuleSetHistory, readRuleSetRevision, readSoftRuleFields, readTrendRuleCatalog, type RuleSetState } from "./ruleSetApi";
 
 export const useRuleSet = () => useAccountQuery({ name: "rule-set", read: readRuleSet, adminOnly: true, staleTime: 0 });
 /** 변경 기록 첫 쪽. 리비전이 바뀌면 다시 읽는다. */
@@ -19,3 +19,4 @@ export const useRestoreIsNoop = (revision: number, state: RuleSetState, enabled:
     },
   });
 export const useSoftRuleFields = () => useAccountQuery({ name: "soft-rule-fields", read: readSoftRuleFields, adminOnly: true });
+export const useTrendRuleCatalog = () => useAccountQuery({ name: "trend-rule-catalog", read: readTrendRuleCatalog, adminOnly: true });

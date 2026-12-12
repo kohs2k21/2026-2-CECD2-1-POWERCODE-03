@@ -8,9 +8,12 @@ export type TrendKey = { sourceId: string; adapterType: string; processId: strin
 export type TrendEpisode = TrendKey & {
   id: string;
   methodId: string;
-  /** 알고리즘 표시 이름(방법 목록). 모르면 null. */
+  /** 알고리즘 표시 이름(방법 목록) 또는 창 변화 규칙 이름. 모르면 null. */
   methodName: string | null;
+  /** 시계열 ML 구간만 값이 있다(창 변화 규칙 구간은 ""). */
   modelVersionId: string;
+  /** 창 변화 규칙 구간의 위험도(rule-set.md v4). 시계열 ML 구간은 null. */
+  severity: "info" | "warning" | "critical" | null;
   lookbackMinutes: number;
   openedAt: string;
   firstTickAt: string;
@@ -87,7 +90,9 @@ const parseEpisode = (value: unknown): TrendEpisode | null => {
     || !(status === "open" || status === "closed") || !count(value.anomalousTicks) || !count(value.lookbackMinutes)) return null;
   return {
     id: id as string, sourceId: sourceId as string, adapterType: adapterType as string, processId: processId as string, methodId: methodId as string,
-    methodName: str(value.methodName), modelVersionId: str(modelVersionId) ?? "", lookbackMinutes: value.lookbackMinutes as number,
+    methodName: str(value.methodName), modelVersionId: str(modelVersionId) ?? "",
+    severity: value.severity === "info" || value.severity === "warning" || value.severity === "critical" ? value.severity : null,
+    lookbackMinutes: value.lookbackMinutes as number,
     openedAt: openedAt as string, firstTickAt: firstTickAt as string, lastAnomalousTickAt: str(lastAnomalousTickAt) ?? (firstTickAt as string),
     status, closedAt: str(value.closedAt), anomalousTicks: value.anomalousTicks as number,
     notReadyMinutes: count(value.notReadyMinutes) ? value.notReadyMinutes : 0, maxScore: num(value.maxScore),

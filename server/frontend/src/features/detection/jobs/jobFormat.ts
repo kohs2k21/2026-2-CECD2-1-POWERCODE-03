@@ -11,7 +11,7 @@ import type { JobListItem, JobResultLinks, JobStatus } from "./jobsApi";
 export const JOB_KINDS = urlOptions.jobsKind.filter((kind) => kind !== "all");
 export const JOB_KIND_LABELS: Record<string, string> = {
   train: "학습", evaluate: "평가", evaluation_set: "평가 세트", compare: "비교 평가",
-  recommend_thresholds: "AI 규칙 추천", recommend_relations: "규칙 추천",
+  recommend_thresholds: "AI 규칙 추천", recommend_relations: "규칙 추천", trend_rule_reference: "기준 학습",
 };
 export const kindLabel = (kind: string) => JOB_KIND_LABELS[kind] ?? kind;
 /** AI 규칙 추천 작업의 결과·다시 하기 화면: 규칙 추천 › 이상 징후 탭(AI 규칙 추천이 있는 곳, rule-candidates-ui.md 8절). */

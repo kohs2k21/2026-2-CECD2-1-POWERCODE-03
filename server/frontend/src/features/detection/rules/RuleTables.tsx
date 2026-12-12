@@ -11,11 +11,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { DASH, stampText } from "@/features/operations/format";
 import { cn } from "@/lib/utils";
 import {
-  HARD_TERM, RELATION_TERM, SOFT_TERM, codeLabel, defaultLevel, errorCode, historySummary, nameChanged, operatorLabels, operators, relationKindLabels, relationPathText,
-  severities, severityBadge, severityChanged, severityGroups, severityLabels, thresholdChanged,
-  type DraftSoftRule, type RuleDraft,
+  HARD_TERM, RELATION_TERM, SOFT_TERM, TREND_TERM, codeLabel, defaultLevel, errorCode, historySummary, nameChanged, operatorLabels, operators, relationKindLabels, relationPathText,
+  severities, severityBadge, severityChanged, severityGroups, severityLabels, thresholdChanged, trendFeatureText, trendOf,
+  type DraftSoftRule, type DraftTrendRule, type RuleDraft,
 } from "./ruleDraft";
-import { readRuleSetHistory, type HardRule, type HardRuleSeverity, type HistoryItem, type RuleSetState, type Severity, type SeverityByCode, type SoftRuleField } from "./ruleSetApi";
+import { readRuleSetHistory, type HardRule, type HardRuleSeverity, type HistoryItem, type RuleSetState, type Severity, type SeverityByCode, type SoftRuleField, type TrendRule } from "./ruleSetApi";
 import { useRestoreIsNoop, useRuleHistory } from "./useRuleSet";
 import { detectionSections } from "../detectionToc";
 
@@ -186,26 +186,74 @@ export const RelationRulesCard = ({ draft, recommend, onToggle, onSeverity }: {
   );
 };
 
-/** 이상 징후 규칙 편집 표. 추천(AI 규칙 추천·수식 추천)은 규칙 추천 화면에 있고 머리에는 그 링크만 둔다(사용자 11/15). */
+/** 창 변화 규칙 행(이상 징후 규칙 표 안, rule-set.md v4): 대상 = 창 특성 6개 · W분, 조건 = 최대 |z| ≥, 임계값 = 판정선. */
+const TrendRuleRow = ({ rule, base, onEdit, onDelete }: {
+  rule: DraftTrendRule; base: TrendRule | undefined;
+  onEdit: (key: string, patch: Partial<DraftTrendRule>) => void; onDelete: (rule: DraftTrendRule) => void;
+}) => {
+  const name = rule.name || TREND_TERM;
+  return (
+    <TableRow data-trend-rule={rule.key} className={cn(!rule.enabled && "text-muted-foreground")}>
+      <TableCell className={changedCell(!base || nameChanged(rule, base))}>
+        <span className="flex items-center gap-1">
+          <Input className="w-44" maxLength={120} aria-label="규칙 이름" value={rule.name} onChange={(event) => onEdit(rule.key, { name: event.target.value })} />
+          {!base && <Badge variant="info">추가</Badge>}
+        </span>
+      </TableCell>
+      <TableCell className={changedCell(base !== undefined && base.referenceId !== rule.referenceId)}>
+        <span className="grid">
+          {TREND_TERM}
+          <span className="text-xs text-muted-foreground">{trendFeatureText(rule.lookbackMinutes)}</span>
+        </span>
+      </TableCell>
+      <TableCell className="whitespace-nowrap">최대 |z| ≥</TableCell>
+      <TableCell className={changedCell(!base || thresholdChanged(rule, base))}>
+        <Input className="w-28" type="number" step="any" min={0} max={10} aria-label={`${name} 임계값`} value={rule.threshold} onChange={(event) => onEdit(rule.key, { threshold: event.target.value })} />
+      </TableCell>
+      <TableCell>{DASH}</TableCell>
+      <TableCell className={changedCell(!base || base.severity !== rule.severity)}>
+        <div className="w-20">
+          <NativeSelect aria-label={`${name} 위험도`} value={rule.severity} onChange={(event) => onEdit(rule.key, { severity: event.target.value as Severity })}>
+            {severities.map((item) => <NativeSelectOption key={item} value={item}>{severityLabels[item]}</NativeSelectOption>)}
+          </NativeSelect>
+        </div>
+      </TableCell>
+      <TableCell className={changedCell(!base || base.enabled !== rule.enabled)}>
+        <SwitchCell checked={rule.enabled} label={`${name} 켜기`} onChange={(value) => onEdit(rule.key, { enabled: value })} />
+      </TableCell>
+      <TableCell>
+        <Button size="sm" variant="outline" onClick={() => onDelete(rule)}>삭제</Button>
+      </TableCell>
+    </TableRow>
+  );
+};
+
+/** 이상 징후 규칙 편집 표. 추천(AI 규칙 추천·수식 추천)은 규칙 추천 화면에 있고 머리에는 그 링크만 둔다(사용자 11/15). 창 변화 규칙 행도 같은 표에 둔다. */
 export const SoftRulesCard = ({
-  draft, fields, fieldsError, recommend, onEdit, onAdd, onDelete,
+  draft, fields, fieldsError, recommend, canAdd, onEdit, onAdd, onDelete, onEditTrend, onDeleteTrend,
 }: {
   draft: RuleDraft;
   fields: SoftRuleField[];
   fieldsError: string | null;
   /** 규칙 추천(이상 징후) 링크. */
   recommend: ReactNode;
+  /** 추가할 수 있는 종류가 하나라도 있는가(등록 필드 또는 창 변화 규칙). */
+  canAdd: boolean;
   onEdit: (key: string, patch: Partial<DraftSoftRule>) => void;
   onAdd: () => void;
   onDelete: (rule: DraftSoftRule) => void;
-}) => (
+  onEditTrend: (key: string, patch: Partial<DraftTrendRule>) => void;
+  onDeleteTrend: (rule: DraftTrendRule) => void;
+}) => {
+  const trend = trendOf(draft);
+  return (
   <SectionCard
     id={detectionSections.rulesSoft.id}
     title={<span className="whitespace-nowrap">{SOFT_TERM}</span>}
     action={
       <>
         {recommend}
-        <Button size="sm" variant="outline" disabled={!fields.length} onClick={onAdd}>
+        <Button size="sm" variant="outline" disabled={!canAdd} onClick={onAdd}>
           <IconPlus aria-hidden="true" />
           규칙 추가
         </Button>
@@ -213,7 +261,7 @@ export const SoftRulesCard = ({
     }
   >
     {fieldsError && <ErrorState title={`등록 필드 조회 실패 · ${fieldsError}`} />}
-    {draft.soft.length === 0 ? (
+    {draft.soft.length === 0 && trend.length === 0 ? (
       <EmptyState>{SOFT_TERM}: 표시할 항목이 없습니다.</EmptyState>
     ) : (
       <Table>
@@ -268,11 +316,15 @@ export const SoftRulesCard = ({
               </TableRow>
             );
           })}
+          {trend.map((rule) => (
+            <TrendRuleRow key={rule.key} rule={rule} base={(draft.base.trendRules ?? []).find((item) => item.id === rule.id)} onEdit={onEditTrend} onDelete={onDeleteTrend} />
+          ))}
         </TableBody>
       </Table>
     )}
   </SectionCard>
-);
+  );
+};
 
 const HistoryRow = ({ item, state, disabled, onRevert }: { item: HistoryItem; state: RuleSetState; disabled: boolean; onRevert: (revision: number) => void }) => {
   const current = state.revision;

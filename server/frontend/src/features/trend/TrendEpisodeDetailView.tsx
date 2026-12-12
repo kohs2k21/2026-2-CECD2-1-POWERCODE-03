@@ -10,6 +10,7 @@ import { ErrorState, LoadingState } from "@/components/ui/feedback";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DASH, stampText } from "@/features/analysis/labels";
 import { frameLabels } from "@/features/detection/models/modelFrames";
+import { TREND_TERM, severityLabels } from "@/features/detection/rules/ruleDraft";
 import { numberText } from "@/features/operations/format";
 import { useAuthSession } from "@/services/auth/AuthSessionProvider";
 import type { TrendEpisode, TrendEpisodeDetail, TrendTick } from "./trendApi";
@@ -20,7 +21,11 @@ import { causeText, ratioPercent, scoreText, targetText, tickBadge, tickTone, tr
 type Query<T> = { data: T | undefined; isPending: boolean; isError: boolean; error: unknown; refetch: () => unknown };
 
 /** 모델 이름표 `시계열 모델 · Isolation Forest`(이름을 모르면 방법 id). */
-export const trendModelText = (item: Pick<TrendEpisode, "methodId" | "methodName">) => `${frameLabels.trend} · ${item.methodName ?? item.methodId}`;
+export const trendModelText = (item: Pick<TrendEpisode, "methodId" | "methodName"> & { severity?: TrendEpisode["severity"] }) =>
+  item.methodId.startsWith("soft:")
+    // 창 변화 규칙 구간(rule-set.md v4): 종류 · 규칙 이름 · 위험도.
+    ? `${TREND_TERM} · ${item.methodName ?? item.methodId}${item.severity ? ` · ${severityLabels[item.severity]}` : ""}`
+    : `${frameLabels.trend} · ${item.methodName ?? item.methodId}`;
 const resultCell = (tick: TrendTick) => {
   const tone = tickTone(tick);
   return (

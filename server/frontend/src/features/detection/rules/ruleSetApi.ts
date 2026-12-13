@@ -322,6 +322,8 @@ export type TrendRecommendation = {
   tuning: { episodesPerDay: number | null };
   heldOut: { episodesPerDay: number | null };
   percentiles: { name: "p95" | "p99"; value: number | null; tuningEpisodesPerDay: number | null; heldOutEpisodesPerDay: number | null }[];
+  /** 튜닝 tick 중 z가 상한(±10)에 닿은 창 수(trainer-service.md 기준 학습 `saturation`). 숫자만, 조치 없음. */
+  saturation?: { ticksAtClip?: number | null } | null;
 };
 export type TrendReferenceJobRequest = { snapshotId: string; lookbackMinutes: number; alertBudgetPerDay: number };
 export const startTrendReference = (body: TrendReferenceJobRequest) =>

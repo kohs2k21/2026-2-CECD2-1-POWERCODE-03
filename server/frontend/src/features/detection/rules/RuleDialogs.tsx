@@ -119,7 +119,7 @@ const zText = (value: number) => Math.round(value * 100) / 100;
 const zCeil = (value: number) => Math.ceil(value * 100 - 1e-9) / 100;
 
 /** 기준 학습 결과의 판정선 추천: 추천 판정선(없으면 "추천값 없음")과 p95·p99를 나란히, 각각 하루 경보 묶음(튜닝 / 검증). */
-const TrendRecommendationView = ({ recommendation }: { recommendation: TrendRecommendation }) => (
+export const TrendRecommendationView = ({ recommendation }: { recommendation: TrendRecommendation }) => (
   <ul className="grid gap-1 text-sm" data-trend-recommendation>
     <li data-trend-recommended>
       {recommendation.threshold === null
@@ -131,6 +131,9 @@ const TrendRecommendationView = ({ recommendation }: { recommendation: TrendReco
         {item.name} · {item.value === null ? DASH : trendConditionText(zText(item.value))} · {TREND_EPISODES_TERM} {episodesText(item.tuningEpisodesPerDay)} / {episodesText(item.heldOutEpisodesPerDay)}
       </li>
     ))}
+    {typeof recommendation.saturation?.ticksAtClip === "number" && (
+      <li data-trend-saturation>z 상한(10) 닿은 창 {numberLabel(recommendation.saturation.ticksAtClip)}개</li>
+    )}
   </ul>
 );
 

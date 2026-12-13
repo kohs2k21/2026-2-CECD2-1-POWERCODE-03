@@ -83,7 +83,7 @@ export const urlOptions = {
   modelFrame: ["row", "trend"],
   evaluationsTab: ["current", "all"],
   jobsTab: ["all", "running", "done", "failed"],
-  jobsKind: ["all", "train", "evaluate", "evaluation_set", "compare", "recommend_thresholds", "recommend_relations"],
+  jobsKind: ["all", "train", "evaluate", "evaluation_set", "compare", "recommend_thresholds", "recommend_relations", "trend_rule_reference"],
   /** 규칙 추천 탭: 이상 징후(처리 시간 후보·임계값 재추천) / 실행 흐름 규칙(경로·단계 조건). */
   ruleCandidatesTab: ["anomaly", "flow"],
 } as const;

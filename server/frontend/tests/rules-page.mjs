@@ -35,7 +35,7 @@ const { createMemoryRouter, RouterProvider } = await import("react-router-dom");
 const { AuthSessionProvider, useAuthSession } = await import("../src/services/auth/AuthSessionProvider.tsx");
 const { appRoutes } = await import("../src/app/appRoutes.tsx");
 const { useDraftStore } = await import("../src/stores/draftStore.ts");
-const { ConfirmDialog, RuleAddBody, RuleSaveBody, RuleSaveDialog } = await import("../src/features/detection/rules/RuleDialogs.tsx");
+const { ConfirmDialog, RuleAddBody, RuleSaveBody, RuleSaveDialog, TrendRecommendationView } = await import("../src/features/detection/rules/RuleDialogs.tsx");
 const draft = await import("../src/features/detection/rules/ruleDraft.ts");
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -823,5 +823,16 @@ console.log("rules page v3 ok");
   assert.deepEqual(restore.trendRules, [], "restoring a v1~v3 snapshot removes the window rules");
   const line = draft.changeLine({ type: "trend_rule_updated", id: trendRule.id, name: "창 변화", diff: { threshold: [3.71, 4.5], referenceId: ["a", "b"] } });
   assert.ok(line.startsWith("창 변화 규칙(robust z) 수정 · 창 변화") && line.includes("기준값"), line);
+  // 기준 학습 추천: 추천 줄·p95·p99 줄, z 상한(10)에 닿은 창 수(saturation.ticksAtClip, 값이 없으면 줄 없음).
+  const recommendation = { policy: "trend-rule-alert-budget-v1", alertBudgetPerDay: 6, threshold: 3.7, tuning: { episodesPerDay: 5.5 }, heldOut: { episodesPerDay: 6.25 },
+    percentiles: [{ name: "p95", value: 1.2, tuningEpisodesPerDay: 900, heldOutEpisodesPerDay: 880 }, { name: "p99", value: 2.5, tuningEpisodesPerDay: 40, heldOutEpisodesPerDay: 38 }],
+    saturation: { ticksAtClip: 3, share: 0.001, byFeature: {} } };
+  let view;
+  await act(async () => { view = create(React.createElement(TrendRecommendationView, { recommendation })); });
+  const lines = view.root.findAll((node) => node.type === "li").map((node) => text(node.children));
+  assert.deepEqual(lines.at(-1), "z 상한(10) 닿은 창 3개");
+  assert.equal(view.root.findAll((node) => node.type === "li" && node.props["data-trend-saturation"] !== undefined)[0].props.className, undefined, "same style as the recommended line");
+  await act(async () => view.update(React.createElement(TrendRecommendationView, { recommendation: { ...recommendation, saturation: undefined } })));
+  assert.equal(view.root.findAll((node) => node.type === "li" && node.props["data-trend-saturation"] !== undefined).length, 0, "no line without the value");
 }
 console.log("rules page v4 ok");

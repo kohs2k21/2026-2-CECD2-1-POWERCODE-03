@@ -136,7 +136,10 @@ const jobCalls = () => requested.filter((call) => call.path === "/api/jobs");
 {
   const app = await mount("/detection/operations/jobs");
   await wait(() => app.row(compare.id).includes("검증 세트 10월"), "list rows with names");
-  assert.deepEqual(jobCalls()[0].params, { kind: "train,evaluate,evaluation_set,compare,recommend_thresholds,recommend_relations", limit: "20" });
+  assert.deepEqual(jobCalls()[0].params, { kind: "train,evaluate,evaluation_set,compare,recommend_thresholds,recommend_relations,trend_rule_reference", limit: "20" });
+  // 창 변화 규칙 기준 학습(trend_rule_reference)도 "전체" 조회에 들고, 종류 선택지에 '기준 학습'이 있다.
+  const kindOptions = app.renderer.root.findByType(NativeSelect).findAll((node) => node.type === "option").map((option) => [option.props.value, text(option.children)]);
+  assert.deepEqual(kindOptions.at(-1), ["trend_rule_reference", "기준 학습"]);
   assert.ok(app.row(train.id).startsWith("11111111학습시계열 모델 · Extended Isolation Forest · 10/01 ~ 11/01"), app.row(train.id));
   assert.ok(app.row(train.id).endsWith("완료버전 66666666 · V5"), app.row(train.id));
   assert.equal(app.link("버전 66666666").props.href, `/detection/models/${VERSION}`);

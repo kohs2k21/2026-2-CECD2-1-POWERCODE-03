@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { METHOD_CATALOG, ML_METHODS, SOFT_RULE_FIELDS, executableInFrame, mlMethod, modelKeyOf, parametersValid } from '../dist/ruleset/methodCatalog.js';
+import { METHOD_CATALOG, ML_METHODS, SOFT_RULE_FIELDS, conditionalRules, executableInFrame, mlMethod, modelKeyOf, parametersValid } from '../dist/ruleset/methodCatalog.js';
 import { TRAINER_CAPABILITIES, TRAINING_EXCLUSION_SUPPORTED } from '../dist/routes/trainerContract.js';
 import { ConfigurationQueryError, parseConfigurationQuery, projectVersion } from '../dist/services/configurationReadModel.js';
 import { VolumeRangeError, parseVolumeFilter, readVolume } from '../dist/services/volumeReport.js';
@@ -47,6 +47,20 @@ test('parameters follow the same subset as the worker registry', () => {
     assert.equal(parametersValid(iforest, value), false, JSON.stringify(value));
   }
   assert.equal(parametersValid(mlMethod('minibatch_kmeans'), { quantile: 0.5 }), true, 'number type allows decimals');
+  // 경보 예산은 예산 판정선 정책에서만 받는다(worker conditional_rules와 같은 규칙).
+  const budget = { thresholdPolicy: 'train-alert-budget-v1' };
+  for (const value of [budget, { ...budget, alertBudgetPerDay: 1 }, { ...budget, alertBudgetPerDay: 1440 }, { thresholdPolicy: 'train-internal-p99-v1' }]) {
+    assert.equal(parametersValid(iforest, value), true, JSON.stringify(value));
+  }
+  for (const value of [{ alertBudgetPerDay: 24 }, { thresholdPolicy: 'train-internal-p99-v1', alertBudgetPerDay: 24 }, { ...budget, alertBudgetPerDay: 0 },
+    { ...budget, alertBudgetPerDay: 1441 }, { ...budget, alertBudgetPerDay: 2.5 }, { ...budget, alertBudgetPerDay: '24' }, { thresholdPolicy: 'p95' }]) {
+    assert.equal(parametersValid(iforest, value), false, JSON.stringify(value));
+  }
+  assert.deepEqual(conditionalRules(iforest.parameterSchema), [{ key: 'thresholdPolicy', value: 'train-alert-budget-v1', dependent: 'alertBudgetPerDay', defaultValue: 24 }]);
+  assert.equal(parametersValid(mlMethod('trend-iforest'), { alertBudgetPerDay: 24 }), false);
+  const broken = { ...iforest, parameterSchema: { ...iforest.parameterSchema, allOf: [{ if: {}, then: {}, else: {} }] } };
+  assert.equal(parametersValid(broken, {}), false, 'unknown rule shapes fail closed');
+  assert.equal(conditionalRules(broken.parameterSchema), null);
   assert.equal(parametersValid(mlMethod('minibatch_kmeans'), { quantile: 1.5 }), false);
 });
 test('training exclusion is open: the Trainer applies it to model version (v3) training', () => {

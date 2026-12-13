@@ -84,7 +84,7 @@ const page = (items, nextCursor = null) => ({ items, pagination: { limit: 50, ha
 const detail = {
   ...active,
   methods: [{ ...active.methods[0], methodVersion: "process-iforest-v1", parameters: { n_estimators: 64, random_state: 7 }, artifacts: { modelArtifactId: "m-1", fitArtifactId: "f-1" } }],
-  models: [{ modelKey: "iforest", featureSetId: SET_OK, modelArtifactId: "m-1", fitArtifactId: "f-1", adapterSpec: {}, thresholdSpec: { direction: "higher_is_anomaly", value: "0.58" },
+  models: [{ modelKey: "iforest", featureSetId: SET_OK, modelArtifactId: "m-1", fitArtifactId: "f-1", adapterSpec: {}, thresholdSpec: { direction: "higher_is_anomaly", value: "0.58", quantile: 0.99, scoreP95: "0.51", scoreP99: "0.58" },
     trainingSettings: { featureNames: ["error_count", "retry_count"], excludedIntervals: [{ from: "2026-10-03T00:00:00Z", until: "2026-10-03T03:00:00Z", note: "DB 장애" }] } }],
   configurationSpec: { schemaVersion: 1 },
 };
@@ -276,7 +276,9 @@ const toStep3 = async (app) => {
   const { parameterRows, parameterIssues, parameterPayload, selectedMethod, modelKeyOf } = draftModule;
   for (const method of catalog.methods) {
     const rows = parameterRows(method);
-    assert.deepEqual(rows.map((row) => row.key), Object.keys(method.parameterSchema.properties), method.methodId);
+    // 조건부 키(allOf then)는 조건 값을 골랐을 때만 행이 된다.
+    const conditional = (method.parameterSchema.allOf ?? []).flatMap((rule) => Object.keys(rule.then.properties));
+    assert.deepEqual(rows.map((row) => row.key), Object.keys(method.parameterSchema.properties).filter((key) => !conditional.includes(key)), method.methodId);
     assert.deepEqual(parameterIssues(method, undefined), [], `${method.methodId} defaults pass`);
     for (const row of rows) {
       assert.notEqual(row.label, row.key === "contamination" ? "" : row.key, `${row.key} has a screen name`);
@@ -290,10 +292,23 @@ const toStep3 = async (app) => {
   assert.equal(byKey.random_state.rangeLabel, "≥ 0");
   assert.equal(byKey.contamination.rangeLabel, "고정");
   assert.equal(byKey.contamination.defaultValue, "auto");
-  assert.equal(byKey.thresholdPolicy.fixed, true);
+  assert.equal(byKey.thresholdPolicy.fixed, false);
+  assert.deepEqual(byKey.thresholdPolicy.options, [{ value: "train-internal-p99-v1", label: "학습 내부 P99" }, { value: "train-alert-budget-v1", label: "하루 경보 예산" }]);
+  assert.equal(byKey.thresholdPolicy.defaultValue, "train-internal-p99-v1");
+  assert.equal(byKey.alertBudgetPerDay, undefined, "budget row only with the budget policy");
+  const budgetValues = { thresholdPolicy: "train-alert-budget-v1" };
+  const budgetRow = parameterRows(iforest, budgetValues).find((row) => row.key === "alertBudgetPerDay");
+  assert.deepEqual([budgetRow.defaultValue, budgetRow.rangeLabel, budgetRow.label], ["24", "1 ~ 1440", "하루 경보 예산"]);
+  assert.deepEqual(parameterIssues(iforest, budgetValues), []);
+  for (const value of ["0", "1441", "2.5", ""]) assert.equal(parameterIssues(iforest, { ...budgetValues, alertBudgetPerDay: value }).length, 1, `alertBudgetPerDay=${value}`);
+  assert.equal(parameterIssues(iforest, { thresholdPolicy: "p95" }).length, 1, "unknown policy");
+  assert.deepEqual(parameterPayload(iforest, { ...budgetValues, alertBudgetPerDay: "48" }),
+    { n_estimators: 128, max_samples: 512, random_state: 42, thresholdPolicy: "train-alert-budget-v1", alertBudgetPerDay: 48 });
+  assert.deepEqual(parameterPayload(iforest, { alertBudgetPerDay: "48" }),
+    { n_estimators: 128, max_samples: 512, random_state: 42, thresholdPolicy: "train-internal-p99-v1" }, "budget is not sent with the P99 policy");
   for (const value of ["15", "1025", "1.5", "", "abc", "1e3"]) assert.equal(parameterIssues(iforest, { n_estimators: value }).length, 1, `n_estimators=${value}`);
   assert.deepEqual(parameterIssues(iforest, { n_estimators: "16", max_samples: "4096" }), []);
-  assert.deepEqual(parameterPayload(iforest, { n_estimators: "64" }), { n_estimators: 64, max_samples: 512, random_state: 42 }, "fixed values are not sent");
+  assert.deepEqual(parameterPayload(iforest, { n_estimators: "64" }), { n_estimators: 64, max_samples: 512, random_state: 42, thresholdPolicy: "train-internal-p99-v1" }, "fixed values are not sent");
   const kmeans = catalog.methods.find((method) => method.methodId === "ml:minibatch_kmeans");
   assert.deepEqual(parameterIssues(kmeans, { quantile: "0.5" }), [], "number type allows decimals");
   assert.equal(parameterIssues(kmeans, { k: "1.5" }).length, 1);
@@ -511,7 +526,7 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   await wait(() => app.shown().includes("트리 수"), "detail");
   await wait(() => app.shown().includes("a".repeat(64)), "artifact hash from the job");
   const shown = app.shown();
-  for (const expected of ["Isolation Forest · ml:iforest", "process-iforest-v1", "운영 중", "2026-10-01 00:00 ~ 2026-11-01 00:00 · 저장 시각 기준", "47,120건", "train-success-only-v1", "입력 변수 2개", "error_count, retry_count", "64", "m-1", "f-1", "value 0.58", "2026-10-03 09:00 ~ 2026-10-03 12:00 · DB 장애"]) {
+  for (const expected of ["Isolation Forest · ml:iforest", "process-iforest-v1", "운영 중", "2026-10-01 00:00 ~ 2026-11-01 00:00 · 저장 시각 기준", "47,120건", "train-success-only-v1", "입력 변수 2개", "error_count, retry_count", "64", "m-1", "f-1", "value 0.58 · p95 0.51 · p99 0.58 · direction higher_is_anomaly · quantile 0.99", "2026-10-03 09:00 ~ 2026-10-03 12:00 · DB 장애"]) {
     assert.ok(shown.includes(expected), expected);
   }
   for (const excluded of ["리비전", "자동 비교 평가"]) assert.ok(!shown.includes(excluded), `${excluded} is out of this screen`);
@@ -784,7 +799,7 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   const app = await mount();
   await toStep3(app);
   const shown = app.shown();
-  for (const name of ["Isolation Forest", "MiniBatch K-Means", "ml:iforest", "연구 중 · research", "트리 수", "16 ~ 1024", "train-internal-p99-v1 · 조정 안 함"]) {
+  for (const name of ["Isolation Forest", "MiniBatch K-Means", "ml:iforest", "연구 중 · research", "트리 수", "16 ~ 1024", "auto · 조정 안 함", "학습 내부 P99", "목록에서 선택"]) {
     assert.ok(shown.includes(name), name);
   }
   assert.ok(shown.includes("학습할 틀: 행 단위 모델"), "the training frame defaults to the row frame");
@@ -804,13 +819,21 @@ const tocSections = (app, menu) => detectionToc[menu].map(({ id }) => {
   await app.click("전체 기본값으로");
   assert.equal(param("트리 수").props.value, "128");
   await act(async () => param("트리 수").props.onChange({ target: { value: "256" } }));
+  // 판정선 기준: 하루 경보 예산을 고르면 예산 입력칸(기본 24)이 생긴다.
+  const policy = () => app.renderer.root.findAll((node) => node.type === "select" && node.props["aria-label"] === "판정선 기준")[0];
+  assert.equal(policy().props.value, "train-internal-p99-v1");
+  assert.equal(param("하루 경보 예산"), undefined, "no budget input with the P99 policy");
+  await act(async () => policy().props.onChange({ target: { value: "train-alert-budget-v1" } }));
+  assert.equal(param("하루 경보 예산").props.value, "24");
+  await act(async () => param("하루 경보 예산").props.onChange({ target: { value: "48" } }));
 
   await app.click("학습 요청");
   await wait(() => search(app).includes(`job=${JOB}`), "job in the address");
-  const [post] = calls("POST", "/api/jobs");
+  // 요청 기록은 앞 구역 것도 쌓여 있으므로 이 구역의 마지막 요청을 본다.
+  const post = calls("POST", "/api/jobs").at(-1);
   assert.deepEqual(post.body, {
     kind: "train", sourceId: SOURCE, from: "2026-09-30T15:00:00.000Z", until: "2026-10-30T15:00:00.000Z", featureSetId: SET_OK, modelKey: "iforest",
-    parameters: { n_estimators: 256, max_samples: 512, random_state: 42 },
+    parameters: { n_estimators: 256, max_samples: 512, random_state: 42, thresholdPolicy: "train-alert-budget-v1", alertBudgetPerDay: 48 },
   }, "a model version (v3) request: the detection policy is the global operations value, never sent");
   assert.ok(new Headers(post.headers).get("Idempotency-Key"), "the request carries an idempotency key");
   const jobStatus = () => app.renderer.root.findAll((node) => typeof node.type === "string" && node.props["data-job-status"])[0]?.props["data-job-status"];

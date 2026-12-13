@@ -1,5 +1,5 @@
 {
-  "version": "ml-feature-fields-v1",
+  "version": "ml-feature-fields-v2",
   "generatedBy": "python -m trainer.feature_fields --write",
   "order": "catalog",
   "maxFields": 32,
@@ -43,35 +43,44 @@
       }
     },
     {
-      "key": "elapsed_ms",
-      "displayName": "처리 시간",
-      "unit": "ms",
+      "key": "elapsed_key_ratio",
+      "displayName": "처리 시간(키 평소 대비 배수)",
+      "unit": "ratio",
       "expression": {
-        "op": "derived",
-        "ast": {
-          "op": "datetime_diff",
+        "op": "group_ratio",
+        "groupBy": [
+          "P.adapter_type",
+          "P.process_id"
+        ],
+        "fallbackGroupBy": "P.adapter_type",
+        "minDenominator": "1",
+        "value": {
+          "op": "derived",
+          "ast": {
+            "op": "datetime_diff",
+            "unit": "ms",
+            "args": [
+              {
+                "op": "column",
+                "table": "EC_PROCESS_MONITORING",
+                "column": "END_TIME"
+              },
+              {
+                "op": "column",
+                "table": "EC_PROCESS_MONITORING",
+                "column": "START_TIME"
+              }
+            ]
+          },
+          "outputType": "number",
           "unit": "ms",
-          "args": [
-            {
-              "op": "column",
-              "table": "EC_PROCESS_MONITORING",
-              "column": "END_TIME"
-            },
-            {
-              "op": "column",
-              "table": "EC_PROCESS_MONITORING",
-              "column": "START_TIME"
-            }
-          ]
-        },
-        "outputType": "number",
-        "unit": "ms",
-        "provenance": {
-          "source": "ml-feature-fields-v1",
-          "field": "elapsed_ms"
+          "provenance": {
+            "source": "ml-feature-fields-v2",
+            "field": "elapsed_key_ratio"
+          }
         }
       },
-      "note": "END_TIME이 없거나 시각을 읽지 못한 행은 값이 비어 학습에서 제외된다(결측 변수가 하나라도 있는 행은 학습하지 않음)"
+      "note": "처리 시간(END_TIME - START_TIME)을 같은 어댑터·처리 ID(키)의 학습 기간 중앙값으로 나눈 배수다. 학습 기간에 없던 키는 같은 어댑터의 학습 중앙값으로 나누고(판정 근거에 표시), 어댑터도 학습에 없거나 처리 시간·처리 ID가 비면 값이 비어 판정하지 않는다. 중앙값이 1ms보다 작으면 1ms로 나눈다. END_TIME이 없거나 시각을 읽지 못한 행은 학습에서 제외된다"
     },
     {
       "key": "error_ratio",

@@ -50,10 +50,23 @@ function derived(ast: unknown, depth = 0, budget = { value: 0 }): { kind: string
   return { kind: 'boolean', unit: 'boolean' };
 }
 
+/** 학습 통계(fit 상태)가 있어야 값을 내는 식(Python `feature_runtime.FITTED_OPERATIONS`). */
+export const FITTED_OPERATIONS: readonly string[] = ['group_median', 'group_centered', 'group_ratio'];
+/** `group_ratio`가 받는 유일한 조합(Python `feature_runtime.GROUP_RATIO_FIXED`). */
+export const GROUP_RATIO_FIXED = { groupBy: ['P.adapter_type', 'P.process_id'], fallbackGroupBy: 'P.adapter_type', minDenominator: '1' } as const;
+const groupRatioFixed = (value: Obj) => Array.isArray(value.groupBy) && value.groupBy.length === GROUP_RATIO_FIXED.groupBy.length &&
+  GROUP_RATIO_FIXED.groupBy.every((item, index) => value.groupBy[index] === item) &&
+  value.fallbackGroupBy === GROUP_RATIO_FIXED.fallbackGroupBy && value.minDenominator === GROUP_RATIO_FIXED.minDenominator;
+
 export function validateFeatureExpression(value: unknown, depth = 0): void {
   if (!object(value) || depth > 2) return fail();
   if (['group_median', 'group_centered'].includes(value.op) && depth === 0 && keys(value, ['op', 'groupBy', 'value'])) {
-    if (value.groupBy !== 'P.adapter_type' || !object(value.value) || ['group_median', 'group_centered'].includes(value.value.op)) return fail();
+    if (value.groupBy !== 'P.adapter_type' || !object(value.value) || FITTED_OPERATIONS.includes(value.value.op)) return fail();
+    validateFeatureExpression(value.value, 0);
+    return;
+  }
+  if (value.op === 'group_ratio' && depth === 0 && keys(value, ['op', 'groupBy', 'fallbackGroupBy', 'minDenominator', 'value'])) {
+    if (!groupRatioFixed(value) || !object(value.value) || FITTED_OPERATIONS.includes(value.value.op)) return fail();
     validateFeatureExpression(value.value, 0);
     return;
   }

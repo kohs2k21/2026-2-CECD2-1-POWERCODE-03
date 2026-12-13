@@ -29,7 +29,7 @@ from detector.relation_inputs import read_relation_inputs
 from detector.relation_plan import RelationPlan, needs_relation_inputs, plan_relations
 from detector.soft_rules import evaluate_soft_rule, in_scope, soft_rule_fields, unresolved_soft_result
 from detector.source_latency import decision_source_time
-from feature_fit import requires_fit
+from feature_fit import BASIS_ADAPTER_FALLBACK, requires_fit
 from feature_runtime import calculate_features, input_manifest_hash
 from methods.registry import method_for_key
 from telemetry import cost_family
@@ -68,11 +68,13 @@ def _ml_unresolved(model: _Model, cause: str, *, status: str = "not_ready", fail
                              modelVersionId=str(model.active.config_version_id), score=None, scoreDetail=None)
 
 
-def _features(context: Mapping[str, Any], reference: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[dict, list]:
+def _features(context: Mapping[str, Any], reference: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[dict, list, dict]:
+    """(변수값, 결측 이름, `group_ratio` 변수별 근거 `{이름: "key" | "adapter_fallback"}`)."""
     definitions = context["definitions"]
     if any(requires_fit(item["expression"]) for item in definitions):
-        return model_adapters.transform_iforest_features(reference, definitions, raw)
-    return calculate_features(definitions, raw)
+        return model_adapters.transform_iforest_features_with_basis(reference, definitions, raw)
+    values, missing = calculate_features(definitions, raw)
+    return values, missing, {}
 
 
 def _artifacts_present(row: tuple, root: Any) -> bool:
@@ -106,7 +108,7 @@ def _run_model(model: _Model, raw: Mapping[str, Any], root: Any) -> MethodOutcom
     except ValueError:
         return unresolved("failure", status="failed", failure_code="artifact_invalid")
     try:
-        values, missing = _features(context, reference, raw)
+        values, missing, basis = _features(context, reference, raw)
     except model_adapters.ModelNotConfigured:
         return unresolved("not_configured")
     except (ArithmeticError, TypeError, ValueError):
@@ -121,9 +123,14 @@ def _run_model(model: _Model, raw: Mapping[str, Any], root: Any) -> MethodOutcom
         return unresolved("not_configured")
     except ValueError:
         return unresolved("failure", status="failed", failure_code="invalid_score")
+    result = ml_method_result(active.method_id, method.method_version, str(active.config_version_id), score, row[6],
+                              row[5].get("thresholdPolicy"), code=method.result_code)
+    fallback = {name: used for name, used in basis.items() if used == BASIS_ADAPTER_FALLBACK}
+    if fallback and result["status"] == "succeeded":
+        # 학습에 없던 키라 어댑터 학습 중앙값으로 나눈 변수(detection-decision.md 6절 `evidence[].featureBasis`).
+        result["evidence"] = [{"featureBasis": fallback}]
     return MethodOutcome(
-        ml_method_result(active.method_id, method.method_version, str(active.config_version_id), score, row[6],
-                         row[5].get("thresholdPolicy"), code=method.result_code),
+        result,
         {"preprocessMs": (scored - began) * 1000, "inferenceMs": (time.monotonic() - scored) * 1000,
          "features": (context, values, missing), "reference": reference})
 

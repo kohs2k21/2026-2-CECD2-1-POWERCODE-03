@@ -1,12 +1,13 @@
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import type { CatalogMethod } from "./modelsApi";
 import { methodTrainable } from "./modelFrames";
-import { METHOD_DESCRIPTIONS, modelKeyOf, parameterRows, parameterValue } from "./trainDraft";
+import { METHOD_DESCRIPTIONS, choiceLabel, modelKeyOf, parameterRows, parameterValue } from "./trainDraft";
 import { MethodStatus } from "./VersionList";
 
 const PARAM_HEADS = ["파라미터", "의미", "코드 기본값", "허용 범위", "설정값"];
@@ -17,18 +18,25 @@ const ParameterTable = ({ method, values, onChange }: { method: CatalogMethod; v
       <TableRow>{PARAM_HEADS.map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow>
     </TableHeader>
     <TableBody>
-      {parameterRows(method).map((row) => {
+      {parameterRows(method, values).map((row) => {
         const value = parameterValue(row, values);
         const changed = !row.fixed && row.defaultValue !== null && value !== row.defaultValue;
         return (
           <TableRow key={row.key}>
             <TableCell><span className="grid"><span>{row.label}</span><span className="font-mono text-xs text-muted-foreground">{row.key}</span></span></TableCell>
             <TableCell className="whitespace-normal">{row.meaning}</TableCell>
-            <TableCell>{row.defaultValue ?? <Badge variant="warning">기본값 미확정</Badge>}</TableCell>
+            <TableCell>{row.defaultValue === null ? <Badge variant="warning">기본값 미확정</Badge> : row.options ? choiceLabel(row.defaultValue) : row.defaultValue}</TableCell>
             <TableCell>{row.rangeLabel}</TableCell>
             <TableCell>
               {row.fixed ? (
                 <span className="text-muted-foreground">{row.defaultValue} · 조정 안 함</span>
+              ) : row.options ? (
+                <span className="flex items-center gap-2">
+                  <NativeSelect className="w-44" aria-label={row.label} value={value} onChange={(event) => onChange(row.key, event.target.value)}>
+                    {row.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                  </NativeSelect>
+                  {changed && <Badge variant="warning">조정됨</Badge>}
+                </span>
               ) : (
                 <span className="flex items-center gap-2">
                   <Input

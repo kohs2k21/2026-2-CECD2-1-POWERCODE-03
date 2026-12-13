@@ -13,6 +13,12 @@ NUMERIC_SOURCE_FIELDS = frozenset({
     "P.success_count", "P.error_count", "P.total_count", "P.retry_count",
 })
 FEATURE_NAME = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+# 학습 통계(fit 상태)가 있어야 값을 내는 식. 값 계산은 `feature_fit.transform`만 한다.
+FITTED_OPERATIONS = frozenset({"group_median", "group_centered", "group_ratio"})
+# `group_ratio`는 이 조합만 받는다: 키(adapter_type, process_id) 학습 중앙값으로 나누고, 학습에 없던 키는
+# 어댑터 학습 중앙값으로 나누며, 분모는 최소 1(같은 단위)로 올린다(trainer-service.md "키 기준 비율" 절).
+GROUP_RATIO_FIXED = {"groupBy": ["P.adapter_type", "P.process_id"], "fallbackGroupBy": "P.adapter_type",
+                     "minDenominator": "1"}
 
 
 class InvalidFeatureDefinition(ValueError):
@@ -41,7 +47,14 @@ def _validate_expression(expression: Any, depth: int) -> None:
     op = expression.get("op")
     if op in {"group_median", "group_centered"} and depth == 0 and set(expression) == {"op", "groupBy", "value"}:
         if expression["groupBy"] != "P.adapter_type" or not isinstance(expression["value"], dict) or \
-                expression["value"].get("op") in {"group_median", "group_centered"}:
+                expression["value"].get("op") in FITTED_OPERATIONS:
+            raise InvalidFeatureDefinition("unsupported_fitted_feature")
+        _validate_expression(expression["value"], 0)
+        return
+    if op == "group_ratio" and depth == 0 and set(expression) == {"op", "value", *GROUP_RATIO_FIXED}:
+        if any(type(expression[key]) is not type(fixed) or expression[key] != fixed
+               for key, fixed in GROUP_RATIO_FIXED.items()) or \
+                not isinstance(expression["value"], dict) or expression["value"].get("op") in FITTED_OPERATIONS:
             raise InvalidFeatureDefinition("unsupported_fitted_feature")
         _validate_expression(expression["value"], 0)
         return
@@ -76,7 +89,7 @@ def _number(raw: Any) -> Decimal | None:
 
 
 def _evaluate(expression: dict[str, Any], row: Mapping[str, Any]) -> Decimal | None:
-    if expression["op"] in {"group_median", "group_centered"}:
+    if expression["op"] in FITTED_OPERATIONS:
         raise InvalidFeatureDefinition("preprocessing_state_required")
     if expression["op"] == "derived":
         value = evaluate_derived(expression["ast"], row)

@@ -1,7 +1,10 @@
-"""ML 입력 변수 선택 목록(`ml-feature-fields-v1`)과 세트 등록 hash 시험 벡터의 Python 원본.
+"""ML 입력 변수 선택 목록(`ml-feature-fields-v2`)과 세트 등록 hash 시험 벡터의 Python 원본.
 
 - 화면이 고르는 필드 키 → 변수 정의(`{"name", "expression"}`) 변환 규칙을 고정한다. 변수 이름 = 필드 키.
-- 파생 필드(`elapsed_ms`·`error_ratio`)의 AST는 소프트룰 등록 필드(`methods.registry.SOFT_RULE_FIELDS`)의 것을 그대로 쓴다.
+- `error_ratio`의 AST는 소프트룰 등록 필드(`methods.registry.SOFT_RULE_FIELDS`)의 것을 그대로 쓴다.
+- v2: `elapsed_ms`(처리 시간 ms)를 빼고 `elapsed_key_ratio`(처리 시간 ÷ 키 학습 중앙값, `group_ratio`)를 넣었다. 안쪽
+  처리 시간 식은 소프트룰 `elapsed_ms`의 AST다. 그대로 남은 필드의 식(`provenance.source` 포함)은 v1과 같아서 같은 조합은
+  같은 세트 hash를 낸다. 이미 등록된 `elapsed_ms` 세트·모델은 그대로 쓰인다(목록에서만 빠짐).
 - `python -m trainer.feature_fields --write`가 `server/contracts/ml-feature-fields.json`과
   `server/contracts/feature-set-hash-vectors.json`을 만든다(`--check`는 커밋본 대조). API는 두 JSON을 읽거나
   시험 벡터로 쓴다(trainer-service.md 입력 변수 세트 등록 규칙). 런타임은 이 모듈을 쓰지 않는다.
@@ -16,13 +19,16 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from feature_fit import requires_fit
-from feature_runtime import validate_definitions
+from feature_runtime import GROUP_RATIO_FIXED, validate_definitions
 from methods.registry import SOFT_RULE_FIELDS_BY_ID
 from trainer.catalog import (AVAILABILITY_SPEC, SCHEMA_VERSION, TRANSFORM_VERSION, VALUE_POLICY,
                              canonical_json, expression_hash, feature_set_content_hash)
 
-FIELDS_VERSION = "ml-feature-fields-v1"
-VECTORS_VERSION = "feature-set-hash-vectors-v1"
+FIELDS_VERSION = "ml-feature-fields-v2"
+VECTORS_VERSION = "feature-set-hash-vectors-v2"
+# 필드가 처음 들어온 목록 판. 식의 `provenance.source`라 바꾸면 그 필드의 식 hash가 바뀐다.
+_FIELD_SOURCE = {"elapsed_key_ratio": "ml-feature-fields-v2"}
+_FIELD_SOURCE_DEFAULT = "ml-feature-fields-v1"
 DEFINITION_KIND = "operator_defined"
 CONTRACTS = Path(__file__).resolve().parents[2] / "contracts"
 FIELDS_PATH = CONTRACTS / "ml-feature-fields.json"
@@ -30,9 +36,14 @@ VECTORS_PATH = CONTRACTS / "feature-set-hash-vectors.json"
 MAX_FIELDS = 32
 
 _COUNT_FIELDS = ("total_count", "success_count", "error_count", "retry_count")
-_DERIVED_FIELDS = ("elapsed_ms", "error_ratio")
+_DERIVED_FIELDS = ("elapsed_key_ratio", "error_ratio")
+# 목록에만 있는 필드(소프트룰 등록 필드가 아님)의 표시 이름·단위.
+_LIST_ONLY_FIELDS = {"elapsed_key_ratio": ("처리 시간(키 평소 대비 배수)", "ratio")}
 _NOTES = {
-    "elapsed_ms": "END_TIME이 없거나 시각을 읽지 못한 행은 값이 비어 학습에서 제외된다(결측 변수가 하나라도 있는 행은 학습하지 않음)",
+    "elapsed_key_ratio": "처리 시간(END_TIME - START_TIME)을 같은 어댑터·처리 ID(키)의 학습 기간 중앙값으로 나눈 배수다. "
+                         "학습 기간에 없던 키는 같은 어댑터의 학습 중앙값으로 나누고(판정 근거에 표시), 어댑터도 학습에 없거나 "
+                         "처리 시간·처리 ID가 비면 값이 비어 판정하지 않는다. 중앙값이 1ms보다 작으면 1ms로 나눈다. "
+                         "END_TIME이 없거나 시각을 읽지 못한 행은 학습에서 제외된다",
     "error_ratio": "TOTAL_COUNT가 0이거나 없는 행은 값이 비어 학습에서 제외된다",
 }
 
@@ -41,20 +52,28 @@ class FeatureFieldError(ValueError):
     """선택 목록 밖 필드·중복·개수 위반. 값은 API 오류 코드와 같다."""
 
 
+def _derived(source_field: str, key: str) -> dict[str, Any]:
+    item = SOFT_RULE_FIELDS_BY_ID[source_field]
+    return {"op": "derived", "ast": json.loads(json.dumps(item.source["ast"])), "outputType": item.value_type,
+            "unit": item.unit, "provenance": {"source": _FIELD_SOURCE.get(key, _FIELD_SOURCE_DEFAULT), "field": key}}
+
+
 def _expression(key: str) -> dict[str, Any]:
     if key in _COUNT_FIELDS:
         return {"op": "field", "field": f"P.{key}"}
-    item = SOFT_RULE_FIELDS_BY_ID[key]
-    return {"op": "derived", "ast": json.loads(json.dumps(item.source["ast"])), "outputType": item.value_type,
-            "unit": item.unit, "provenance": {"source": FIELDS_VERSION, "field": key}}
+    if key == "elapsed_key_ratio":
+        return {"op": "group_ratio", **json.loads(json.dumps(GROUP_RATIO_FIXED)), "value": _derived("elapsed_ms", key)}
+    return _derived(key, key)
 
 
 def build_fields() -> list[dict[str, Any]]:
     entries = []
     for key in _COUNT_FIELDS + _DERIVED_FIELDS:
-        registry = SOFT_RULE_FIELDS_BY_ID[key]
-        entry = {"key": key, "displayName": registry.display_name, "unit": registry.unit,
-                 "expression": _expression(key)}
+        if key in _LIST_ONLY_FIELDS:
+            display_name, unit = _LIST_ONLY_FIELDS[key]
+        else:
+            display_name, unit = SOFT_RULE_FIELDS_BY_ID[key].display_name, SOFT_RULE_FIELDS_BY_ID[key].unit
+        entry = {"key": key, "displayName": display_name, "unit": unit, "expression": _expression(key)}
         if key in _NOTES:
             entry["note"] = _NOTES[key]
         entries.append(entry)
@@ -106,14 +125,15 @@ def _member(definition: dict[str, Any], position: int) -> dict[str, Any]:
 VECTOR_CASES = (
     ("single_count", ["error_count"]),
     ("all_six", list(_COUNT_FIELDS + _DERIVED_FIELDS)),
-    ("subset_unordered", ["error_ratio", "total_count", "elapsed_ms"]),
-    ("derived_only", ["error_ratio", "elapsed_ms"]),
+    ("subset_unordered", ["error_ratio", "total_count", "elapsed_key_ratio"]),
+    ("derived_only", ["error_ratio", "elapsed_key_ratio"]),
 )
 INVALID_REQUESTS = (
     ([], "invalid_feature_count"),
     (["unknown_field"], "unknown_feature_field"),
     (["P.error_count"], "unknown_feature_field"),
     (["error_count", "error_count"], "duplicate_feature_field"),
+    (["elapsed_ms"], "unknown_feature_field"),
 )
 
 

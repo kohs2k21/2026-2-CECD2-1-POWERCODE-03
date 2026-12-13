@@ -77,7 +77,7 @@ def source_fields(expression: Mapping[str, Any]) -> frozenset[str]:
         return _ast_sources(expression["ast"])
     if op in ("add", "subtract", "ratio"):
         return source_fields(expression["left"]) | source_fields(expression["right"])
-    if op == "group_centered":
+    if op in ("group_centered", "group_ratio"):
         return source_fields(expression["value"])
     if op == "group_median":
         return frozenset()  # 행 값을 쓰지 않는다

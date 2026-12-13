@@ -25,8 +25,12 @@ import { TrendFixedValues } from "@/features/trend/TrendTrainSteps";
 
 const Mono = ({ children }: { children: string }) => <span className="font-mono text-xs break-all">{children}</span>;
 
+/** 판정선 값 다음에 학습 점수 p95·p99를 나란히, 그 밖의 기록은 키 그대로 뒤에 둔다. */
+const THRESHOLD_FIRST = ["value", "scoreP95", "scoreP99"];
+const THRESHOLD_NAMES: Record<string, string> = { scoreP95: "p95", scoreP99: "p99" };
 const thresholdText = (spec: Record<string, unknown> | null | undefined) =>
-  spec ? Object.entries(spec).map(([key, value]) => `${key} ${String(value)}`).join(" · ") : DASH;
+  spec ? [...THRESHOLD_FIRST.filter((key) => key in spec), ...Object.keys(spec).filter((key) => !THRESHOLD_FIRST.includes(key))]
+    .map((key) => `${THRESHOLD_NAMES[key] ?? key} ${String(spec[key])}`).join(" · ") : DASH;
 
 const ParametersCard = ({ parameters }: { parameters: Record<string, unknown> | null }) => (
   <SectionCard title="학습 파라미터" headingLevel={3}>

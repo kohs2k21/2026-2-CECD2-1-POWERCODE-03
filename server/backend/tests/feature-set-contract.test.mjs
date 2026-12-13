@@ -43,8 +43,11 @@ for (const vector of vectors.cases) {
 }
 
 test('all six fields give the agreed content hash', () => {
-  assert.equal(featureSetContentHash(definitionsForFields(['total_count', 'success_count', 'error_count', 'retry_count', 'elapsed_ms', 'error_ratio'])),
-    '4a34bbfe81323afc89b6df344a393ebf9a115fdf1b1acfe2221244446fcc2a69');
+  assert.equal(featureSetContentHash(definitionsForFields(['total_count', 'success_count', 'error_count', 'retry_count', 'elapsed_key_ratio', 'error_ratio'])),
+    '1259a91352d5a444cdea9a233d9a240ac9b630c8982a396f6a19c950842fc666');
+  // v1에서 그대로 남은 필드는 v1과 같은 hash(이미 등록된 세트 재사용).
+  assert.equal(featureSetContentHash(definitionsForFields(['error_count'])), '285ffb400a4563d8ed693ee62ff93ff687198e6129a2db12c449e5c2e8a41613');
+  assert.equal(codeOf(['elapsed_ms']), 'unknown_feature_field');
 });
 
 test('vector rejections and check order', () => {
@@ -76,12 +79,18 @@ test('canonical JSON follows Python json.dumps(sort_keys, compact, ensure_ascii)
 
 test('field list shows the method catalog display names and units, without expressions', () => {
   const soft = new Map(catalog.softRuleFields.map(field => [field.fieldId, field]));
-  assert.deepEqual(FIELD_LIST.fields.map(field => field.key), ['total_count', 'success_count', 'error_count', 'retry_count', 'elapsed_ms', 'error_ratio']);
+  assert.equal(FIELD_LIST.version, 'ml-feature-fields-v2');
+  assert.deepEqual(FIELD_LIST.fields.map(field => field.key), ['total_count', 'success_count', 'error_count', 'retry_count', 'elapsed_key_ratio', 'error_ratio']);
   for (const field of FIELD_LIST.fields) {
+    assert.equal('expression' in field, false);
+    // 키 비율은 목록에만 있는 필드다(소프트룰 등록 필드가 아님).
+    if (field.key === 'elapsed_key_ratio') continue;
     assert.equal(field.displayName, soft.get(field.key).displayName, field.key);
     assert.equal(field.unit, soft.get(field.key).unit, field.key);
-    assert.equal('expression' in field, false);
   }
-  assert.match(FIELD_LIST.fields.find(field => field.key === 'elapsed_ms').note, /END_TIME/);
+  const ratio = FIELD_LIST.fields.find(field => field.key === 'elapsed_key_ratio');
+  assert.deepEqual([ratio.displayName, ratio.unit], ['처리 시간(키 평소 대비 배수)', 'ratio']);
+  assert.match(ratio.note, /END_TIME/);
+  assert.equal(versionColumns(definitionsForFields(['elapsed_key_ratio'])[0].expression).requires_fit, true);
   assert.equal(FIELD_LIST.fields.find(field => field.key === 'total_count').note, null);
 });

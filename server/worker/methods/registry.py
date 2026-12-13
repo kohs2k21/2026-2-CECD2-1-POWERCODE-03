@@ -48,8 +48,9 @@ SOFT_RULE = {"displayName": CATEGORY_DISPLAY_NAMES["soft"],
              "maxRules": 32, "thresholdSerialization": "fixed-decimal-string"}
 SOFT_OPERATORS = ("gte", "gt", "lte", "lt")
 # 이상 징후 규칙의 창 규칙 종류(창 변화 규칙 robust z, rule-set.md v4 · trend-decision.md v2). 값의 원본은 `trend_rules`·
-# `trend_aggregation`이고 여기서는 카탈로그 블록으로 옮기기만 한다. 판정선 추천 매개변수 이름은 시계열 IF 예산 정책
-# (`train-alert-budget-v1`)과 같은 `alertBudgetPerDay`(하루 경보 묶음 예산), 정책 이름은 창 규칙용으로 따로 둔다.
+# `trend_aggregation`이고 여기서는 카탈로그 블록으로 옮기기만 한다. 판정선 추천 매개변수 이름은 행 모델 IF(`ml:iforest`) 예산 정책
+# (`train-alert-budget-v1`)과 같은 `alertBudgetPerDay`(하루 경보 묶음 예산, 같은 키 틈 10분 이하 = 한 묶음, 경보 1% 상한).
+# 범위·기본값(창 규칙 1~48·6, IF 1~1440·24)과 허용 수 계산·도달 불가 처리가 달라 정책 이름은 창 규칙용으로 따로 둔다.
 _TREND_RULE_DEFAULT_LOOKBACK = 30  # = trend_aggregation.DEFAULT_LOOKBACK_MINUTES
 
 
@@ -294,12 +295,18 @@ class MlMethod:
         return result_code_for(self.method_id)
 
     def resolve_parameters(self, parameters: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """기본값 위에 요청 값을 얹고 `parameterSchema`로 검증한다. 미지정 키는 기본값."""
+        """기본값 위에 요청 값을 얹고 `parameterSchema`로 검증한다. 미지정 키는 기본값.
+
+        조건부 키(`allOf` 규칙의 `then` 기본값, 예 IF `alertBudgetPerDay`)는 조건이 맞고 요청에 없을 때만 채운다."""
         if parameters is None:
             parameters = {}
         if not isinstance(parameters, Mapping):
             raise MethodParameterError("parameters_not_object")
         merged = {**(self.defaults or {}), **dict(parameters)}
+        validate_parameters(self.parameter_schema, merged)
+        for key, value, dependent, default in conditional_rules(self.parameter_schema):
+            if merged.get(key) == value and dependent not in merged:
+                merged[dependent] = default
         validate_parameters(self.parameter_schema, merged)
         return merged
 
@@ -316,8 +323,38 @@ class MlMethod:
         })
 
 
+def conditional_rules(schema: Mapping[str, Any]) -> list[tuple[str, Any, str, Any]]:
+    """`parameterSchema.allOf`의 조건부 키 규칙 → (조건 키, 조건 값, 딸린 키, 딸린 키 기본값) 목록.
+
+    받는 꼴은 하나뿐이다(JSON Schema 그대로 해석해도 뜻이 같다):
+    `{"if": {"properties": {K: {"const": V}}, "required": [K]}, "then": {"properties": {X: {"default": D}}},
+      "else": {"not": {"required": [X]}}}` — K가 V이면 X를 쓸 수 있고(없으면 D), 아니면 X를 보내면 안 된다.
+    다른 꼴은 이 검증기가 뜻을 보장할 수 없으므로 `unsupported_parameter_rule`로 거절한다.
+    """
+    rules = schema.get("allOf", [])
+    if not isinstance(rules, list):
+        raise MethodParameterError("unsupported_parameter_rule")
+    parsed = []
+    for rule in rules:
+        try:
+            assert isinstance(rule, Mapping) and set(rule) == {"if", "then", "else"}
+            condition, then, otherwise = rule["if"], rule["then"], rule["else"]
+            assert set(condition) == {"properties", "required"} and len(condition["properties"]) == 1
+            (key, expected), = condition["properties"].items()
+            assert set(expected) == {"const"} and condition["required"] == [key]
+            assert set(then) == {"properties"} and len(then["properties"]) == 1
+            (dependent, annotation), = then["properties"].items()
+            assert set(annotation) == {"default"} and otherwise == {"not": {"required": [dependent]}}
+            assert dependent in schema.get("properties", {}) and dependent not in schema.get("required", [])
+        except (AssertionError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise MethodParameterError("unsupported_parameter_rule") from exc
+        parsed.append((key, expected["const"], dependent, annotation["default"]))
+    return parsed
+
+
 def validate_parameters(schema: Mapping[str, Any], parameters: Mapping[str, Any]) -> None:
-    """카탈로그 `parameterSchema` 부분집합(type/const/enum/min/max/required/additionalProperties=false) 검증.
+    """카탈로그 `parameterSchema` 부분집합(type/const/enum/min/max/required/additionalProperties=false
+    + `conditional_rules`의 조건부 키) 검증.
 
     jsonschema 라이브러리 대신 쓰는 이유: 오류 코드를 키 단위로 고정하고, 런타임 의존을 늘리지 않기 위함.
     시험(`test_method_registry.py`)이 이 검증기와 jsonschema 결과가 같은지 대조한다.
@@ -357,19 +394,31 @@ def validate_parameters(schema: Mapping[str, Any], parameters: Mapping[str, Any]
                 raise MethodParameterError(f"parameter_below_minimum:{key}")
             if "exclusiveMaximum" in rule and value >= rule["exclusiveMaximum"]:
                 raise MethodParameterError(f"parameter_above_maximum:{key}")
+    for key, value, dependent, _default in conditional_rules(schema):
+        if parameters.get(key) != value and dependent in parameters:
+            raise MethodParameterError(f"parameter_not_applicable:{dependent}")
 
 
 IFOREST_THRESHOLD_POLICY = "train-internal-p99-v1"
+# 하루 경보 묶음 예산 판정선(model_adapters.alert_budget_threshold). 예산은 이 정책일 때만 받고, 없으면 24.
+IFOREST_ALERT_BUDGET_POLICY = "train-alert-budget-v1"
+IFOREST_ALERT_BUDGET_DEFAULT = 24
 IFOREST_DEFAULTS = {"n_estimators": 128, "max_samples": 512, "contamination": "auto", "random_state": 42,
                     "thresholdPolicy": IFOREST_THRESHOLD_POLICY}
+_IFOREST_COMMON_PROPERTIES = {"n_estimators": {"type": "integer", "minimum": 16, "maximum": 1024},
+                              "max_samples": {"type": "integer", "minimum": 64, "maximum": 4096},
+                              "contamination": {"const": "auto"},
+                              "random_state": {"type": "integer", "minimum": 0}}
 IFOREST_PARAMETER_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["n_estimators", "max_samples", "contamination", "random_state", "thresholdPolicy"],
-    "properties": {"n_estimators": {"type": "integer", "minimum": 16, "maximum": 1024},
-                   "max_samples": {"type": "integer", "minimum": 64, "maximum": 4096},
-                   "contamination": {"const": "auto"},
-                   "random_state": {"type": "integer", "minimum": 0},
-                   "thresholdPolicy": {"const": IFOREST_THRESHOLD_POLICY}},
+    "properties": {**_IFOREST_COMMON_PROPERTIES,
+                   "thresholdPolicy": {"enum": [IFOREST_THRESHOLD_POLICY, IFOREST_ALERT_BUDGET_POLICY]},
+                   "alertBudgetPerDay": {"type": "integer", "minimum": 1, "maximum": 1440}},
+    "allOf": [{"if": {"properties": {"thresholdPolicy": {"const": IFOREST_ALERT_BUDGET_POLICY}},
+                      "required": ["thresholdPolicy"]},
+               "then": {"properties": {"alertBudgetPerDay": {"default": IFOREST_ALERT_BUDGET_DEFAULT}}},
+               "else": {"not": {"required": ["alertBudgetPerDay"]}}}],
 }
 
 # 시계열 IF(`ml:trend-iforest`). 파라미터는 IF와 같은 범위이고 판정선 정책만 다르다(최소 경로 계획 4.1).
@@ -377,8 +426,9 @@ IFOREST_PARAMETER_SCHEMA = {
 TREND_IFOREST_THRESHOLD_POLICY = "trend-calibration-adaptive-v1"
 TREND_IFOREST_DEFAULTS = {**IFOREST_DEFAULTS, "thresholdPolicy": TREND_IFOREST_THRESHOLD_POLICY}
 TREND_IFOREST_PARAMETER_SCHEMA = {
-    **IFOREST_PARAMETER_SCHEMA,
-    "properties": {**IFOREST_PARAMETER_SCHEMA["properties"], "thresholdPolicy": {"const": TREND_IFOREST_THRESHOLD_POLICY}},
+    "type": "object", "additionalProperties": False,
+    "required": ["n_estimators", "max_samples", "contamination", "random_state", "thresholdPolicy"],
+    "properties": {**_IFOREST_COMMON_PROPERTIES, "thresholdPolicy": {"const": TREND_IFOREST_THRESHOLD_POLICY}},
 }
 # 창 변수 순서·창 규격(trend_aggregation 상수와 같음 — 시험이 대조). 레지스트리는 모듈 수준 import를 하지 않는다.
 TREND_FEATURE_NAMES = ("arrivals_w", "arrivals_5", "backlog_w", "fail_rate_w", "elapsed_p95_w", "elapsed_shift")
@@ -398,7 +448,7 @@ ML_METHODS: tuple[MlMethod, ...] = (
         IFOREST_PARAMETER_SCHEMA, "verified", dict(IFOREST_DEFAULTS),
         "server/worker/methods/registry.py IFOREST_DEFAULTS (= 7f24e03 server/worker/model_adapters.py:121-127)",
         {"unit": "process_row", "featureSet": "required", "numericOnly": True, "maxFeatures": 32, "minTrainRows": 600,
-         "fitOperations": ["group_median", "group_centered"]},
+         "fitOperations": ["group_median", "group_centered", "group_ratio"]},
         _source_ref("server/worker/model_adapters.py", "89-127"),
         adapter=MethodAdapter("model_adapters", "prepare_iforest", "train_iforest", "score_iforest"),
     ),
@@ -546,6 +596,12 @@ def validate_catalog(catalog: Mapping[str, Any]) -> None:
                   and not any(item["executable"].values()))
         if prefixed != (frame == "trend") and not legacy:
             raise CatalogRuleError(f"trend_prefix_mismatch:{method_id}")
+        try:
+            for _key, _value, dependent, default in conditional_rules(item["parameterSchema"]):
+                validate_parameters({"properties": {dependent: item["parameterSchema"]["properties"][dependent]}},
+                                    {dependent: default})
+        except MethodParameterError as exc:
+            raise CatalogRuleError(f"parameter_rule_invalid:{method_id}") from exc
         code = item.get("resultCode")
         if code != result_code_for(method_id):
             raise CatalogRuleError(f"result_code_mismatch:{method_id}")

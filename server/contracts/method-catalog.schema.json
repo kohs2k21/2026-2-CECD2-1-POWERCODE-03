@@ -210,7 +210,7 @@
             "numericOnly": {"type": "boolean"},
             "maxFeatures": {"type": "integer", "minimum": 1},
             "minTrainRows": {"type": "integer", "minimum": 1},
-            "fitOperations": {"type": "array", "items": {"enum": ["group_median", "group_centered"]}},
+            "fitOperations": {"type": "array", "items": {"enum": ["group_median", "group_centered", "group_ratio"]}},
             "fields": {"type": "array", "items": {"$ref": "#/$defs/text"}},
             "window": {"type": "object", "additionalProperties": false,
               "required": ["aggregationKey", "groupBy", "binMinutes", "allowedLatenessSec", "timezone", "featureRecipe",

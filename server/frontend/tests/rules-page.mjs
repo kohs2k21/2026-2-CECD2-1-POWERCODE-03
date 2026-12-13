@@ -831,6 +831,7 @@ console.log("rules page v3 ok");
   await act(async () => { view = create(React.createElement(TrendRecommendationView, { recommendation })); });
   const lines = view.root.findAll((node) => node.type === "li").map((node) => text(node.children));
   assert.deepEqual(lines.at(-1), "z 상한(10) 닿은 창 3개");
+  assert.ok(lines[0].includes("하루 경보 묶음 수(튜닝 / 검증)") && !lines[0].includes("묶음 수 수"), lines[0]);
   assert.equal(view.root.findAll((node) => node.type === "li" && node.props["data-trend-saturation"] !== undefined)[0].props.className, undefined, "same style as the recommended line");
   await act(async () => view.update(React.createElement(TrendRecommendationView, { recommendation: { ...recommendation, saturation: undefined } })));
   assert.equal(view.root.findAll((node) => node.type === "li" && node.props["data-trend-saturation"] !== undefined).length, 0, "no line without the value");

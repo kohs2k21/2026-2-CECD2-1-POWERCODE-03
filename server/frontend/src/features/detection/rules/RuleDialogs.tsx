@@ -204,7 +204,7 @@ const TrendRuleFields = ({ catalog, name, onAdd, onCancel }: { catalog: TrendRul
           </NativeSelect>
         </div>
         <div className="grid gap-2">
-          <Label htmlFor="trend-rule-budget">하루 경보 묶음</Label>
+          <Label htmlFor="trend-rule-budget">하루 경보 묶음 수</Label>
           <Input id="trend-rule-budget" type="number" min={budgetRange.minimum} max={budgetRange.maximum} step={1} value={budget} disabled={jobId !== null}
             aria-invalid={!budgetValid} onChange={(event) => setBudget(event.target.value)} />
         </div>

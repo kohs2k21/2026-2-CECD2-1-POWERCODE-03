@@ -37,7 +37,7 @@ export const TREND_TERM = "창 변화 규칙(robust z)";
 export const trendFeatureText = (lookbackMinutes: number | null | undefined) => `창 특성 6개 · ${lookbackMinutes ?? "—"}분`;
 export const trendConditionText = (threshold: number | string) => `최대 |z| ≥ ${numberLabel(threshold)}`;
 export const TREND_RUN_TERM = "기준 학습 실행";
-export const TREND_EPISODES_TERM = "하루 경보 묶음(튜닝 / 검증)";
+export const TREND_EPISODES_TERM = "하루 경보 묶음 수(튜닝 / 검증)";
 /** 판정선 범위(카탈로그 thresholdRange와 같음). */
 export const TREND_THRESHOLD_MAX = 10;
 /** 관계 규칙 종류 화면 이름(rule-candidates-ui.md 8절 용어 — candidateLabels.ts kindLabels와 같은 이름, 허용 분기 포함). */

@@ -23,8 +23,9 @@ adapter). from adapter는 대조하지 않고 분포(`fromAdapterTypes`)만 남�
 transaction_id COLLATE "C" 순)를 거래 키로 합쳐 거래 1건씩 처리하고 2회 통과한다(STREAM_DESIGN). 결과 JSON은 스트리밍 전환
 전 메모리 일괄 구현과 같다(tests/relation_candidates_oracle.py와 비교 시험). 예외는 thresholdCandidates의
 limitation 문구·limitationRefs 두 필드뿐(오라클 고정 뒤 화면 문구 정리).
-`protocolPathDrafts`: 인터페이스별 관측 채널 경로 초안(프로토콜 설정 [관측 경로로 초안 만들기]용, 집계만 — 판정은 Detector).
-정의는 Detector `contracts/protocol-rules.md` 3·9절, 구현 `trainer/protocol_paths.py`. 통과 1에서 거래마다 함께 센다.
+`protocolStageDrafts`: 인터페이스별 단계 구성 초안(프로토콜 설정 초안용, 집계만 — 판정은 Detector). 정의는
+`contracts/trainer-service.md` `protocolStageDrafts` 절, 구현 `trainer/protocol_stages.py`(구성 만들기는 Detector와 같은 함수).
+통과 1에서 거래마다 함께 센다. 이전 경로 초안 `protocolPathDrafts`(`trainer/protocol_paths.py`)는 더 만들지 않는다.
 """
 from __future__ import annotations
 
@@ -216,7 +217,7 @@ class ProcessRow:
     raw: Mapping[str, Any] = field(default_factory=dict)
     label: str | None = None
     split: str = "train"
-    channel_id: str | None = None  # protocolPathDrafts 전용(관계 후보 계산은 읽지 않음)
+    channel_id: str | None = None  # 프로토콜 초안 전용(관계 후보 계산은 읽지 않음)
 
 
 @dataclass(frozen=True)
@@ -229,8 +230,9 @@ class TransactionRow:
     interface_id: str | None
     status: str | None = None
     retry_count: Any = None
-    start_channel_id: str | None = None  # protocolPathDrafts endpoint_mismatch 정보 전용
+    start_channel_id: str | None = None  # 이전 경로 초안(protocol_paths) endpoint_mismatch 정보 전용
     end_channel_id: str | None = None
+    process_count: str | None = None  # `process_count::text`, protocolStageDrafts 전용(protocol-rules.md 11절)
 
 
 @dataclass(frozen=True)
@@ -328,7 +330,7 @@ def select_transaction_row(items: Sequence[TransactionRow]) -> tuple[Transaction
     """같은 거래 ID의 TRANSACTION 행(실행마다 최신 리비전, 1건 이상) → (대표 행, 모호). TRANSACTION_ROW_RULE.
 
     실행이 하나면 그 행. 여럿이면 retry_count가 가장 큰 실행. 여럿인데 가장 큰 번호가 2건 이상·번호가 숫자 아님·
-    execution id 없는 행이 있으면 모호(대표 None). protocolPathDrafts도 이 함수로 대표 행을 고른다.
+    execution id 없는 행이 있으면 모호(대표 None). 프로토콜 초안도 이 함수로 대표 행을 고른다.
     """
     chosen, ambiguous = items[0], False
     if len(items) > 1:
@@ -1111,7 +1113,11 @@ STREAM_ITERSIZE = 5000
 
 
 def parse_input(spec: Mapping[str, Any]) -> dict[str, Any]:
-    allowed = {"kind", "snapshotId", "sourceId", "excludeProcessIds", "handoffMismatchSuffixPatterns"}
+    """작업 입력 검사(trainer-service.md). `protocolOptions`(12/14)는 rule-set.md v5.2와 같은 규칙, 없으면 기본 끝말."""
+    from detector.stage_composition import DEFAULT_AUXILIARY_SUFFIXES, valid_auxiliary_suffixes
+
+    allowed = {"kind", "snapshotId", "sourceId", "excludeProcessIds", "handoffMismatchSuffixPatterns",
+               "protocolOptions"}
     if not isinstance(spec, Mapping) or set(spec) - allowed:
         raise ValueError("relation_input_invalid")
     try:
@@ -1125,8 +1131,13 @@ def parse_input(spec: Mapping[str, Any]) -> dict[str, Any]:
             len(set(exclude)) != len(exclude) or not isinstance(patterns, list):  # 원소 검사는 compile_suffix_patterns
         raise ValueError("relation_input_invalid")
     compile_suffix_patterns(patterns)
+    options = spec.get("protocolOptions", {"auxiliarySuffixes": list(DEFAULT_AUXILIARY_SUFFIXES)})
+    if not isinstance(options, Mapping) or set(options) != {"auxiliarySuffixes"} or \
+            not valid_auxiliary_suffixes(options["auxiliarySuffixes"]):
+        raise ValueError("relation_input_invalid")
     return {"snapshotId": snapshot_id, "sourceId": source_id, "excludeProcessIds": exclude,
-            "handoffMismatchSuffixPatterns": patterns}
+            "handoffMismatchSuffixPatterns": patterns,
+            "protocolOptions": {"auxiliarySuffixes": list(options["auxiliarySuffixes"])}}
 
 
 def train_bundle(key: str | None, processes: Sequence[ProcessRow], transactions: list[TransactionRow],
@@ -1173,7 +1184,8 @@ _MEMBER_TX = """SELECT p2.transaction_id FROM data_snapshot_members AS m2
 _T_SOURCE = "data_transactions AS t JOIN data_observations AS o ON o.id = t.observation_id"
 _T_WHERE = f"""o.source_id = %(source)s AND o.layer = 'T' AND o.persisted_at <= %(cutoff)s
                AND t.transaction_id IN ({_MEMBER_TX})"""
-_T_SELECT = "t.transaction_id, t.interface_id, t.status, t.retry_count, t.start_channel_id, t.end_channel_id"
+_T_SELECT = ("t.transaction_id, t.interface_id, t.status, t.retry_count, t.start_channel_id, t.end_channel_id, "
+             "t.process_count::text")
 _M_SOURCE = "data_messages AS d JOIN data_observations AS o ON o.id = d.observation_id"
 _M_WHERE = f"""o.source_id = %(source)s AND o.layer = 'M' AND o.persisted_at <= %(cutoff)s
                AND d.transaction_id IN ({_MEMBER_TX})"""
@@ -1249,19 +1261,21 @@ def _db_bundles(conn: Any, params: Mapping[str, Any], pass_no: int) -> Iterable[
 def stream_result(make_bundles: Callable[[], Iterable[TxBundle]], parsed: Mapping[str, Any], *, job_id: Any,
                   source_id: Any, selection: Mapping[str, Any], raw_counts: Mapping[str, int],
                   superseded: Mapping[str, int], generated_at: datetime | None = None) -> dict[str, Any]:
-    """묶음 스트림 → 결과 JSON(오라클 build_result와 같은 모양·값 + 끝 키 protocolPathDrafts).
+    """묶음 스트림 → 결과 JSON(오라클 build_result와 같은 모양·값 + 끝 키 protocolStageDrafts).
 
-    처리 시간 표본·프로토콜 경로 초안은 통과 1에서 묶음마다 함께 모은다.
+    처리 시간 표본·프로토콜 단계 구성 초안은 통과 1에서 묶음마다 함께 모은다.
     """
-    from trainer.protocol_paths import ProtocolPathDrafts
+    from detector.stage_composition import DEFAULT_AUXILIARY_SUFFIXES
+    from trainer.protocol_stages import ProtocolStageDrafts
 
     excluded_values = set(parsed["excludeProcessIds"])
     thresholds_acc = ThresholdAccumulator()
-    path_drafts = ProtocolPathDrafts()
+    options = parsed.get("protocolOptions") or {"auxiliarySuffixes": list(DEFAULT_AUXILIARY_SUFFIXES)}
+    stage_drafts = ProtocolStageDrafts(options["auxiliarySuffixes"])
     tally = Counter()
 
     def first_pass(bundle: TxBundle) -> None:
-        path_drafts.add(bundle)  # excludeProcessIds와 무관하게 train PROCESS 행 전부(Detector 경로 정의와 같은 입력)
+        stage_drafts.add(bundle)  # excludeProcessIds와 무관하게 train PROCESS 행 전부(Detector 판정과 같은 입력)
         tally["train"] += len(bundle.processes)
         rows = [row for row in bundle.processes if row.process_id not in excluded_values]
         tally["elapsedProcessIdAbsent"] += sum(graph_value_absent(row.process_id) for row in rows)
@@ -1319,8 +1333,8 @@ def stream_result(make_bundles: Callable[[], Iterable[TxBundle]], parsed: Mappin
         "counts": {"approvable": mined["candidateCounts"]["approvable"], "relationNotes": len(mined["relationNotes"]),
                    "thresholdCandidateCount": sum(item["status"] == "candidate" for item in thresholds),
                    "thresholdItems": len(thresholds)},
-        # 오라클 고정 뒤 더한 항목. 맨 끝 키로 둬 기존 항목의 순서·값을 바꾸지 않는다.
-        "protocolPathDrafts": path_drafts.result(),
+        # 오라클 고정 뒤 더한 항목. 맨 끝 키로 둬 기존 항목의 순서·값을 바꾸지 않는다(12/14부터 경로 초안 대신 단계 구성 초안).
+        "protocolStageDrafts": stage_drafts.result(),
     }
 
 

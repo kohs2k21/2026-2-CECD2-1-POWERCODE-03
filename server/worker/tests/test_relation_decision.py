@@ -378,9 +378,11 @@ class Reading(unittest.TestCase):
     def test_keyed_focus_picks_largest_retry_and_marks_truncation(self):
         many = [process_values(process_row(f"00000000-0000-4000-8000-{n:012d}", f"P{n}", "NONE", focus=n == 1))
                 for n in range(1, 202)]
-        top = [(TX_OBS, "1", "2", "TX-1", "IF_A", "CH_A", "CH_B", "F", "E901", False, 3, 0, 0, 0, "IF_A", "IF_A"),
-               ("00000000-0000-4000-8000-000000000091", "1", "1", "TX-1", "IF_A", "CH_A", "CH_B", "S", "0000", False,
-                3, 0, 0, 0, "IF_A", "IF_A")]
+        # 행 10열(끝 processCount `::text`) + 창 집계 10열(끝 세 열 = PROCESS_COUNT 유효하지 않은 실행 수·유효 최소·최대).
+        top = [(TX_OBS, "1", "2", "TX-1", "IF_A", "CH_A", "CH_B", "F", "E901", "2.0", False, 3, 0, 0, 0, "IF_A", "IF_A",
+                0, "2.0", "3"),
+               ("00000000-0000-4000-8000-000000000091", "1", "1", "TX-1", "IF_A", "CH_A", "CH_B", "S", "0000", "3",
+                False, 3, 0, 0, 0, "IF_A", "IF_A", 0, "2.0", "3")]
         conn = FakeConn2([(READ_AT, "TX-1"), many, [], top])
         relation_inputs = read_relation_inputs(conn, uuid.uuid4(), uuid.UUID(FOCUS))
         self.assertEqual(relation_inputs.processes_truncated, True)
@@ -393,10 +395,25 @@ class Reading(unittest.TestCase):
         self.assertEqual({key: conn.cur.executed[3][1][key] for key in ("read_at", "settle", "trim", "null_mark")},
                          {"read_at": READ_AT, "settle": 30, "trim": " \t\r\n", "null_mark": "\\N"})
         self.assertEqual(relation_inputs.common_interface_id, "IF_A")
-        top = [(*row[:9], True, *row[10:]) for row in top]
+        # PROCESS_COUNT(protocol-rules.md 11절): 대표 행 값("2.0" → 2). 실행끼리 값이 달라 모든 실행 공통 값은 없음.
+        self.assertEqual((relation_inputs.process_count, relation_inputs.common_process_count), (2, None))
+        self.assertIsNone(relation_inputs.graph["nodes"][0].get("processCount"))
+        top = [(*row[:10], True, *row[11:]) for row in top]
         confirmed = read_relation_inputs(FakeConn2([(READ_AT, "TX-1"), many, [], top]), uuid.uuid4(), uuid.UUID(FOCUS))
         self.assertTrue(confirmed.transaction_confirmed)
         self.assertTrue(confirmed.evidence()["transaction"]["arrivalConfirmed"])
+        # 대표 행 모호(가장 큰 재시도 번호 2건): 모든 실행 값이 유효하고 정수로 같을 때만("2"·"2.0") 그 값.
+        tied = [(*row[:2], "2", *row[3:9], value, *row[10:17], invalid, "2", "2.0")
+                for row, value, invalid in ((top[0], "2", 0), (top[1], "2.0", 0))]
+        ambiguous = read_relation_inputs(FakeConn2([(READ_AT, "TX-1"), many, [], tied]), uuid.uuid4(),
+                                         uuid.UUID(FOCUS))
+        self.assertEqual((ambiguous.transaction, ambiguous.transaction_ambiguous, ambiguous.process_count),
+                         (None, True, 2))
+        # 실행 하나라도 유효하지 않으면(NULL·0·2.5·NaN) 없음.
+        tied = [(*row[:17], 1, "2", "2.0") for row in tied]
+        ambiguous = read_relation_inputs(FakeConn2([(READ_AT, "TX-1"), many, [], tied]), uuid.uuid4(),
+                                         uuid.UUID(FOCUS))
+        self.assertEqual((ambiguous.transaction_ambiguous, ambiguous.process_count), (True, None))
         # 거래 행 조회 열 수가 코드의 열 이름 목록과 다르면 위치로 짐작하지 않고 시도 실패.
         with self.assertRaisesRegex(ValueError, "^relation_transaction_columns_mismatch$"):
             read_relation_inputs(FakeConn2([(READ_AT, "TX-1"), many, [], [row[:-1] for row in top]]), uuid.uuid4(),

@@ -47,7 +47,7 @@ def mine_relations(*args, **kwargs):
 
 
 # 오라클의 thresholdCandidates는 limitation·limitationRefs 두 필드만 현재 값으로 맞춘다(오라클 고정 뒤 화면 문구 정리).
-# 오라클 뒤에 더한 protocolPathDrafts만 비교에서 빼고, 돌려주는 결과에는 그대로 둔다.
+# 오라클 뒤에 더한 프로토콜 초안(protocolStageDrafts)만 비교에서 빼고, 돌려주는 결과에는 그대로 둔다.
 def build_result(*args, **kwargs):
     result = current.build_result(*args, **kwargs)
     _same_as_oracle("build_result", without_protocol_drafts(result),

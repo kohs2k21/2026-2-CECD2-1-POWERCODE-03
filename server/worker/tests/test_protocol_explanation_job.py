@@ -37,6 +37,9 @@ DRAFTS = {"version": 1, "parameters": {"minTransactions": 30, "rarePercent": 1},
 PERIOD = {"from": "2026-01-05T00:00:00.000Z", "until": "2026-01-19T00:00:00.000Z"}
 RULES = [{"id": "hard:proto-0000abcd", "interfaceId": "IF_PAY", "enabled": True, "severity": "critical",
           "paths": [{"channels": ["GW", "CORE"]}]}]
+STAGE_RULE = {"id": "hard:proto-0000abcd", "interfaceId": "IF_PAY", "enabled": True, "severity": "critical",
+              "stages": [{"processId": "IF_PAY_PR001", "dependsOn": None, "adapterType": "DB", "channelId": "GW"}],
+              "compositions": [["IF_PAY_PR001"]], "confirmedAnomalies": []}
 REVIEW = {"version": 1, "kind": "path_unmatched", "interfaceId": "IF_PAY", "protocolRuleId": "hard:proto-0000abcd",
           "ruleSetRevision": 7, "routes": [{"channels": ["GW", "AUX", "CORE"], "pathKey": "GW:AUX:CORE", "matched": False}],
           "routesReason": None}
@@ -190,7 +193,12 @@ class SourceTests(unittest.TestCase):
                            {**DRAFTS["interfaces"][0], "status": "weird"}]}), "rules": (RULES,)}),
                        (alert_spec(), {"decision": (None,)}),
                        (alert_spec(), {"decision": ({**REVIEW, "version": 2},), "rules": (RULES,)}),
-                       (alert_spec(), {"decision": (REVIEW,), "rules": None})]  # 불일치 알림인데 리비전 항목 없음
+                       (alert_spec(), {"decision": (REVIEW,), "rules": None}),  # 불일치 알림인데 리비전 항목 없음
+                       # 12/14 새 형식(단계 구성)은 지원하지 않는다(protocol-explanation-job.md): 경로 초안 키가 없는 새 후보
+                       # 결과, 새 형식 항목(paths 없음)은 사실 없음으로 끝난다.
+                       (observed_spec(), {"job": job_row(drafts=None), "rules": ([STAGE_RULE],)}),
+                       (observed_spec(), {"job": job_row(), "rules": ([STAGE_RULE],)}),
+                       (alert_spec(), {"decision": (REVIEW,), "rules": ([STAGE_RULE],)})]
         for spec, rows in unavailable:
             with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "^protocol_explanation_facts_unavailable$"):
                 facts_of(spec, rows)

@@ -69,9 +69,11 @@ def seed(conn, source_id):
         tx = f"TX-{index:04d}"
         at = base + timedelta(seconds=index)
         if index != 8:  # TX-0008: TRANSACTION 행 없음 → interface 미정(undetermined로 셈, 추정 안 함)
+            # process_count: 단계 구성 초안(protocolStageDrafts)의 완결 거래 판단(행 2개 = 단계 2개).
             _ingest(conn, source_id, "T", f"T:{tx}", {"transaction_id": tx, "interface_id": "IF_A",
                                                       "status": "F" if index == 5 else "S",
-                                                      "start_channel_id": "CH_A", "end_channel_id": "CH_B"}, at)
+                                                      "start_channel_id": "CH_A", "end_channel_id": "CH_B",
+                                                      "process_count": 2}, at)
         steps = [("IF_A_PR001", "NONE", 0), ("IF_A_PR002", "IF_A_PR001", 0)]
         if index == 5:  # 필수 단계 누락
             steps = steps[:1]
@@ -206,16 +208,24 @@ def main() -> None:
     assert json.dumps(json.loads(json.dumps(expected)), sort_keys=True, ensure_ascii=False) == \
         json.dumps(without_protocol_drafts(result, last=False), sort_keys=True, ensure_ascii=False), \
         "streaming job result differs from oracle"
-    # protocolPathDrafts(오라클 뒤 추가): DB 경로가 channel_id·start/end_channel_id를 읽어 경로를 센다.
-    # 34거래 중 TX-0005(단계 1개, 끝 채널 CH_A ≠ CH_B)·TX-0009(STUB도 경로에 포함 — excludeProcessIds 미적용)는 다른 경로.
-    # 제외는 거래 단위(TX-0008 거래 행 없음), TRANSACTION_ID 없는 PROCESS 1행은 행 수로 따로.
-    assert (result["protocolPathDrafts"]["excludedReasons"], result["protocolPathDrafts"]["transactionIdMissingRows"]) \
-        == ({"no_transaction_row": 1}, 1), result["protocolPathDrafts"]
-    drafts = result["protocolPathDrafts"]["interfaces"]
-    assert [(d["interfaceId"], d["status"], d["pathTransactions"], d["endpoints"]["mismatch"],
-             [(p["pathKey"], p["transactions"]) for p in d["paths"]], d["omittedPaths"]) for d in drafts] == \
-        [("IF_A", "draft", 34, 1, [("CH_A:CH_B", 32), ("CH_A", 1), ("CH_A:CH_B:CH_B", 1)],
-          {"paths": 0, "transactions": 0})], drafts
+    # protocolStageDrafts(오라클 뒤 추가, 12/14부터 경로 초안 대신): DB 경로가 channel_id·adapter_type·process_count를 읽는다.
+    # 34거래 중 TX-0005(단계 1개 < PROCESS_COUNT 2)는 stages_incomplete, TX-0009의 IF_A_STUB은 보조 후보(_STUB, 전체 3단계
+    # ≠ 2)라 비교에서 빠져 완결 거래 — excludeProcessIds(IF_A_STUB)는 초안에 적용하지 않는다(보조 목록에 남음).
+    # 제외는 거래 단위(TX-0008 거래 행 없음), TRANSACTION_ID 없는 PROCESS 1행은 행 수로 따로. 이전 경로 초안 키는 없다.
+    stage_drafts = result["protocolStageDrafts"]
+    assert "protocolPathDrafts" not in result
+    assert (stage_drafts["version"], stage_drafts["parameters"]["auxiliarySuffixes"], stage_drafts["excludedReasons"],
+            stage_drafts["transactionIdMissingRows"]) == \
+        (1, ["_STUB", "_DEV", "_GW"], {"no_transaction_row": 1, "stages_incomplete": 1}, 1), stage_drafts
+    assert [(d["interfaceId"], d["status"], d["transactions"], d["completeTransactions"], d["excludedReasons"],
+             d["auxiliary"], [(s["processId"], s["dependsOn"], s["adapterType"], s["channelId"], s["transactions"])
+                              for s in d["stages"]],
+             [(c["processIds"], c["transactions"], c["rare"]) for c in d["compositions"]])
+            for d in stage_drafts["interfaces"]] == \
+        [("IF_A", "draft", 34, 33, {"stages_incomplete": 1},
+          {"transactions": 1, "processIds": ["IF_A_STUB"], "omittedProcessIds": 0},
+          [("IF_A_PR001", None, "DB", "CH_A", 33), ("IF_A_PR002", "IF_A_PR001", "DB", "CH_B", 33)],
+          [(["IF_A_PR001", "IF_A_PR002"], 33, False)])], stage_drafts["interfaces"]
     print("relation candidates integration passed:", json.dumps(result["counts"], sort_keys=True))
 
 

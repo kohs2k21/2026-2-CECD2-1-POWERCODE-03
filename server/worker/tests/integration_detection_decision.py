@@ -1603,6 +1603,93 @@ def rule_set_v3_protocol(conn, sid):
     print("PASS (v3) 저장 검증을 거치지 않은 프로토콜 항목은 시도 실패(invalid_protocol_rule)")
 
 
+def rule_set_v5_protocol(conn, sid):
+    """protocol-rules.md 11~19절: 룰 세트 v5 새 형식 항목·처음 보는 인터페이스를 실제 DB 입력·실제 권한(detector)으로 판정한다.
+
+    거래 행 process_count(numeric `::text`)·보조 끝말(protocolOptions)·review v2 저장·v5 시도 실패 코드를 본다.
+    """
+    unregistered = {"id": "hard:unregistered-interface", "enabled": True, "severity": "warning"}
+    entry = {"id": "hard:proto-0000000c", "interfaceId": "IF_S", "severity": "critical", "enabled": True,
+             "stages": [{"processId": "IF_S_PR001", "dependsOn": None, "adapterType": "DB.READER", "channelId": "CH_A"},
+                        {"processId": "IF_S_PR002", "dependsOn": "IF_S_PR001", "adapterType": "DB.WRITER",
+                         "channelId": "CH_B"}],
+             "compositions": [["IF_S_PR001", "IF_S_PR002"]], "confirmedAnomalies": [], "source": {"kind": "draft"}}
+    v5 = {"relationRules": [], "protocolRules": [entry], "trendRules": [],
+          "protocolOptions": {"auxiliarySuffixes": ["_AUX"]}}
+    save_rule_set(conn, hard=[*hard_rules(), unregistered], version=5, extra=v5)
+
+    def settled_transaction(transaction, interface, count):
+        row = observe_layer(conn, sid, "T", {"transaction_id": transaction, "status": "S", "response_code": "0000",
+                                             "retry_count": "0", "interface_id": interface, "process_count": count})
+        conn.execute("UPDATE data_observations SET persisted_at=clock_timestamp()-interval '1 minute' WHERE id=%s",
+                     (row.observation_id,))
+        conn.commit()
+        return row
+
+    transaction = f"TXS-{uuid.uuid4()}"
+    tx_row = settled_transaction(transaction, "IF_S", "2.0")
+    observe(conn, sid, f"v5-proto-first-{uuid.uuid4()}", {
+        **RAW, "transaction_id": transaction, "process_id": "IF_S_PR001", "depend_process_id": "NONE",
+        "adapter_type": "DB.READER", "channel_id": "CH_A"})
+    # 보조 끝말(_AUX) 단계: 전체 3단계 ≠ PROCESS_COUNT 2라 비교에서 빠진다(기본 끝말이면 보통 단계라 행 수가 맞지 않음).
+    observe(conn, sid, f"v5-proto-aux-{uuid.uuid4()}", {
+        **RAW, "transaction_id": transaction, "process_id": "IF_S_PR003_AUX", "depend_process_id": "IF_S_PR002",
+        "adapter_type": "HTTP", "channel_id": "CH_X"})
+    # 판정 PROCESS(가장 늦게 끝남): 어댑터가 등록 정의와 다르다 → 정상 + 확인 필요(stage_changed).
+    row = judge_as_detector(conn, sid, "v5-proto", {
+        "transaction_id": transaction, "process_id": "IF_S_PR002", "depend_process_id": "IF_S_PR001",
+        "adapter_type": "DB.UPDATER", "channel_id": "CH_B", "end_time_raw": "2026-01-01 00:00:09"})
+    evidence = row[5]
+    proto = method(evidence, entry["id"])
+    key = "IF_S_PR001::DB.READER:CH_A|IF_S_PR002:IF_S_PR001:DB.UPDATER:CH_B"
+    assert (proto["status"], proto["anomalous"], proto["code"], proto["methodVersion"]) == (
+        "succeeded", False, None, "protocol-stages-v1"), proto
+    assert proto["evidence"] == [{"interfaceMatched": True, "review": "stage_changed", "compositionKey": key,
+                                  "steps": [f"process:{transaction}:IF_S_PR001", f"process:{transaction}:IF_S_PR002"],
+                                  "auxiliarySteps": [f"process:{transaction}:IF_S_PR003_AUX"]}], proto
+    review = evidence["protocolReview"]
+    assert review == {
+        "version": 2, "kind": "stage_changed", "level": "review", "interfaceId": "IF_S", "protocolRuleId": entry["id"],
+        "ruleSetRevision": evidence["ruleSetRevision"], "transactionObservationId": str(tx_row.observation_id),
+        "compositionKey": key,
+        "stages": [{"processId": "IF_S_PR001", "dependsOn": None, "adapterType": "DB.READER", "channelId": "CH_A",
+                    "status": "known"},
+                   {"processId": "IF_S_PR002", "dependsOn": "IF_S_PR001", "adapterType": "DB.UPDATER",
+                    "channelId": "CH_B", "status": "changed",
+                    "registered": {"dependsOn": "IF_S_PR001", "adapterType": "DB.WRITER", "channelId": "CH_B"}}],
+        "auxiliary": ["IF_S_PR003_AUX"], "processCount": 2, "stagesReason": None}, review
+    # 프로토콜 방법은 정상이라 판정 근거가 되지 않는다(등급은 다른 방법 결과에 따름 — ML 모델 상태와 무관하게 본다).
+    assert entry["id"] not in (evidence["composite"].get("basisMethods") or []), evidence["composite"]
+    print("PASS (v5) 새 형식 항목: 단계 정의 변경 → 정상 + protocolReview v2(stage_changed), 보조 단계 제외, "
+          "PROCESS_COUNT numeric '2.0' → 2")
+
+    other = f"TXN-{uuid.uuid4()}"
+    settled_transaction(other, "IF_NEW5", "1")
+    lone = judge_as_detector(conn, sid, "v5-proto-u", {"transaction_id": other, "process_id": "IF_N_PR001",
+                                                       "depend_process_id": "NONE", "adapter_type": "HTTP",
+                                                       "channel_id": "CH_A"})
+    new = method(lone[5], "hard:unregistered-interface")
+    assert (new["status"], new["anomalous"], new["methodVersion"]) == (
+        "succeeded", False, "unregistered-interface-v2"), new
+    assert "hard:unregistered-interface" not in (lone[5]["composite"].get("basisMethods") or []), lone[5]["composite"]
+    assert (lone[5]["protocolReview"]["version"], lone[5]["protocolReview"]["kind"],
+            lone[5]["protocolReview"]["protocolRuleId"], lone[5]["protocolReview"]["compositionKey"],
+            lone[5]["protocolReview"]["processCount"]) == (
+        2, "interface_new", None, "IF_N_PR001::HTTP:CH_A", 1), lone[5]["protocolReview"]
+    print("PASS (v5) 처음 보는 인터페이스 → 정상 + protocolReview v2(interface_new), methodVersion unregistered-interface-v2")
+
+    save_rule_set(conn, hard=[*hard_rules(), unregistered], version=5, extra={
+        **v5, "protocolRules": [{**entry, "enabled": False, "compositions": [["IF_S_PR009"]]}]})
+    assert_fail_closed(conn, sid, "invalid_protocol_rule:hard:proto-0000000c", "v5-proto-bad")
+    save_rule_set(conn, hard=hard_rules(), version=5, extra={**v5, "protocolOptions": {"auxiliarySuffixes": ["_A", "_A"]}})
+    assert_fail_closed(conn, sid, "invalid_rule_set_snapshot:protocolOptions", "v5-proto-options")
+    save_rule_set(conn, hard=hard_rules(), version=4, extra=v5)
+    assert_fail_closed(conn, sid, "protocol_stages_require_v5", "v5-proto-v4-row")
+    save_rule_set(conn)
+    print("PASS (v5) 꺼진 새 형식 항목도 판독(invalid_protocol_rule), protocolOptions 판독 실패, "
+          "v4 행의 새 형식 → protocol_stages_require_v5")
+
+
 def judge_row_matches_v04(conn, sid, model_config):
     """비교 평가 종합 경로(pin_fixed_state → load_models → plan_relations → judge_row)가 같은 입력에서 v04 시도가
     저장한 판정과 같다: methodResults(elapsedMs 제외)·categoryResults·composite(firstAnomalyElapsedMs 제외)·relationNotes.
@@ -1710,6 +1797,7 @@ def main():
         rule_set_v3_transaction(conn, sid)
         rule_set_v3_relations(conn, sid)
         rule_set_v3_protocol(conn, sid)
+        rule_set_v5_protocol(conn, sid)
         judge_row_matches_v04(conn, sid, model_config)
     print("PASS integration_detection_decision")
 

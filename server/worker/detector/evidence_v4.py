@@ -110,8 +110,15 @@ def check_final(methods: list[Mapping[str, Any]], hard_rules: HardRuleSelection,
 
 
 def _protocol_hit(methods: list[Mapping[str, Any]], review: Mapping[str, Any]) -> bool:
-    """protocolReview가 가리키는 방법(항목 id, 미등록이면 내장 규칙)이 최종 결과에서 T인가."""
+    """protocolReview가 가리키는 방법(항목 id, 미등록이면 내장 규칙)의 최종 결과가 그 review를 낸 결과와 같은가.
+
+    v1(이전 형식·v1~v4 미등록): T일 때(5.3). v2(새 형식·v5 미등록): succeeded·anomalous false일 때(protocol-rules.md 17절 —
+    시간 초과·슬롯 부족으로 not_ready·failed가 되면 두지 않는다).
+    """
     method_id = review.get("protocolRuleId") or UNREGISTERED_INTERFACE
+    if review.get("version") == 2:
+        return any(method["methodId"] == method_id and method["status"] == "succeeded" and
+                   method["anomalous"] is False for method in methods)
     return any(method["methodId"] == method_id and method["anomalous"] is True for method in methods)
 
 

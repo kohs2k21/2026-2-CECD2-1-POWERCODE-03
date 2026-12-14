@@ -168,14 +168,17 @@ def oracle_thresholds_with_current_limitation(thresholds):
     return items
 
 
-def without_protocol_drafts(result, *, last=True):
-    """오라클 비교용: 오라클 고정 뒤 결과 맨 끝에 더한 protocolPathDrafts 하나만 뺀다(나머지 키·순서는 그대로 엄격 비교).
+DRAFTS_KEY = "protocolStageDrafts"  # 12/14부터 이전 경로 초안(protocolPathDrafts) 대신 이 키 하나
 
-    last=False는 jsonb 왕복 결과(키 순서 보존 안 됨, 통합 시험)용 — 키가 있는지만 본다.
+
+def without_protocol_drafts(result, *, last=True):
+    """오라클 비교용: 오라클 고정 뒤 결과 맨 끝에 더한 프로토콜 초안 키 하나만 뺀다(나머지 키·순서는 그대로 엄격 비교).
+
+    last=False는 jsonb 왕복 결과(키 순서 보존 안 됨, 통합 시험)용 — 키가 있는지만 본다. 이전 경로 초안 키는 없어야 한다.
     """
-    if "protocolPathDrafts" not in result or (last and list(result)[-1] != "protocolPathDrafts"):
-        raise AssertionError("protocolPathDrafts must be the last result key")
-    return {key: value for key, value in result.items() if key != "protocolPathDrafts"}
+    if DRAFTS_KEY not in result or (last and list(result)[-1] != DRAFTS_KEY) or "protocolPathDrafts" in result:
+        raise AssertionError(f"{DRAFTS_KEY} must be the last result key (and protocolPathDrafts absent)")
+    return {key: value for key, value in result.items() if key != DRAFTS_KEY}
 
 
 def as_json(value):
@@ -194,7 +197,7 @@ class StreamingRegressionTests(unittest.TestCase):
         self.assertEqual(as_json(without_protocol_drafts(in_memory)), as_json(expected))
         self.assertEqual(as_json(without_protocol_drafts(streamed)), as_json(expected))
         # 새 항목은 메모리 진입점과 스트리밍이 같아야 한다(오라클에는 없음).
-        self.assertEqual(as_json(in_memory["protocolPathDrafts"]), as_json(streamed["protocolPathDrafts"]))
+        self.assertEqual(as_json(in_memory[DRAFTS_KEY]), as_json(streamed[DRAFTS_KEY]))
         self.assertEqual(expected["excluded"]["supersededRevisions"],
                          {"process": len(range(0, count, 101)), "transaction": len([i for i in range(0, count, 151)
                                                                                    if i % 131]),

@@ -1,19 +1,17 @@
-"""프로토콜 경로 초안(`protocolPathDrafts`, recommend_relations 결과 항목) 단위 시험.
+"""이전 프로토콜 경로 초안(`protocolPathDrafts`, trainer/protocol_paths.py) 단위 시험.
 
+12/14부터 recommend_relations 결과는 경로 초안 대신 `protocolStageDrafts`를 낸다(test_protocol_stage_drafts.py). 이 모듈은
+옛 작업 결과의 정의로 남아 있고(trainer-service.md "(옛 결과)" 항목) 실험 스크립트가 직접 부르므로 집계 함수 시험만 둔다.
 작은 메모리 fixture만 쓰고 DB·네트워크·고객 데이터 없음. 정의: Detector contracts/protocol-rules.md 3.2·3.4·9절.
 """
 import itertools
 import sys
 import unittest
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from trainer import protocol_paths  # noqa: E402
 from trainer.protocol_paths import ProtocolPathDrafts, path_key, transaction_routes  # noqa: E402
-from trainer.relation_candidates import (  # noqa: E402
-    ProcessRow, TransactionRow, TxBundle, build_result, parse_input)
+from trainer.relation_candidates import ProcessRow, TransactionRow, TxBundle  # noqa: E402
 
 _ids = itertools.count(1)
 
@@ -249,29 +247,6 @@ class InterfaceAndCountingTests(unittest.TestCase):
         self.assertEqual([(p["pathKey"], p["transactions"], p["fromBranching"]) for p in only["paths"]],
                          [("CH_A:CH_B", 1, 1)])
         self.assertEqual(only["paths"][0]["exampleRefs"][0]["steps"], ["process:T1:A", "process:T1:B"])
-
-
-class ResultIntegrationTests(unittest.TestCase):
-    def test_build_result_adds_last_key_and_ignores_exclude_process_ids(self):
-        processes, transactions = [], []
-        for index in range(31):
-            tx = f"TX-{index:04d}"
-            processes += chain(tx, ["CH_A", "CH_B", "CH_C"])
-            transactions.append(T(tx, start="CH_A", end="CH_C"))
-        # 분할 경계 거래는 관계 후보와 같이 제외(cross_split)
-        processes[-1] = P("TX-0030", "IF_A_PR003", "IF_A_PR002", "CH_C", split="validation")
-        loaded = {"sourceId": uuid.uuid4(), "selection": {}, "processes": processes, "transactions": transactions,
-                  "messages": []}
-        parsed = parse_input({"snapshotId": str(uuid.uuid4()), "excludeProcessIds": ["IF_A_PR002"]})
-        result = build_result(loaded, parsed, job_id="job-1", generated_at=datetime(2026, 11, 13, tzinfo=timezone.utc))
-        self.assertEqual(list(result)[-1], "protocolPathDrafts")
-        section = result["protocolPathDrafts"]
-        self.assertEqual(section["excludedReasons"], {"cross_split": 1})
-        (only,) = section["interfaces"]
-        # excludeProcessIds(관계 후보 입력)는 경로에 적용하지 않는다 — 가운데 단계 채널이 그대로 있다
-        self.assertEqual([(p["channels"], p["transactions"]) for p in only["paths"]], [(["CH_A", "CH_B", "CH_C"], 30)])
-        self.assertEqual((only["status"], only["endpoints"]["mismatch"]), ("draft", 0))
-        self.assertEqual(section["parameters"]["maxPathSteps"], protocol_paths.MAX_PATH_STEPS)
 
 
 if __name__ == "__main__":

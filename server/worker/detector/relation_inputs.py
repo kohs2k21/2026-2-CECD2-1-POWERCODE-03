@@ -17,6 +17,7 @@ from functools import cached_property
 from typing import Any, Mapping
 
 from detector.relation_graph import build_instance_graph, graph_value_absent, pick_transaction_row
+from detector.stage_composition import parse_process_count
 
 PROCESS_LIMIT = 200
 # 거래 행 "도착 확정" 최소 지연(초). 재판정 탐색(relation-rules.md 6.1, 10절 7단계)의 30초와 같은 값이고 7단계도
@@ -62,31 +63,42 @@ _MESSAGE_KEYS = ("observationId", "executionId", "revisionNo", "processObservati
                  "messageId", "direction", "status", "dataSize", "messageIndex")
 
 # 재시도 번호 큰 순(번호 없음 먼저) 앞 2건 + 실행 수·실행 id 없음 수·재시도 번호 없음 수(재시도가 많아도 2행).
+# process_count_valid: protocol-rules.md 11절 유효한 PROCESS_COUNT(`::text`가 ASCII 숫자[.숫자] 모양, 소수 부분이 모두 0,
+# 1~2147483647). numeric의 'NaN'·'Infinity'는 모양 검사에서 빠진다(PostgreSQL은 NaN = NaN이 참이라 값 비교만으로는 못 거름).
+# NULL이면 NULL(아래 집계는 IS NOT TRUE로 유효하지 않음에 센다).
 _TRANSACTIONS = """WITH r AS (
       SELECT DISTINCT ON (coalesce(o.execution_id,o.id)) t.observation_id,o.execution_id,o.revision_no,t.retry_count,
-        t.transaction_id,t.interface_id,t.start_channel_id,t.end_channel_id,t.status,t.response_code,o.persisted_at
+        t.transaction_id,t.interface_id,t.start_channel_id,t.end_channel_id,t.status,t.response_code,o.persisted_at,
+        t.process_count,
+        (t.process_count::text ~ '^[0-9]+([.][0-9]+)?$' AND t.process_count = trunc(t.process_count)
+          AND t.process_count BETWEEN 1 AND 2147483647) AS process_count_valid
       FROM data_transactions t JOIN data_observations o ON o.id=t.observation_id AND o.source_id=%(source)s::uuid
         AND o.layer='T'
       WHERE t.transaction_id=%(tx)s
       ORDER BY coalesce(o.execution_id,o.id),o.revision_no DESC NULLS LAST,o.persisted_at DESC,o.id
     )
     SELECT observation_id::text,revision_no::text,retry_count::text,transaction_id,interface_id,start_channel_id,
-      end_channel_id,status,response_code,
+      end_channel_id,status,response_code,process_count::text,
       max(persisted_at) OVER () <= %(read_at)s::timestamptz - make_interval(secs => %(settle)s),
       count(*) OVER (),count(*) FILTER (WHERE execution_id IS NULL) OVER (),
       count(*) FILTER (WHERE retry_count IS NULL) OVER (),
       count(*) FILTER (WHERE interface_id IS NULL OR btrim(interface_id,%(trim)s) IN ('',%(null_mark)s)) OVER (),
-      min(interface_id COLLATE "C") OVER (),max(interface_id COLLATE "C") OVER ()
+      min(interface_id COLLATE "C") OVER (),max(interface_id COLLATE "C") OVER (),
+      count(*) FILTER (WHERE process_count_valid IS NOT TRUE) OVER (),
+      (min(process_count) FILTER (WHERE process_count_valid) OVER ())::text,
+      (max(process_count) FILTER (WHERE process_count_valid) OVER ())::text
     FROM r ORDER BY retry_count DESC NULLS FIRST,observation_id LIMIT 2"""
 _TRANSACTION_KEYS = ("observationId", "revisionNo", "retryCount", "transactionId", "interfaceId", "channelId",
-                     "endChannelId", "status", "responseCode")
-# 끝 세 열은 프로토콜 인터페이스 정하기(protocol-rules.md 3.1a, 대표 행이 모호할 때): interface_id 없음 실행 수
+                     "endChannelId", "status", "responseCode", "processCount")
+# 끝 여섯 열 중 앞 셋은 프로토콜 인터페이스 정하기(protocol-rules.md 3.1a, 대표 행이 모호할 때): interface_id 없음 실행 수
 # (relation_graph.graph_value_absent와 같은 기준 — NULL, 또는 ASCII 공백·탭·CR·LF만 앞뒤에서 뺀 값이 ""·"\N")와
 # 바이트 순(COLLATE "C") 최소·최대. 없음이 0건이고 최소 = 최대면 모든 실행의 값이 같다.
+# 뒤 셋은 같은 방식의 PROCESS_COUNT(11절, 새 형식): 유효하지 않은 실행 수와 유효한 값의 최소·최대(`::text`).
 _ABSENT_TRIM, _ABSENT_MARK = " \t\r\n", "\\N"
 # 행 값 뒤에 오는 창 집계 열(위 SELECT 순서와 같다). 열 수가 다르면 저장소·코드 불일치로 시도 실패.
 _TRANSACTION_SUMMARY_KEYS = ("confirmed", "executions", "missingExecution", "missingRetry", "absentInterface",
-                             "minInterface", "maxInterface")
+                             "minInterface", "maxInterface", "invalidProcessCount", "minProcessCount",
+                             "maxProcessCount")
 
 
 @dataclass(frozen=True)
@@ -108,6 +120,15 @@ class RelationInputs:
     messages_truncated: bool
     # 거래 행 모든 실행(최신 리비전)의 interface_id가 없음 없이 모두 같으면 그 값, 아니면 None(protocol-rules.md 3.1a).
     common_interface_id: str | None = None
+    # 거래 행 모든 실행의 PROCESS_COUNT가 유효하고 같은 정수면 그 값, 아니면 None(protocol-rules.md 11절, 대표 행 모호용).
+    common_process_count: int | None = None
+
+    @property
+    def process_count(self) -> int | None:
+        """protocol-rules.md 11절 유효한 PROCESS_COUNT: 대표 행이 정해지면 그 행 값, 모호하면 모든 실행 값이 유효하고 같을 때만."""
+        if self.transaction is not None:
+            return parse_process_count(self.transaction.get("processCount"))
+        return self.common_process_count if self.transaction_ambiguous else None
 
     @property
     def transaction_keyed(self) -> bool:
@@ -176,12 +197,17 @@ def read_relation_inputs(conn: Any, source_id: Any, observation_id: Any) -> Rela
         raise ValueError("relation_transaction_columns_mismatch")
     summary = dict(zip(_TRANSACTION_SUMMARY_KEYS, top[0][len(_TRANSACTION_KEYS):])) if top else {
         "confirmed": False, "executions": 0, "missingExecution": 0, "missingRetry": 0, "absentInterface": 0,
-        "minInterface": None, "maxInterface": None}
+        "minInterface": None, "maxInterface": None, "invalidProcessCount": 0, "minProcessCount": None,
+        "maxProcessCount": None}
     confirmed, executions = summary["confirmed"], summary["executions"]
     missing_execution, missing_retry = summary["missingExecution"], summary["missingRetry"]
     absent_interface, low, high = summary["absentInterface"], summary["minInterface"], summary["maxInterface"]
     candidates = [dict(zip(_TRANSACTION_KEYS, values[:len(_TRANSACTION_KEYS)])) for values in top]
     picked, ambiguous = pick_transaction_row(executions, missing_execution, missing_retry, candidates)
+    # 11절: 유효하지 않은 실행 0건 ∧ 유효한 값의 최소 = 최대(정수 비교 — "2"·"2.0"은 같은 값)일 때만 모든 실행의 값.
+    low_count, high_count = (parse_process_count(summary[key]) for key in ("minProcessCount", "maxProcessCount"))
+    common_count = low_count if executions >= 1 and summary["invalidProcessCount"] == 0 and \
+        low_count is not None and low_count == high_count else None
     return RelationInputs(read_at=read_at, source_id=str(source_id), focus_observation_id=str(observation_id),
                           focus_transaction_id=focus_tx, transaction_executions=executions, transaction=picked,
                           transaction_ambiguous=ambiguous, transaction_confirmed=executions >= 1 and confirmed is True,
@@ -189,4 +215,4 @@ def read_relation_inputs(conn: Any, source_id: Any, observation_id: Any) -> Rela
                           messages=messages[:MESSAGE_LIMIT], processes_truncated=len(processes) > PROCESS_LIMIT,
                           messages_truncated=len(messages) > MESSAGE_LIMIT,
                           common_interface_id=low if executions >= 1 and absent_interface == 0 and low == high
-                          else None)
+                          else None, common_process_count=common_count)

@@ -19,12 +19,12 @@ from detector.computation import load_model_context, model_reference
 from detector.decision import decide, decision_columns, requested_mode
 from detector.evidence_v4 import INTERIM_EVIDENCE_VERSION, build_evidence, build_interim_payload
 from detector.finish import BatchItem, BatchRejected, finish_detect_batch, finish_detect_success
-from detector.hard_rules import hard_rule_runners, unresolved_hard_result
+from detector.hard_rules import UNREGISTERED_INTERFACE, hard_rule_runners, unresolved_hard_result
 from detector.method_results import ml_method_result, unresolved_result
 from detector.method_runner import MethodExecution, MethodOutcome, MethodTask, execute_methods
 from detector.operational_state import ActiveModel, PinnedState, pin_operational_state
 from detector.policy import PolicyV2
-from detector.protocol_rules import PROTOCOL_PATH_VERSION
+from detector.protocol_rules import unregistered_method_version
 from detector.relation_inputs import read_relation_inputs
 from detector.relation_plan import RelationPlan, needs_relation_inputs, plan_relations
 from detector.soft_rules import evaluate_soft_rule, in_scope, soft_rule_fields, unresolved_soft_result
@@ -145,7 +145,9 @@ def _tasks(state: PinnedState, models: list[_Model], raw: Mapping[str, Any], roo
     """
     fields = soft_rule_fields()
     versions = {rule.id: rule.method_version for rule in state.relation_rules}
-    versions.update((rule.id, PROTOCOL_PATH_VERSION) for rule in state.protocol_rules)
+    versions.update((rule.id, rule.method_version) for rule in state.protocol_rules)
+    # 미등록 인터페이스 결과의 methodVersion은 룰 세트 hash 버전 갈래로 정한다(protocol-rules.md 15절, 내장 목록 값은 v1).
+    versions[UNREGISTERED_INTERFACE] = unregistered_method_version(getattr(state, "rule_set_hash_version", None))
 
     def timed(run: Callable[[], dict[str, Any]]) -> Callable[[], MethodOutcome]:
         def measure() -> MethodOutcome:

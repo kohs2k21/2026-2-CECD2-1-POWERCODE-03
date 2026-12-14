@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 from detector.hard_rules import TRANSACTION_FAILED, UNREGISTERED_INTERFACE
 from detector.protocol_rules import feature_on, judge_protocol
+from detector.stage_composition import DEFAULT_AUXILIARY_SUFFIXES
 from detector.relation_inputs import RelationInputs
 from detector.relation_rules import judge_relations, note, relation_rules_need_inputs
 
@@ -28,7 +29,8 @@ class RelationPlan:
     # 관계·프로토콜 규칙 판정 결과(methodId → 방법 결과). 과제는 이 결과를 그대로 돌려준다(입력 평가는 시도 시작 때
     # 끝남, 3.3). 프로토콜 결과에는 `hard:unregistered-interface`도 들어갈 수 있다.
     relation_results: Mapping[str, Mapping[str, Any]] | None = None
-    # 프로토콜 방법이 T일 때만 evidence.protocolReview(protocol-rules.md 5.3).
+    # evidence.protocolReview 후보: 이전 형식은 프로토콜 방법이 T일 때 v1(protocol-rules.md 5.3), 새 형식은 review를 낸
+    # N일 때 v2(17절). 최종 methodResults와의 대조는 build_evidence가 한다.
     protocol_review: Mapping[str, Any] | None = None
 
     def evidence_fields(self) -> dict[str, Any]:
@@ -64,7 +66,9 @@ def plan_relations(state: Any, inputs: RelationInputs | None, raw: Mapping[str, 
         enabled = state.hard_rules.enabled_ids
         unregistered = state.hard_rules.unregistered_interface_level if UNREGISTERED_INTERFACE in enabled else None
         protocol = judge_protocol(protocol_rules, unregistered, inputs,
-                                  rule_set_revision=state.revisions.rule_set_revision)
+                                  rule_set_revision=state.revisions.rule_set_revision,
+                                  hash_version=getattr(state, "rule_set_hash_version", None),
+                                  auxiliary_suffixes=getattr(state, "auxiliary_suffixes", DEFAULT_AUXILIARY_SUFFIXES))
     protocol_methods = dict(protocol.methods) if protocol else {}
     hard_ids, notes = [], []
     for rule_id in state.hard_rules.enabled_ids:

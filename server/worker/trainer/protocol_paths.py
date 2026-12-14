@@ -1,4 +1,7 @@
-"""프로토콜 규칙(정상 경로) 초안 집계 — `recommend_relations` 결과 항목 `protocolPathDrafts`(실험 기능).
+"""프로토콜 규칙(정상 경로) 초안 집계 — 옛 `recommend_relations` 결과 항목 `protocolPathDrafts`(실험 기능).
+
+12/14부터 작업 결과는 이 초안을 더 만들지 않고 단계 구성 초안 `protocolStageDrafts`(trainer/protocol_stages.py)를 낸다.
+이 모듈은 옛 결과의 정의(trainer-service.md "(옛 결과)" 항목)로 남아 있고, 실험 스크립트가 직접 부른다.
 
 인터페이스별로 학습 스냅샷 train 분할에서 관측된 채널 경로를 센다. 화면 [관측 경로로 초안 만들기]가 사용자 확인·저장용
 초안으로 쓴다. 판정은 Detector 몫이고 여기서는 집계만 한다(자동 채택 기준 없음).

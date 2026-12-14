@@ -14,7 +14,9 @@ from detector.hard_rules import (V3_HARD_RULE_IDS, HardRuleSelection,
                                  read_hard_rule_snapshot)
 from detector.method_results import method_category
 from detector.policy import DEFAULT_POLICY_V2, PolicyV2, parse_policy_v2
-from detector.protocol_rules import ProtocolRule, path_key as _protocol_path_key, read_protocol_rules
+from detector.protocol_rules import (ProtocolRule, path_key as _protocol_path_key, read_protocol_options,
+                                     read_protocol_rules)
+from detector.stage_composition import DEFAULT_AUXILIARY_SUFFIXES, combination_sort_key
 from detector.relation_rules import JUDGMENT_KINDS, RelationRule, read_relation_rules
 from detector.relation_graph import graph_value_absent
 from detector.soft_rules import fixed_decimal
@@ -57,6 +59,10 @@ class PinnedState:
     trend_rules: tuple["TrendRule", ...] = ()
     # 창 규칙 판독 실패 코드(`invalid_trend_rule:<id>` 등). 행 판정은 쓰지 않고, 시계열 판정의 규칙 단계만 멈춘다.
     trend_rules_error: str | None = None
+    # 프로토콜 보조 끝말(`protocolOptions.auxiliarySuffixes`, rule-set.md v5.2). v1~v4 행·키 없음은 기본값.
+    auxiliary_suffixes: tuple[str, ...] = DEFAULT_AUXILIARY_SUFFIXES
+    # 고정한 룰 세트 행의 hash 버전. 처음 보는 인터페이스 결과 갈래(protocol-rules.md 15절)가 쓴다. None = 모름(v1~v4로 본다).
+    rule_set_hash_version: int | None = None
 
 
 @dataclass(frozen=True)
@@ -69,7 +75,7 @@ class TrendRule:
     created_at_revision: int
 
 
-HASH_VERSIONS = (1, 2, 3, 4)
+HASH_VERSIONS = (1, 2, 3, 4, 5)
 # v3 전용 키가 v1·v2 행에 있으면 저장 검증을 거치지 않은 행이다(relation-rules.md 8절, protocol-rules.md 6절).
 _V3_ONLY_KEYS = {"relationRules": "relation_rules_require_v3", "protocolRules": "protocol_rules_require_v3"}
 _SOFT_SCOPE_KEYS = ("processId", "adapterType", "processHubId")  # 판정 키. interfaceId는 표시용이라 hash에서 뺀다
@@ -137,8 +143,50 @@ def path_key(channels: Any) -> str:
     return _protocol_path_key(channels)
 
 
+def _canonical_stage_rule(item: Mapping[str, Any]) -> dict[str, Any]:
+    """rule-set.md v5.4 새 형식: stages는 processId 순(원소 네 키), 조합은 원소 정렬 뒤 조합 정렬 키 순, 확정 이상은 코드
+    포인트 순. source·감사 값 제외. 모양 검사는 판독(read_protocol_rules)이 한다 — 값이 어긋나도 정렬할 수 있는 것만
+    정렬해 hash는 계산하고(그 행은 판독에서 invalid_protocol_rule), 단계가 객체가 아니면 rule_set_hash_mismatch."""
+    stages = [{key: stage.get(key) for key in ("processId", "dependsOn", "adapterType", "channelId")}
+              for stage in item["stages"]]
+    if _all_text(stage["processId"] for stage in stages):
+        stages.sort(key=lambda stage: stage["processId"])
+    compositions = item.get("compositions")
+    if isinstance(compositions, list):
+        compositions = [_sorted_text(combination) for combination in compositions]
+        if all(isinstance(combination, list) and _all_text(combination) for combination in compositions):
+            compositions.sort(key=combination_sort_key)
+    return {"id": item["id"], "interfaceId": item["interfaceId"], "stages": stages, "compositions": compositions,
+            "confirmedAnomalies": _sorted_text(item.get("confirmedAnomalies")),
+            "severity": item["severity"], "enabled": item["enabled"]}
+
+
+def _all_text(values: Any) -> bool:
+    return all(isinstance(value, str) for value in values)
+
+
+def _sorted_text(values: Any) -> Any:
+    """문자열 배열이면 코드 포인트 순, 아니면 그대로(저장 검증을 거치지 않은 값 — 판독이 invalid_protocol_rule로 막는다)."""
+    return sorted(values) if isinstance(values, list) and _all_text(values) else values
+
+
+def _canonical_protocol_options(value: Any) -> Any:
+    """rule-set.md v5.4 protocolOptions: 키 없음 = 기본값. 끝말은 코드 포인트 순. 모양이 다른 값은 그대로 두어 hash는
+    계산하고, 판독(read_protocol_options)이 `invalid_rule_set_snapshot:protocolOptions`로 막는다."""
+    suffixes = value.get("auxiliarySuffixes") if isinstance(value, Mapping) else None
+    if isinstance(suffixes, list) and all(isinstance(suffix, str) for suffix in suffixes):
+        return {"auxiliarySuffixes": sorted(suffixes)}
+    return value
+
+
 def _canonical_protocol_rule(item: Mapping[str, Any]) -> dict[str, Any]:
-    """rule-set.md v3.3: paths는 channels만, pathKey 코드 포인트 순(Python str 비교). source 제외."""
+    """rule-set.md v3.3: paths는 channels만, pathKey 코드 포인트 순(Python str 비교). source 제외.
+
+    새 형식(`stages` 키, v5.4)은 형식으로 고른다 — v1~v4 행의 새 형식 항목도 hash는 계산되고, 버전 검사가
+    `protocol_stages_require_v5`로 막는다(check_rule_set_version).
+    """
+    if "stages" in item:
+        return _canonical_stage_rule(item)
     paths = [path["channels"] for path in item["paths"]]
     return {"id": item["id"], "interfaceId": item["interfaceId"], "paths": sorted(paths, key=path_key),
             "severity": item["severity"], "enabled": item["enabled"]}
@@ -170,6 +218,10 @@ def rule_set_content_hash(snapshot: Mapping[str, Any], version: int) -> str:
         if version >= 4:
             # v4 = v3 + trendRules(항상, 없으면 []).
             document["trendRules"] = [_canonical_trend_rule(item) for item in _by_id(snapshot.get("trendRules", []))]
+        if version >= 5:
+            # v5 = v4 + protocolOptions(항상, 없으면 기본값을 정렬한 값).
+            document["protocolOptions"] = _canonical_protocol_options(
+                snapshot.get("protocolOptions", {"auxiliarySuffixes": list(DEFAULT_AUXILIARY_SUFFIXES)}))
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("rule_set_hash_mismatch") from exc
     text = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -196,6 +248,12 @@ def check_rule_set_version(snapshot: Mapping[str, Any], version: int) -> None:
         raise ValueError("rule_set_hash_mismatch")
     if version < 4 and "trendRules" in snapshot:
         raise ValueError("trend_rules_require_v4")
+    if version < 5:
+        # rule-set.md v5.5: v1~v4 행의 새 형식 항목(stages 키)·protocolOptions 키는 저장 검증을 거치지 않은 행이다.
+        protocol_rules = snapshot.get("protocolRules")
+        if "protocolOptions" in snapshot or isinstance(protocol_rules, list) and any(
+                isinstance(item, Mapping) and "stages" in item for item in protocol_rules):
+            raise ValueError("protocol_stages_require_v5")
     if version < 3:
         for key, code in _V3_ONLY_KEYS.items():
             if key in snapshot:
@@ -364,6 +422,7 @@ def pin_fixed_state(conn: Any, rule_set_revision: Any, rule_set_hash: Any, polic
     policy = _policy(policy_revision, policy_value)
     relation_rules = read_relation_rules(snapshot.get("relationRules", [])) if hash_version >= 3 else ()
     protocol_rules = read_protocol_rules(snapshot.get("protocolRules", [])) if hash_version >= 3 else ()
+    auxiliary_suffixes = read_protocol_options(snapshot, hash_version)
     judged = tuple(rule for rule in relation_rules if rule.kind in JUDGMENT_KINDS)
     protocols = tuple(rule for rule in protocol_rules if rule.enabled)
     # 판정 규칙의 위험도를 하드룰 선택과 같은 객체에 고정한다(evidence 대조가 같은 값을 본다).
@@ -379,7 +438,8 @@ def pin_fixed_state(conn: Any, rule_set_revision: Any, rule_set_hash: Any, polic
     except ValueError as exc:
         trend_rules, trend_rules_error = (), str(exc)
     state = PinnedState(policy, revisions, hard_rules, soft_rules, row_models, relation_rules, protocol_rules,
-                        trend_models, trend_mismatch, trend_rules, trend_rules_error)
+                        trend_models, trend_mismatch, trend_rules, trend_rules_error,
+                        auxiliary_suffixes=auxiliary_suffixes, rule_set_hash_version=hash_version)
     # "탐지 방법 0개"·k 검사는 행 판정 방법만 센다(n_ml = 행 틀 모델 수). 시계열 모델만 있고 룰이 0개면 방법 0개다.
     ensure_executable(policy, [*state.hard_rules.enabled_ids, *(rule.id for rule in judged),
                                *(rule.id for rule in protocols),

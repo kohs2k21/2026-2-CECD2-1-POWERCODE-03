@@ -1,5 +1,5 @@
 Created: 2026-11-02T18:00:00+09:00
-Updated: 2026-12-14T16:50:00+09:00
+Updated: 2026-12-14T17:41:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: draft
 
@@ -428,7 +428,7 @@ Status: draft
 ## 룰 세트 v5 — 프로토콜 단계 구성(새 형식)·보조 단계 설정 (12/14, `contentHashVersion: 5`)
 
 - 근거: [protocol-rules.md](protocol-rules.md) 0·11~21절(새 형식 판정 의미의 정본). 이 절은 **저장 형식·hash·API 저장 검증·버전 전환**만 정한다
-- 상태: 단계 구성 비교·보조 행 설정·[이상으로 확정]은 [확정 12/14 사용자]. hash v5·DB 040·`confirmedAnomalies` 저장은 [총괄 결정 12/14]. 그 밖은 [제안]. 계약만 정했고(12/14) 구현은 다음 단계다
+- 상태: 단계 구성 비교·보조 행 설정·[이상으로 확정]은 [확정 12/14 사용자]. hash v5·DB 040·`confirmedAnomalies` 저장은 [총괄 결정 12/14]. 그 밖은 [제안]. 이 절의 구현이 들어갔다(12/14 — Detector `operational_state.py`·API `ruleSetContract.ts`·DB 040)
 - 이전 형식 항목(`paths`)은 v5에서도 v3.2·v3.3·v3.6 그대로다. 이 절은 새 형식 항목과 `protocolOptions`만 더한다
 
 ### v5.1 v4와 같은 것·다른 것
@@ -554,7 +554,7 @@ Status: draft
   - `hard:proto-0000000c`: `IF_C`, 켬, `warning`, **이전 형식** 경로 `[{"channels": ["CH_B"], "source": {"kind": "draft"}}, {"channels": ["CH_A", "CH_B"]}]`(v3 모양 그대로, 경로 `source`는 빠짐)
   - `protocolOptions` `{"auxiliarySuffixes": ["_GW", "X:Y", "\u{10400}", "X-Y", "\u{FF3F}DEV"]}`. 코드 포인트 순은 `X-Y` < `X:Y` < `_GW` < `＿DEV`(U+FF3F) < `𐐀`(U+10400). JS 기본 정렬(UTF-16)은 U+10400(앞 단위 0xD801)을 U+FF3F보다 앞에 두어 값이 달라진다(Node로 확인)
   - 직렬화 문자열(593자, UTF-8 598바이트) ``{"hardRules":[{"enabled":true,"id":"hard:unregistered-interface","severity":"critical"}],"protocolOptions":{"auxiliarySuffixes":["X-Y","X:Y","_GW","＿DEV","𐐀"]},"protocolRules":[{"enabled":true,"id":"hard:proto-0000000c","interfaceId":"IF_C","paths":[["CH_A","CH_B"],["CH_B"]],"severity":"warning"},{"compositions":[],"confirmedAnomalies":["IF_D%3APR001::SERVICE.EXECUTOR:CH_C","IF_D_PR001::DB.READER:CH_A|IF_D_PR002:IF_D_PR001:DB.WRITER:CH_B"],"enabled":true,"id":"hard:proto-0000000d","interfaceId":"IF_D","severity":"critical","stages":[]}],"relationRules":[],"softRules":[],"trendRules":[]}`` → SHA-256 ``c2c0b1e8c9bc746ed2b2d0a637002ac0b2f1c993e5f175c2e068eeeaa0108b4a``
-- 구현 시험 위치(다음 단계): Python `worker/tests/test_rule_set_v5.py`(Detector `rule_set_content_hash(snapshot, 5)`), Node `backend/tests/rule-set-v5.test.mjs`(API `contentHash`) — 두 시험이 같은 입력에서 같은 문자열·같은 값을 확인하고, Node 시험은 v4-a처럼 저장 경로가 만든 스냅샷을 Detector 함수로 다시 계산해 대조한다(배포 안전 장치)
+- 구현 시험 위치: Python `worker/tests/test_rule_set_v5.py`(Detector `rule_set_content_hash(snapshot, 5)`), Node `backend/tests/rule-set-v5.test.mjs`(API `contentHash`) — 두 시험이 같은 입력에서 같은 문자열·같은 값을 확인하고, Node 시험은 v4-a처럼 저장 경로가 만든 스냅샷을 Detector 함수로 다시 계산해 대조한다(배포 안전 장치)
 - v1~v4 기준값은 앞 절 그대로(바뀌지 않음)
 
 ## 저장소 요구사항(PostgreSQL 세션 구현, 이름은 가칭)

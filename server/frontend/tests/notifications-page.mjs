@@ -511,8 +511,8 @@ for (const truncatedBy of ["events", "days", null]) {
   assert.equal(parsed.reviewVersion, 2);
   assert.deepEqual(labels.notificationText(parsed), { headline: "정상 프로토콜 확인 · 단계 구성 변경 확인 필요", subject: "인터페이스 IF_SYN_CARD · 바뀐 단계 1 · 새 단계 0 · 판정 4건" });
   assert.equal(labels.notificationText(api.parseNotificationItem(items[1])).headline, "정상 프로토콜 확인 · 처음 보는 조합(참고)");
-  assert.deepEqual(labels.notificationText(api.parseNotificationItem(items[2])), { headline: "정상 프로토콜 확인 · 등록되지 않은 인터페이스 확인 필요", subject: "비교할 단계가 없음(모두 보조 단계) · 판정 1건" });
-  assert.equal(labels.notificationText(api.parseNotificationItem(v2(Q("8"), { stages: [], compositionKey: null, stagesReason: "stages_incomplete" }))).subject, "구성을 만들 수 없음 · 단계 행 빠짐 · 판정 4건");
+  assert.deepEqual(labels.notificationText(api.parseNotificationItem(items[2])), { headline: "정상 프로토콜 확인 · 등록되지 않은 인터페이스 확인 필요", subject: "인터페이스 IF_SYN_NEW · 비교할 단계가 없음(모두 보조 단계) · 판정 1건" });
+  assert.equal(labels.notificationText(api.parseNotificationItem(v2(Q("8"), { stages: [], compositionKey: null, stagesReason: "stages_incomplete" }))).subject, "인터페이스 IF_SYN_CARD · 구성을 만들 수 없음 · 단계 행 빠짐 · 판정 4건");
   assert.equal(api.parseNotificationItem(v2(Q("9"), { level: "info" })), null, "level must match the kind");
   assert.equal(api.parseNotificationItem(v2(Q("9"), { decisions: 0 })), null);
   assert.equal(api.parseNotificationItem({ ...items[0], protocol: { ...items[0].protocol, reviewVersion: 3 } }), null, "unknown version is dropped");

@@ -649,8 +649,8 @@ const previewOk = (changes, warnings = []) => () => json({ valid: true, summary:
   assert.equal(review.readProtocolReviewV2({ ...base, stages: [base.stages[0], { ...base.stages[1], registered: undefined }] }), null, "changed needs registered");
   assert.equal(review.readProtocolReviewV2({ ...base, compositionKey: "" }), null);
   assert.equal(review.reviewSubject(review.readProtocolReviewV2(base), 3), "인터페이스 IF_SYN_CARD · 바뀐 단계 1 · 새 단계 0 · 판정 3건");
-  assert.equal(review.reviewSubject({ interfaceId: "IF_N", stages: [], stagesReason: "stages_incomplete" }, 1), "구성을 만들 수 없음 · 단계 행 빠짐 · 판정 1건");
-  assert.equal(review.reviewSubject({ interfaceId: "IF_N", stages: [], stagesReason: null }, 1), "비교할 단계가 없음(모두 보조 단계) · 판정 1건");
+  assert.equal(review.reviewSubject({ interfaceId: "IF_N", stages: [], stagesReason: "stages_incomplete" }, 1), "인터페이스 IF_N · 구성을 만들 수 없음 · 단계 행 빠짐 · 판정 1건");
+  assert.equal(review.reviewSubject({ interfaceId: "IF_N", stages: [], stagesReason: null }, 1), "인터페이스 IF_N · 비교할 단계가 없음(모두 보조 단계) · 판정 1건");
   assert.equal(review.rowsMissing({ stages: [1, 2], processCount: 3 }), true);
   assert.equal(review.rowsMissing({ stages: [1, 2], processCount: 2 }), false);
   assert.equal(review.rowsMissing({ stages: [1, 2], processCount: null }), false);

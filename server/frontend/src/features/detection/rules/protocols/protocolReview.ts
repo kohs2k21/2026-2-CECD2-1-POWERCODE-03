@@ -124,15 +124,16 @@ export const stagesReasonText = (review: Pick<ProtocolReviewV2, "stagesReason">)
   review.stagesReason ? `구성을 만들 수 없음 · ${pathReasonText(review.stagesReason)}` : NO_COUNTED_STAGES;
 
 /**
- * 알림 본문(4.1절 그대로): `인터페이스 <ID> · 바뀐 단계 n · 새 단계 m · 판정 N건`, 구성을 못 만들면 `구성을 만들 수 없음 · <사유> · 판정 N건`,
- * 비교할 단계가 0개면 `비교할 단계가 없음(모두 보조 단계) · 판정 N건`.
+ * 알림 본문(4.1절 그대로): `인터페이스 <ID> · 바뀐 단계 n · 새 단계 m · 판정 N건`, 구성을 못 만들면 `인터페이스 <ID> · 구성을 만들 수 없음 · <사유> · 판정 N건`,
+ * 비교할 단계가 0개면 `인터페이스 <ID> · 비교할 단계가 없음(모두 보조 단계) · 판정 N건`. 분석 상세 칸은 칸 설명에 인터페이스가 있어 `stagesReasonText`만 쓴다.
  */
 export const reviewSubject = (review: Pick<ProtocolReviewV2, "interfaceId" | "stages" | "stagesReason">, decisions: number) => {
+  const head = `인터페이스 ${review.interfaceId}`;
   const tail = `판정 ${count(decisions)}건`;
-  if (!review.stages.length) return `${stagesReasonText(review)} · ${tail}`;
+  if (!review.stages.length) return `${head} · ${stagesReasonText(review)} · ${tail}`;
   const changed = review.stages.filter((stage) => stage.status === "changed").length;
   const added = review.stages.filter((stage) => stage.status === "new").length;
-  return `인터페이스 ${review.interfaceId} · 바뀐 단계 ${count(changed)} · 새 단계 ${count(added)} · ${tail}`;
+  return `${head} · 바뀐 단계 ${count(changed)} · 새 단계 ${count(added)} · ${tail}`;
 };
 
 /** [이상으로 확정] 확인창 문장(4.1절). 항목이 없으면 확정 전용 항목을 만든다는 문장, 행 빠짐 거래 구성이면 경고를 붙인다. */

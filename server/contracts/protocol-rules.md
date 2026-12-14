@@ -1,5 +1,5 @@
 Created: 2026-11-13T15:40:00+09:00
-Updated: 2026-12-14T15:00:00+09:00
+Updated: 2026-12-14T16:50:00+09:00
 Author: Claude Code — Detector 세션(builder), 12/14 개정 프로토콜 단계 구성 작업 builder
 Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성, 0·11~21절)이 우선**, 이전 형식(채널 경로, 3~6절)은 계속 읽고 판정. 이전 형식 구현 상태는 10절
 
@@ -252,7 +252,7 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 | `endpoints` | `{start, end, matchesRoutes, ambiguous}`. 거래 대표 행 `start_channel_id`·`end_channel_id` 원래 값(없음이면 null)과 "모든 경로의 첫 채널 = start ∧ 마지막 채널 = end" 여부. `start`·`end` 중 하나라도 null이거나 `routes`가 `[]`이면 `matchesRoutes: null`(비교하지 않음). 대표 행이 모호하면(3.1a) `start`·`end`·`matchesRoutes` 모두 null, `ambiguous: true`(아니면 false). **판정에 쓰지 않음**(3.3 (b)) |
 
 - 버튼 의미(WebUI·API 소유)
-  - [정상 프로토콜에 추가]: `matched: false`인 경로(사용자가 고름)를 그 인터페이스 항목 `paths`에 더하는 룰 세트 저장(항목이 없으면 새 항목). 일반 저장과 같은 확인·동시 편집 규칙. 재판정 없음(5.1)
+  - [정상 프로토콜에 추가]: `matched: false`인 경로(사용자가 고름)를 그 인터페이스 항목 `paths`에 더하는 룰 세트 저장(항목이 없으면 새 항목). 일반 저장과 같은 확인·동시 편집 규칙. 재판정 없음(5.1). **룰 세트 v5에서는 항목이 이전 형식일 때만 이렇게 하고, 항목이 새 형식이거나 없으면 경로를 더하지 않고 새 형식 상세만 연다**(20절 끝 항목. 아래 `routes: []` 알림의 "새 항목 만들기"와 "추가됨" 판단도 v5에서는 20절을 따른다)
   - `routes: []` 알림(미등록 인터페이스인데 경로를 만들 수 없음): 더할 경로가 없으므로 이 버튼으로 경로를 저장하지 않는다. [제안] 버튼 대신 그 인터페이스의 프로토콜 설정 상세(새 항목 만들기)로 이동시키고, 저장 검증은 4절 그대로(경로 1개 이상 필요). [이상 유지]는 그대로 쓸 수 있다. 화면 문구는 WebUI 결정
   - [이상 유지]: 룰 세트를 바꾸지 않는다. 판정은 그대로 이상. 처리 기록 위치(분석 화면 처리 상태 014 표 재사용 등)는 WebUI·API 결정. Detector는 이 기록을 읽지 않는다
 - 이미 추가된 경로를 가진 옛 알림: WebUI가 현재 룰 세트와 대조해 "추가됨"으로 보이는 것을 권고(Detector는 옛 판정을 고치지 않음)
@@ -276,7 +276,7 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 
 ## 7. 위험·한계
 
-- 미등록 인터페이스 이상: 프로토콜 기능을 켠 뒤 초안에 없던 인터페이스는 모두 이상이 된다(사용자 결정의 결과). 초안 만들기가 학습 기간에 관측된 모든 인터페이스를 담아야 첫 저장 직후 이상이 몰리지 않는다(Trainer·WebUI)
+- 미등록 인터페이스 이상(**룰 세트 v1~v4 판정 — 이전 동작**): 프로토콜 기능을 켠 뒤 초안에 없던 인터페이스는 모두 이상이 된다(11/13 사용자 결정의 결과). 룰 세트 v5 판정에서는 이상이 아니라 정상 + 확인 필요다(15절, [총괄 결정 12/14, 사용자 확인 대기]). 어느 쪽이든 초안 만들기가 학습 기간에 관측된 모든 인터페이스를 담아야 첫 저장 직후 이상(v5는 확인 요청)이 몰리지 않는다(Trainer·WebUI)
 - 판정 단위가 PROCESS라 PROCESS 행이 없는 거래는 잡히지 않는다(relation-rules.md 7.1과 같음)
 - 붙이는 판정(가장 늦게 끝난 PROCESS)에 v04 판정이 없으면 기록되지 않는다(relation-rules.md 6.1 한계와 같음)
 - 같은 경로가 여러 거래에서 나오면 판정마다 근거가 생긴다 → 알림 묶음은 WebUI가 (`interfaceId`, `pathKey`)로
@@ -353,12 +353,13 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
   - 대표 행이 모호하고 인터페이스는 정해진 경우(3.1a): 후보 실행 **모두의 값이 유효하고 같은 정수**일 때만 그 값, 하나라도 없음이거나 서로 다르면 없음(3.1a 인터페이스 정하기와 같은 방식)
 - **유효한 `PROCESS_COUNT`**: `::text` 문자열이 `^[0-9]+(\.[0-9]+)?$`(ASCII, trim 없음)에 맞고, 소수 부분이 있으면 모두 `0`이며, 정수 값이 1 이상 2147483647 이하. 그 밖(NULL·`0`·음수·`2.5`·`NaN`·`Infinity`·숫자 아닌 값)은 모두 **없음**. 예: `"2"`·`"2.0"`·`"2.000"` → 2, `"0"`·`"2.5"`·`"abc"`·NULL → 없음. 공용 벡터 `processCountValues`(값 하나)·`processCountFromExecutions`(모호한 대표 행의 실행 값들)로 시험한다
   - 구현 메모 [제안]: Detector 거래 행 조회(`relation_inputs.py` `_TRANSACTIONS`)는 앞 2행 + 창 집계만 읽으므로, 모호한 경우를 위해 "유효하지 않은 실행 수"와 유효한 값의 최소·최대를 창 집계로 더 읽는 방식을 권한다(유효하지 않음 0건 ∧ 최소 = 최대 → 그 값). SQL에서 판단해도 위 문자열 규칙과 결과가 같아야 한다(PostgreSQL numeric은 `'NaN' = 'NaN'`이 참이므로 따로 거른다). Trainer는 `TransactionRow`에 같은 값을 더하고 같은 함수로 정한다
+- **무엇과 비교하나 [확인 필요]**: 12·14절은 `PROCESS_COUNT`를 **단계 묶음 수**(같은 `process_id`의 재시도 시도들을 하나로 센 수)와 비교한다. `PROCESS_COUNT`가 재시도 행까지 세는 값인지는 데이터로 확인하지 못했다 — 고객 제공 데이터(12/13 분석)의 `RETRY_COUNT`가 모두 0이라 재시도 행이 없었다. 재시도 행까지 센 값으로 확인되면 재시도가 있는 거래는 단계 묶음 수 < `PROCESS_COUNT`가 되어 `stages_incomplete` 보류로 빠지므로 그때 비교 기준을 다시 정한다
 
 ## 12. 새 형식 — 구성 만들기 [제안 — Trainer 초안·Detector 판정이 글자 그대로 공유]
 
 1. **입력 상한**: PROCESS가 상한을 넘었으면(Detector `relationInputs.truncated`, Trainer는 실행마다 최신 리비전으로 줄인 뒤 200건 초과) → `graph_truncated`. 아래를 보지 않는다
 2. **묶음**: `process_id` 원래 값이 같은 행 = 한 단계(재시도 시도들은 한 묶음 — process-graph.md 층 A 묶음과 같음, 원래 값 비교·trim 없음). `process_id`가 없음(`graph_value_absent`)인 행 → `process_id_missing`
-3. **묶음 모호**: 그래프 층 A와 같은 함수(`relation_graph.py` `retry_group_ambiguous` — 시도가 2건 이상인데 재시도 번호 없는 시도가 있거나 같은 번호가 두 번) → `precedes_ambiguous`
+3. **묶음 모호**: 그래프 층 A와 같은 함수(`relation_graph.py` `retry_group_ambiguous` — 시도가 2건 이상인데 재시도 번호 없는 시도가 있거나 같은 번호가 두 번) → `precedes_ambiguous`. 재시도 번호는 문자열이 아니라 **수로 읽어** 비교한다(`relation_graph.py` `retry_number` — 유한한 수만, 아니면 번호 없음). 그래서 같은 묶음의 `"1"`과 `"1.0"`은 같은 번호 두 번이라 모호다(공용 벡터 `precedes_ambiguous_retry_1_and_1_0`)
 4. **시도마다 단계 값 세 개**
    - 앞 단계 분류: ASCII 공백·탭·CR·LF만 앞뒤에서 뺀 값이 정확히 `NONE`(대소문자 구분) → 시작, NULL이거나 뺀 값이 `""`·`\N` → 없음, 그 밖 → 원래 값(trim 없음)
    - 어댑터: `adapter_type`이 없음(`graph_value_absent`)이면 없음, 아니면 원래 값(trim 없음)
@@ -392,7 +393,7 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 | `process_count_mismatch` (새) | 비교 14절 5번 | `input_invalid` | 제외(완결 아님) |
 
 - 3.4의 Trainer 사전 제외(`cross_split`·`anomaly_label`·`no_transaction_row`)·3.1a 사유(`transaction_row_ambiguous`·`interface_absent`)·`transaction_id_missing`(행 단위)은 새 형식도 같다. Trainer 초안의 사유 전체 순서와 완결 거래 정의는 trainer-service.md `protocolStageDrafts`
-- 공용 시험 벡터: [protocol-stage-vectors.json](protocol-stage-vectors.json)(합성 값, 기대값은 손으로 적음). Detector는 구성 만들기·비교 전부를, Trainer는 구성 만들기(`reason`·`auxiliary`·`countedStages`·`compositionKey`)와 완결 여부(`draftReason`)를 이 파일로 시험한다. 입력 행 순서를 뒤집어도 결과가 같아야 한다
+- 공용 시험 벡터: [protocol-stage-vectors.json](protocol-stage-vectors.json)(합성 값 66사례, 기대값은 손으로 적음). Detector는 구성 만들기·비교 전부를, Trainer는 구성 만들기(`reason`·`auxiliary`·`countedStages`·`compositionKey`)와 완결 여부(`draftReason`)를 이 파일로 시험한다. 입력 행 순서를 뒤집어도 결과가 같아야 한다
 
 ## 13. 새 형식 — 구성 키 `compositionKey`
 
@@ -400,7 +401,8 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 - 성분마다 `%` → `%25` 다음 `:` → `%3A` 다음 `|` → `%7C`로 바꾼다(이 순서 — `%`가 먼저. process-graph.md id 이스케이프에 `|`만 더한 것)
 - 바꾼 성분 넷을 `:`로 이어 단계 문자열을 만들고, 단계 문자열들을 **유니코드 코드 포인트 순**으로 정렬해 `|`로 잇는다. 정렬은 이스케이프한 문자열로 한다(Python `str` 비교. JS는 `compareCodePoints` 같은 코드 포인트 비교 — 기본 `sort()`·`localeCompare` 금지)
 - 셀 단계가 0개면 `null`(12절 10)
-- 예: `IF_A_PR001::DB.READER:TSC|IF_A_PR002:IF_A_PR001:DB.WRITER:SOL`
+- 예: `IF_A_PR001::DB.READER:CH_A|IF_A_PR002:IF_A_PR001:DB.WRITER:CH_B`
+- 정렬은 **단계 문자열 전체**로 한다(`processId`만으로 정렬하지 않는다). 둘은 다를 수 있다: `processId` `IF_P`와 `IF_P-1`은 `processId` 순이면 `IF_P`가 먼저지만, 단계 문자열은 `IF_P:…`와 `IF_P-1:…`이라 `-`(0x2D) < `:`(0x3A)로 `IF_P-1`이 먼저다(공용 벡터 `composition_key_sorted_by_whole_stage_string`). `steps`·`stages`·`countedStages`처럼 `processId` 순으로 적는 목록과 구성 키 안 단계 순서가 다를 수 있다
 - 같은 구성이면 같은 키다(행 순서·재시도 수와 무관, 보조 후보로 뺀 단계는 키에 없다). 판정·비교·알림 묶음은 키 문자열을 그대로 쓰고 쪼개 읽지 않는다 — 단계별 원래 값은 `protocolReview.stages`(17절). 화면이 확정 이상 목록을 **보일 때만** 풀 수 있다: `|`로 단계, `:`로 성분을 나눈 뒤 성분마다 `%7C` → `|`, `%3A` → `:`, `%25` → `%` 순으로 되돌린다(이스케이프 덕분에 나누는 자리가 하나로 정해진다)
 - 쓰는 곳: 알림 묶음 키(20절), 룰 세트 `confirmedAnomalies` 값(rule-set.md v5.2), 방법 결과 evidence(16절), `protocolReview`(17절)
 
@@ -433,7 +435,7 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 ## 15. 새 형식 — 처음 보는 인터페이스, 룰 세트 v5 [총괄 결정 12/14, 사용자 확인 대기]
 
 - 이 절은 0절 결정 5("구성이 어긋나도 바로 이상으로 확정하지 않는다")를 처음 보는 인터페이스에도 적용한 **12/14 사용자 방향에 따른 총괄 결정이고, 사용자 확인 대기**다. 11/13 결정 "처음 보는 인터페이스 = 이상 + 알림"(1절·4.1)을 바꾼다
-- **되돌릴 수 있게 구현은 판정 함수의 한 갈래에서만 정한다**: Detector는 "항목 없음 ∧ `hard:unregistered-interface` 켜짐"의 결과를 고르는 곳 한 군데에서, 시도에 고정한 룰 세트의 hash 버전이 5 이상이면 이 절, 4 이하면 4.1 표를 쓴다. 구성 만들기·review 만들기·알림·화면은 `interface_new`를 review 종류 하나로만 다루고 이 결정에 따로 기대지 않는다. 사용자가 되돌리면 그 갈래만 지워 v5에서도 4.1 표(T `PROTO_INTERFACE_UNREGISTERED`, review v1)로 돌아간다
+- **되돌릴 수 있게 구현은 판정 함수의 한 갈래에서만 정한다**: Detector는 "항목 없음 ∧ `hard:unregistered-interface` 켜짐"의 결과를 고르는 곳 한 군데에서, 시도에 고정한 룰 세트의 hash 버전이 5 이상이면 이 절, 4 이하면 4.1 표를 쓴다. **결과 갈래(N + review `interface_new` / T `PROTO_INTERFACE_UNREGISTERED` + review v1)와 방법 버전 이름(`unregistered-interface-v2` / `unregistered-interface-v1`)은 이 한 갈래 값(hash 버전 ≥ 5인지) 하나에서 함께 정한다** — 둘을 따로 판단하지 않는다. 4.1 표의 없음 값·인터페이스 모름·입력 상한 보류의 방법 버전도 같은 값으로 고른다. 그래서 되돌릴 때 이 값을 정하는 곳 하나만 고치면 결과와 방법 버전이 함께 바뀐다. 구성 만들기·review 만들기·알림·화면은 `interface_new`를 review 종류 하나로만 다루고 이 결정에 따로 기대지 않는다. 사용자가 되돌리면 그 갈래만 지워 v5에서도 4.1 표(T `PROTO_INTERFACE_UNREGISTERED`, review v1)로 돌아간다
 - 대상: 기능 켜짐(4.1) ∧ 인터페이스가 정해짐(3.1a) ∧ 그 인터페이스 항목 없음(두 형식 모두) ∧ `hard:unregistered-interface` 켜짐 ∧ 룰 세트 hash 버전 ≥ 5
 
 | 경우 | 결과 |
@@ -441,7 +443,7 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 | PROCESS 입력 상한 초과(`graph_truncated`) | 보류 `capacity` + `graph_truncated` — 지금과 같다(4.1 표 예외: 붙이는 판정을 정할 수 없어 그 거래의 모든 판정에서 평가하므로) |
 | 그 밖(구성을 만들었든 못 만들었든) | **N** + review `interface_new`, level `review`. 구성을 만들었으면 `stages` = 셀 단계(모두 `new`), `compositionKey` = 구성 키. 못 만들었으면 `stages: []`·`compositionKey: null`·`stagesReason` = 12절 사유. `PROCESS_COUNT` 비교(14절 3~5번)는 하지 않는다(비교할 항목이 없다) |
 
-- 방법은 `hard:unregistered-interface`, 결과의 `methodVersion` = **`unregistered-interface-v2`** — 룰 세트 v5 판정에서 이 방법이 내는 결과 전부(위 두 행과 4.1 표의 없음 값·인터페이스 모름 보류 행 포함). 룰 세트 v1~v4 판정은 지금 그대로 `unregistered-interface-v1`(4.1 표)
+- 방법은 `hard:unregistered-interface`, 결과의 `methodVersion` = **`unregistered-interface-v2`** — 룰 세트 v5 판정에서 이 방법이 내는 결과 전부(위 두 행과 4.1 표의 없음 값·인터페이스 모름 보류 행 포함). 룰 세트 v1~v4 판정은 지금 그대로 `unregistered-interface-v1`(4.1 표). 어느 이름을 쓸지는 위 한 갈래 값으로 정한다(결과 갈래와 같은 값)
 - 내장 하드룰 목록(`hard_rules.py` `HARD_RULES`, API `hardRuleCatalog.ts`)의 `methodVersion`은 **`unregistered-interface-v1` 그대로 둔다**. 이유: 저장된 하드룰 항목의 `methodVersion`이 목록 값과 다르면 Detector는 `hard_rule_version_unknown`으로 시도를 실패시키고, API는 목록 값과 같을 때만 저장된 위험도를 읽는다 — 목록 값을 바꾸면 v1~v4 행 판정이 실패하거나 저장 위험도가 기본값으로 돌아간다. 방법 결과의 `methodVersion`만 룰 세트 버전에 따라 고른다
 - 위험도: v5에서 이 방법은 T를 내지 않으므로 `hardRules`의 `hard:unregistered-interface` `severity`는 판정에 쓰이지 않는다. 값은 hash 호환을 위해 그대로 저장하고 화면은 숨긴다(protocol-settings-ui.md 3.1절)
 
@@ -459,7 +461,7 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 
 ```json
 [{"interfaceMatched": true, "review": "stage_changed",
-  "compositionKey": "IF_A_PR001::DB.READER:TSC|IF_A_PR002:IF_A_PR001:DB.UPDATER:SOL",
+  "compositionKey": "IF_A_PR001::DB.READER:CH_A|IF_A_PR002:IF_A_PR001:DB.UPDATER:CH_B",
   "steps": ["process:TX1:IF_A_PR001", "process:TX1:IF_A_PR002"], "auxiliarySteps": ["process:TX1:IF_A_STUB"]}]
 ```
 
@@ -473,7 +475,7 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 
 - 원천 값 복사(detection-decision.md 11.5 "원천 값 전체를 복사하지 않음"): 단계는 노드 id로만 남긴다(5.2와 같은 방식). `compositionKey`만 예외로 둔다 — 확정 이상 대조에 쓴 식별자이고, T에는 `protocolReview`가 없어 어느 구성이 확정 이상과 맞았는지 남길 곳이 여기뿐이다. 단계별 원래 값은 `protocolReview`(17절)에만 둔다
 - 한 판정에 프로토콜 방법은 많아야 1개. `methodResults` 순서(내장 → `hard:rel-*` → `hard:proto-*`)·하드룰 대조 집합·v3 투영 제외는 5.2와 같다. 하드룰 대조의 위험도 비교는 T일 때만이라 review가 있는 N은 위험도를 대조하지 않는다
-- 스냅샷 판독(시도 실패, 꺼진 항목도 검사 — 10절 "6단계 구현 세부"와 같은 원칙): 새 형식 항목이 rule-set.md v5.2 모양·상한·값 검사를 어기거나 `paths`·`stages`가 둘 다 있거나 둘 다 없으면 `invalid_protocol_rule:<id>`. `protocolOptions` 판독 실패 → `invalid_rule_set_snapshot:protocolOptions`. v1~v4 행에 새 형식 항목 또는 `protocolOptions` 키가 있으면 → `protocol_stages_require_v5`(rule-set.md v5.5)
+- 스냅샷 판독(시도 실패, 꺼진 항목도 검사 — 10절 "6단계 구현 세부"와 같은 원칙): 새 형식 항목이 rule-set.md v5.2 모양·상한·값 검사를 어기거나 `paths`·`stages`가 둘 다 있거나 둘 다 없으면 `invalid_protocol_rule:<id>`. 값 검사에는 **저장 단계 `dependsOn`이 앞뒤 ASCII 공백·탭·CR·LF를 뺀 값이 `NONE`인 문자열이면 무효**도 든다(시작 단계는 `null`로만 저장한다. 관측의 `NONE`은 12절 4에서 시작으로 분류되어 `null`과 비교되므로, `NONE` 문자열로 저장된 단계는 어떤 거래와도 같지 않아 늘 `changed`가 된다 — API도 저장 때 422, rule-set.md v5.3). `protocolOptions` 판독 실패 → `invalid_rule_set_snapshot:protocolOptions`. v1~v4 행에 새 형식 항목 또는 `protocolOptions` 키가 있으면 → `protocol_stages_require_v5`(rule-set.md v5.5)
 
 ## 17. 새 형식 — 알림 근거 `evidence.protocolReview` v2 [제안 — API·WebUI가 읽는 필드]
 
@@ -485,10 +487,10 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 {"version": 2, "kind": "stage_changed", "level": "review",
  "interfaceId": "IF_A", "protocolRuleId": "hard:proto-5c1e9a07", "ruleSetRevision": 21,
  "transactionObservationId": "…",
- "compositionKey": "IF_A_PR001::DB.READER:TSC|IF_A_PR002:IF_A_PR001:DB.UPDATER:SOL",
- "stages": [{"processId": "IF_A_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "TSC", "status": "known"},
-            {"processId": "IF_A_PR002", "dependsOn": "IF_A_PR001", "adapterType": "DB.UPDATER", "channelId": "SOL",
-             "status": "changed", "registered": {"dependsOn": "IF_A_PR001", "adapterType": "DB.WRITER", "channelId": "SOL"}}],
+ "compositionKey": "IF_A_PR001::DB.READER:CH_A|IF_A_PR002:IF_A_PR001:DB.UPDATER:CH_B",
+ "stages": [{"processId": "IF_A_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "CH_A", "status": "known"},
+            {"processId": "IF_A_PR002", "dependsOn": "IF_A_PR001", "adapterType": "DB.UPDATER", "channelId": "CH_B",
+             "status": "changed", "registered": {"dependsOn": "IF_A_PR001", "adapterType": "DB.WRITER", "channelId": "CH_B"}}],
  "auxiliary": ["IF_A_STUB"], "processCount": 2, "stagesReason": null}
 ```
 
@@ -505,7 +507,7 @@ Status: draft — 실험 기능 설계. **12/14 개정: 새 형식(단계 구성
 | `stages` | 셀 단계 `[{processId, dependsOn, adapterType, channelId, status, registered?}]`, `processId` 코드 포인트 순. 값은 원래 값(`dependsOn` 시작 = `null`). `status` `known`·`changed`·`new`(14절, `interface_new`는 모두 `new`). `registered`는 `status`가 `changed`일 때만 있는 키: 항목에 등록된 정의 `{dependsOn, adapterType, channelId}`. 구성을 못 만들었으면 `[]` |
 | `auxiliary` | 보조 후보로 뺀 `processId` 원래 값, 코드 포인트 순. 없으면 `[]` |
 | `processCount` | 11절의 유효한 `PROCESS_COUNT` 정수, 없음이면 `null` |
-| `stagesReason` | 구성을 못 만든 사유(12절 — `interface_new`에서만 생긴다. `graph_truncated`는 보류라 오지 않는다), 아니면 `null` |
+| `stagesReason` | 구성을 못 만든 사유(12절 — `interface_new`에서만 생긴다. `graph_truncated`는 보류라 오지 않는다), 아니면 `null`. `interface_new`에서 셀 단계가 0개(모든 단계가 보조 후보로 빠짐, 12절 10)면 사유가 없으므로 `stages: []`·`compositionKey: null`·`stagesReason: null`이다 — 화면은 이 경우를 사유 대신 "비교할 단계가 없음(모두 보조 단계)"으로 보인다(protocol-settings-ui.md 4.1절) |
 
 - 크기: 셀 단계 ≤ 64, `auxiliary` ≤ 입력 상한 200. 값은 원천 그대로(자르지 않음)
 - 읽는 곳: 알림(notifications.md, protocol-settings-ui.md 5.1절), 확인 대기 요약(protocol-settings-ui.md 5.2절), 분석 상세(analysis-ui.md). 형식이 다르면 알림을 만들지 않는다(v1과 같은 원칙). LLM 경로 설명(protocol-explanation-job.md)은 v2를 받지 않는다(후속)
@@ -519,17 +521,19 @@ if R에 켜진 프로토콜 항목이 없음(두 형식 모두 셈):      기록
 if 판정 관측 transaction_id 없음:                         relationNotes not_applicable / transaction_id_missing
 if 거래 행 도착 확정 전:                                   relationNotes deferred_to_transaction       # 5.1
 if 붙이는 판정이 아님 and not 입력 상한 초과:              기록 없음                                    # 5.1, 10절
+v5갈래 = (R의 hash 버전 >= 5)                              # 15절의 한 갈래 값 — 아래 미등록 결과 갈래와 방법 버전 이름을 모두 이 값 하나로 정한다
+미등록버전 = v5갈래이면 unregistered-interface-v2, 아니면 unregistered-interface-v1
 인터페이스 = 3.1a
-if 인터페이스가 없음 값 / 모름:                            4.1 표 행(미등록 규칙 켜짐이면 hard:unregistered-interface 보류,
-                                                           methodVersion은 R이 v5면 unregistered-interface-v2, 아니면 v1)
+if 인터페이스가 없음 값 / 모름:                            4.1 표 행(미등록 규칙 켜짐이면 hard:unregistered-interface 보류, methodVersion = 미등록버전)
 E = R.protocolRules에서 interfaceId가 같은 항목
 if E 있음 and not E.enabled:                               relationNotes not_applicable / protocol_disabled
 if E 있음 and E에 paths:                                   이전 형식 판정(3.2·5.2, protocol-path-v1, T면 protocolReview v1)
 if E 있음 and E에 stages:                                  새 형식 판정(아래, protocol-stages-v1)
 # 여기부터 E 없음
 if hard:unregistered-interface 꺼짐:                       기록 없음
-if R의 hash 버전 <= 4:                                     4.1 표(입력 상한이면 보류 capacity, 아니면 T PROTO_INTERFACE_UNREGISTERED + review v1)
-15절 갈래: 입력 상한이면 보류 capacity / 아니면 N + review v2 interface_new    # [총괄 결정 12/14, 사용자 확인 대기] — 되돌릴 때 이 한 갈래만
+if not v5갈래:                                             4.1 표(입력 상한이면 보류 capacity, 아니면 T PROTO_INTERFACE_UNREGISTERED + review v1), methodVersion = 미등록버전
+15절 갈래(v5갈래): 입력 상한이면 보류 capacity / 아니면 N + review v2 interface_new, methodVersion = 미등록버전
+                                                           # [총괄 결정 12/14, 사용자 확인 대기] — 되돌릴 때 v5갈래를 정하는 한 줄만 고친다
 
 새 형식 판정(E):
   사유, 보조, 셀 = 구성 만들기(PROCESS 행, R.protocolOptions.auxiliarySuffixes, PROCESS_COUNT)    # 12절
@@ -546,6 +550,7 @@ if R의 hash 버전 <= 4:                                     4.1 표(입력 상
 ```
 
 - `protocolReview`는 위에서 review를 낸 방법이 최종 `methodResults`에서도 `succeeded`·`anomalous: false`일 때만 둔다(17절)
+- 미등록 인터페이스의 결과 갈래(N + review v2 / T + review v1)와 방법 버전 이름(`unregistered-interface-v2` / `-v1`)은 같은 `v5갈래` 값에서 나온다(15절). 두 곳에서 hash 버전을 따로 보지 않는다
 
 ## 19. 새 형식 — 판정 자리·재판정·적용 시점
 
@@ -559,16 +564,22 @@ if R의 hash 버전 <= 4:                                     4.1 표(입력 상
 
 - 묶음 키 = (`interfaceId`, `compositionKey` 또는 `""`). 같은 구성이 반복되면 묶음 하나의 판정 수·처음·마지막 판정만 는다. v2 묶음과 v1 묶음(`interfaceId`, `pathKey`)은 섞지 않는다(항목 키 식이 다르다)
 - 표시 등급: `level` `review` = "확인 필요", `info` = "참고". 묶음의 `kind`·`level`·단계 값은 묶음 안 **가장 최근 판정**의 review로 정한다(룰 세트가 바뀌면 같은 구성이 다른 kind를 낼 수 있다)
+- **행이 빠진 거래의 구성**(아래 "행 빠짐 구성"): review `processCount`가 있고 review `stages` 수(셀 단계 수) < `processCount`인 묶음 [총괄 결정 12/14]. 판정 규칙(14절 순서)은 바꾸지 않는다 — 이런 review는 14절 2번(`stage_changed` — (가)가 4번 행 빠짐 보류보다 앞)과 15절(`interface_new` — `PROCESS_COUNT`를 비교하지 않음)에서만 생긴다(`combination_new`는 4번을 지난 뒤라 생기지 않는다). 이 구성은 행이 빠진 거래의 일부라 정상 조합으로 등록하지 않는다. 아래 상태·버튼 규칙에서 이것만 다르다
 - **묶음 상태 `resolution`**: 저장하지 않고 **읽을 때 현재 룰 세트(최대 버전)와 대조**해 계산한다(위에서부터 처음 맞는 것). 항목의 켜짐 여부는 보지 않는다
   1. `confirmed`: 그 인터페이스 항목이 새 형식이고 `compositionKey`가 그 항목 `confirmedAnomalies`에 있음
-  2. `added`: 그 인터페이스 항목이 새 형식이고, review `stages`의 모든 단계가 항목 `stages`에 같은 `processId`·같은 (`dependsOn`, `adapterType`, `channelId`)로 있고, 그 `processId` 집합이 항목 `compositions`에 있음. review `stages`가 `[]`(구성을 못 만듦·셀 단계 0개)이면 그 인터페이스에 단계가 1개 이상인 새 형식 항목이 있을 때 `added` [제안 — 비교할 구성이 없어 "인터페이스가 등록됨"으로 본다]
+  2. `added`: 그 인터페이스 항목이 새 형식이고, review `stages`의 모든 단계가 항목 `stages`에 같은 `processId`·같은 (`dependsOn`, `adapterType`, `channelId`)로 있고, 그 `processId` 집합이 항목 `compositions`에 있음. **행 빠짐 구성은 조합 조건을 보지 않는다**(모든 단계가 같은 정의로 등록돼 있으면 `added`) [제안 — 아래 [정상 프로토콜에 추가]가 조합을 더하지 않고, 등록 뒤 같은 모양 거래는 14절 4번 보류라 review가 다시 나지 않으므로]. review `stages`가 `[]`(구성을 못 만듦·셀 단계 0개)이면 그 인터페이스에 단계가 1개 이상인 새 형식 항목이 있을 때 `added` [제안 — 비교할 구성이 없어 "인터페이스가 등록됨"으로 본다]
   3. 그 밖 `null`(처리 전)
 - 버튼(관리자, `resolution: null`일 때)
   - [정상 프로토콜에 추가]: 그 인터페이스 프로토콜 상세를 **알림 구성을 미리 반영한 상태**로 연다 — `changed` 단계는 정의를 관측 값으로 바꾸고, `new` 단계는 더하고, 셀 단계 `processId` 집합을 조합에 더한다(항목이 없으면 새 형식 새 항목). 관리자가 확인창 뒤 저장 → 새 버전. 지금 항목이 이전 형식이면 [관측 구성으로 바꾸기]처럼 같은 id의 새 형식 항목으로 바꾸는 미리 반영이다(경로는 없어진다 — 확인창에 표시). `stages`가 `[]`인 알림은 미리 반영 없이 상세만 연다
+    - 행 빠짐 구성: 단계 정의 교체(`changed`)·추가(`new`)만 미리 반영하고 **조합은 더하지 않는다**. 화면은 조합을 더하지 않은 까닭을 알린다(protocol-settings-ui.md 4.1절 [사용자 확인 문구]). 새 항목이거나 이전 형식 항목을 바꾸는 경우처럼 조합이 0개가 되면 그대로는 저장되지 않으므로(rule-set.md v5.3 12번 — 단계가 1개 이상이면 조합 1개 이상) 조합을 추가해야 저장할 수 있다는 것도 함께 알린다
   - [이상으로 확정]: 확인창 뒤 룰 세트 저장으로 그 항목 `confirmedAnomalies`에 `compositionKey`를 더한다 → 새 버전. 항목이 없으면(새 인터페이스) 확정 전용 항목(`stages: []`·`compositions: []`·`confirmedAnomalies: [키]`·`severity: "critical"`·`enabled: true`)을 만든다. `compositionKey`가 `null`이거나 지금 항목이 이전 형식이면 이 버튼을 두지 않는다(더할 곳·확정할 구성이 없다). 키가 저장 상한(rule-set.md v5.2, 16384 코드 포인트)을 넘으면 저장이 422가 되므로 화면이 먼저 막는다
+    - 행 빠짐 구성: 확인창에 "행이 빠진 거래의 구성이라, 확정하면 그 뒤 같은 모양으로 행이 빠진 거래가 이상으로 판정된다"는 경고를 더한다(14절 1번 확정 이상이 4번 행 빠짐 보류보다 앞이기 때문. 문장은 protocol-settings-ui.md 4.1절 [사용자 확인 문구])
   - 두 버튼 모두 확인창 뜻: 저장 뒤 시작하는 판정부터 적용되고, 이미 정상으로 기록된 같은 구성 판정은 다시 판정하지 않는다(19절). 문구는 protocol-settings-ui.md 4.1절 [사용자 확인 문구]
 - 확인 대기 요약(protocol-settings-ui.md 5.2절): 알림 조회 범위 안 v2 묶음 중 `resolution`이 `null`인 것을 인터페이스별 `level` 수로 센다 — 프로토콜 목록의 "확인 대기" 열
-- 이전 형식 알림(v1)의 [정상 프로토콜에 추가]·[이상 유지]·DB 023은 그대로다(5.3·8절). v2 알림에는 [이상 유지]가 없다
+- 이전 형식 알림(v1)의 [이상 유지]·DB 023은 그대로다(5.3·8절). v2 알림에는 [이상 유지]가 없다
+- **룰 세트 v5에서 v1 알림**(이전 형식 항목의 `path_unmatched`, 룰 세트 v1~v4 판정 때 나온 `interface_unregistered`) [총괄 결정 12/14 — API·화면은 protocol-settings-ui.md 5절]: 룰 세트 v5의 API·화면은 새 항목을 새 형식으로만 만들므로(0절) 5.3의 "항목이 없으면 새 항목"(경로를 가진 이전 형식 새 항목)은 v1~v4 화면의 동작이고, v5에서는 아래와 같다
+  - [정상 프로토콜에 추가]: 그 인터페이스 항목이 **이전 형식**이면 지금처럼 경로를 그 항목 `paths`에 더한 편집 상태로 연다. 항목이 **새 형식이거나 없으면** 미리 반영 없이 새 형식 상세만 연다(경로를 더하지 않는다 — 채널 경로는 단계 구성에 더할 수 없다)
+  - `resolution` `added`: 경로가 있는 알림은 그 인터페이스 항목이 이전 형식이고 `paths`에 그 경로가 있음 **또는** 그 인터페이스 항목이 새 형식임(단계 구성으로 등록되어 그 경로 비교가 없어짐). 경로 없는 알림(`routes: []`)은 형식과 무관하게 그 인터페이스 항목이 있으면 `added`. `kept`(DB 023 이상 유지 기록)는 그대로
 - 알림 시점(`first_seen`)·관리자 전용·범위 이동·읽음은 v1 알림과 같다(protocol-settings-ui.md 5절)
 
 ## 21. 새 형식 — 영역별 할 일·시험 [제안]

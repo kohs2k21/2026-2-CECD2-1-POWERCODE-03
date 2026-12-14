@@ -1,5 +1,5 @@
 Created: 2026-10-17T01:49:42+09:00
-Updated: 2026-12-14T15:00:00+09:00
+Updated: 2026-12-14T16:50:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: current
 
@@ -130,19 +130,19 @@ Status: current
                 "maxAuxiliaryProcessIds": 64, "maxOutputCompositions": 64, "reasonOrder": ["cross_split", "…"]},
  "interfaces": [
    {"interfaceId": "IF_A", "status": "draft", "transactions": 120, "completeTransactions": 100,
-    "excludedReasons": {"stages_incomplete": 15, "process_count_absent": 5},
+    "excludedReasons": {"process_count_absent": 5, "stages_incomplete": 15},
     "auxiliary": {"transactions": 4, "processIds": ["IF_A_STUB"], "omittedProcessIds": 0},
     "stages": [
-      {"processId": "IF_A_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "TSC", "transactions": 100},
-      {"processId": "IF_A_PR002", "dependsOn": "IF_A_PR001", "adapterType": "DB.UPDATER", "channelId": "SOL", "transactions": 100,
-       "variants": [{"dependsOn": "IF_A_PR001", "adapterType": "DB.UPDATER", "channelId": "SOL", "transactions": 70},
-                    {"dependsOn": "IF_A_PR001", "adapterType": "DB.WRITER", "channelId": "SOL", "transactions": 30}],
+      {"processId": "IF_A_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "CH_A", "transactions": 100},
+      {"processId": "IF_A_PR002", "dependsOn": "IF_A_PR001", "adapterType": "DB.UPDATER", "channelId": "CH_B", "transactions": 100,
+       "variants": [{"dependsOn": "IF_A_PR001", "adapterType": "DB.UPDATER", "channelId": "CH_B", "transactions": 70},
+                    {"dependsOn": "IF_A_PR001", "adapterType": "DB.WRITER", "channelId": "CH_B", "transactions": 30}],
        "omittedVariants": 0}],
     "omittedStages": 0,
     "compositions": [{"processIds": ["IF_A_PR001", "IF_A_PR002"], "transactions": 100, "ratio": 1.0, "rare": false}],
     "distinctCompositions": 1,
     "omittedCompositions": {"compositions": 0, "transactions": 0}}],
- "excludedReasons": {"no_transaction_row": 3, "stages_incomplete": 15, "process_count_absent": 5},
+ "excludedReasons": {"no_transaction_row": 3, "process_count_absent": 5, "stages_incomplete": 15},
  "transactionIdMissingRows": 0}
 ```
 

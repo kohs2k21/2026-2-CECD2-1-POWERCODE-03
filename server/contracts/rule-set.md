@@ -1,5 +1,5 @@
 Created: 2026-11-02T18:00:00+09:00
-Updated: 2026-12-14T15:00:00+09:00
+Updated: 2026-12-14T16:50:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: draft
 
@@ -205,7 +205,7 @@ Status: draft
 }
 ```
 
-- `GET /api/rule-set/history/:revision`: 위 항목(`contentHash`·`contentHashVersion`은 행 값 그대로) + `snapshot`(그 리비전의 `hardRules[]`·`softRules[]` 전체, `GET /api/rule-set`와 같은 형식) — 되돌리기 본문의 출처. r0 포함. **스냅샷은 저장 당시 그대로**(투영하지 않음 — 그 뒤 추가된 내장 규칙을 채우지 않고 r0는 2개, v1 스냅샷의 `hard:process-status`는 `process-status-hr-v1`·3코드 severity이거나 `severity`가 없을 수 있음); 화면은 그대로 보내고 서버가 되돌리기 분기에서 '없는 규칙'은 꺼짐·내장 기본 severity로, '있으나 v1이거나 `methodVersion`이 없는 `hard:process-status`'는 내장 기본값·현재 `methodVersion`으로 채움(원칙 절 API 해석 규칙)
+- `GET /api/rule-set/history/:revision`: 위 항목(`contentHash`·`contentHashVersion`은 행 값 그대로) + `snapshot`(그 리비전의 `hardRules[]`·`softRules[]` 전체, `GET /api/rule-set`와 같은 형식) — 되돌리기 본문의 출처. r0 포함. **스냅샷은 저장 당시 그대로**(투영하지 않음 — 그 뒤 추가된 내장 규칙을 채우지 않고 r0는 2개, v1 스냅샷의 `hard:process-status`는 `process-status-hr-v1`·3코드 severity이거나 `severity`가 없을 수 있음, v1~v4 리비전에는 `protocolOptions`를 채우지 않음 — v5.2); 화면은 그대로 보내고 서버가 되돌리기 분기에서 '없는 규칙'은 꺼짐·내장 기본 severity로, '있으나 v1이거나 `methodVersion`이 없는 `hard:process-status`'는 내장 기본값·현재 `methodVersion`으로 채움(원칙 절 API 해석 규칙)
 - 이력은 **삭제·수정 없음**(append-only). 화면 하단 읽기 전용 목록 + **모든 항목에 [이 상태로 되돌리기] 항상 표시**(변경 크기·최근 여부 기준 없음, r0 포함; → 저장 흐름) [확정 R3·11/02 9.4]. 되돌릴 수 없는 리비전(스냅샷의 하드룰 id가 현재 Detector 목록에 없음)은 버튼은 두되 저장 시 422 `hard_rule_unknown` 사유를 표시
 
 ## 리비전 형식 — 정수 리비전 + 내용 hash [합의 11/02 — 사용자 확인 필요 (b)]
@@ -448,8 +448,8 @@ Status: draft
 
 ```json
 {"id": "hard:proto-5c1e9a07", "interfaceId": "IF_A",
- "stages": [{"processId": "IF_A_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "TSC"},
-            {"processId": "IF_A_PR002", "dependsOn": "IF_A_PR001", "adapterType": "DB.WRITER", "channelId": "SOL"}],
+ "stages": [{"processId": "IF_A_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "CH_A"},
+            {"processId": "IF_A_PR002", "dependsOn": "IF_A_PR001", "adapterType": "DB.WRITER", "channelId": "CH_B"}],
  "compositions": [["IF_A_PR001", "IF_A_PR002"]],
  "confirmedAnomalies": [],
  "severity": "critical", "enabled": true,
@@ -460,7 +460,7 @@ Status: draft
 | 키 | 규칙 |
 |---|---|
 | `id`·`interfaceId`·`severity`·`enabled`·`source`·`createdAtRevision`·`updatedAtRevision` | 이전 형식 항목과 같다(v3.2·v3.4·v3.6, protocol-rules.md 4절). `source`는 항목에만 있고 단계·조합에는 없다. hash 입력 아님 |
-| `stages` | 아는 단계 정의 배열 0~**64**개. 원소는 정확히 `{processId, dependsOn, adapterType, channelId}`. `processId`·`adapterType`·`channelId`는 문자열 공통 규칙(v3.6 — 원래 값 그대로, 없음 값 거절, 1~512 코드 포인트, storable). `dependsOn`은 `null`(시작 단계) 또는 문자열 공통 규칙. `processId`는 항목 안에서 유일 |
+| `stages` | 아는 단계 정의 배열 0~**64**개. 원소는 정확히 `{processId, dependsOn, adapterType, channelId}`. `processId`·`adapterType`·`channelId`는 문자열 공통 규칙(v3.6 — 원래 값 그대로, 없음 값 거절, 1~512 코드 포인트, storable). `dependsOn`은 `null`(시작 단계) 또는 문자열 공통 규칙. 단 앞뒤 ASCII 공백·탭·CR·LF를 뺀 값이 정확히 `NONE`인 문자열은 무효다(시작 단계는 `null`로만 저장 — 판정은 관측 `NONE`을 시작으로 분류해 `null`과 비교하므로 `NONE` 문자열로 저장된 단계는 어떤 거래와도 같지 않다, protocol-rules.md 12절 4·16절). `processId`는 항목 안에서 유일 |
 | `compositions` | 아는 조합 배열 0~**64**개. 조합 = `processId` 문자열 배열 1~64개, 원소는 모두 그 항목 `stages`의 `processId`(원래 문자열 정확 일치), 조합 안 중복 금지. 원소를 정렬해 같은 배열이 되는 조합 두 개 금지 |
 | `confirmedAnomalies` | 관리자가 [이상으로 확정]한 구성 키(protocol-rules.md 13절) 배열 0~**64**개. 원소는 문자열 1~**16384** 코드 포인트, storable, 배열 안 중복 금지(원래 문자열 비교). 구성 키 문법은 검사하지 않는다(맞지 않는 값은 어떤 구성과도 같지 않을 뿐이다) |
 | 빈 항목 규칙 | `stages`가 1개 이상이면 `compositions`도 1개 이상. `stages`가 `[]`이면 `compositions`도 `[]`이고 `confirmedAnomalies`가 1개 이상이어야 한다(확정 전용 항목 — 새 인터페이스를 [이상으로 확정]해 만든 항목) |
@@ -477,6 +477,7 @@ Status: draft
   - 정확히 `{auxiliarySuffixes}`. 문자열 0~**16**개, 각 문자열은 문자열 공통 규칙(v3.6 — 원래 값 그대로, 없음 값 거절, storable)에 길이만 1~**32** 코드 포인트, 배열 안 중복 금지(원래 문자열 비교). API는 코드 포인트 순으로 정렬해 저장한다. 빈 배열 = 보조 후보 없음
   - 기본값 `["_STUB", "_DEV", "_GW"]`(정렬하면 `["_DEV", "_GW", "_STUB"]`). v1~v4 행·키 없는 스냅샷은 기본값으로 읽는다(판정·Trainer 작업 입력·`GET` 응답·비교 모두)
   - v5 저장은 항상 `protocolOptions` 키를 쓴다. `GET /api/rule-set` 응답도 항상 싣는다(행에 없으면 기본값을 정렬해 채움)
+  - 변경 이력 `GET /api/rule-set/history/:revision`의 `snapshot`은 **저장된 그대로**다(변경 이력 절 "스냅샷은 저장 당시 그대로"). v1~v4 리비전 스냅샷에는 `protocolOptions`를 채우지 않는다(키 없음). 항상 싣는 것은 현재 상태 `GET /api/rule-set`뿐이다. 그 스냅샷으로 되돌리면 `protocolOptions`가 없으므로 기본값을 쓴다(v5.3)
 - 응답 `counts`는 v3.2 그대로(`protocolEnabled`·`protocolTotal`은 두 형식을 함께 센다)
 
 ### v5.3 저장 — `PUT /api/rule-set` v5 추가 규칙
@@ -494,7 +495,7 @@ Status: draft
 | 4 | (이전 형식 항목) 경로 모양·채널 값 | `protocol_path_invalid:<ref>`(v3.6 그대로) |
 | 5 | (이전 형식) 같은 경로 2개 | `protocol_path_duplicate:<ref>` |
 | 6 | (이전 형식) 경로 0개 또는 > 64 | `protocol_path_limit_exceeded:<ref>` |
-| 7 | (새 형식) 단계 원소가 객체 아님·키가 정확히 `{processId, dependsOn, adapterType, channelId}`가 아님·`processId`·`adapterType`·`channelId`가 문자열 공통 규칙 위반·`dependsOn`이 `null`도 아니고 문자열 공통 규칙도 아님 | `protocol_stage_invalid:<ref>` |
+| 7 | (새 형식) 단계 원소가 객체 아님·키가 정확히 `{processId, dependsOn, adapterType, channelId}`가 아님·`processId`·`adapterType`·`channelId`가 문자열 공통 규칙 위반·`dependsOn`이 `null`도 아니고 문자열 공통 규칙도 아님·`dependsOn`이 앞뒤 ASCII 공백·탭·CR·LF를 뺀 값이 정확히 `NONE`인 문자열(시작 단계는 `null`만) | `protocol_stage_invalid:<ref>` |
 | 8 | (새 형식) 같은 `processId` 단계 2개 | `protocol_stage_duplicate:<ref>` |
 | 9 | (새 형식) 단계 > 64, 또는 단계 0개인데 `confirmedAnomalies`도 0개(빈 항목) | `protocol_stage_limit_exceeded:<ref>` |
 | 10 | (새 형식) 조합이 배열 아님·0개 원소·원소가 그 항목 단계의 `processId`가 아님(단계 0개 항목의 조합 포함)·조합 안 중복 | `protocol_composition_invalid:<ref>` |
@@ -534,25 +535,25 @@ Status: draft
 - 배포 순서: **DB 040**(`content_hash_version` CHECK `(1,2,3,4,5)`, 새 표 없음) → **Detector·Trainer v5**(같은 배포: Detector는 v5 행 읽기·새 형식 판정, Trainer는 작업 입력 `protocolOptions` 받기·`protocolStageDrafts`) → **API v5**(+ 같은 세션 WebUI). `CONTENT_HASH_VERSION = 5`이면 **모든 저장이 v5**(v3.7·v4.5와 같은 방식, 내용이 같아도 첫 저장 hash가 바뀐다). Trainer가 먼저인 이유: API v5는 규칙 추천 작업 입력에 `protocolOptions`를 넣는데(trainer-service.md), 옛 Trainer `parse_input`은 모르는 키를 `relation_input_invalid`로 거절한다
 - v1~v4 행은 그대로 읽는다. Detector 시도 실패 코드(시도 실패 사유, `run_jobs` 실패 문자열):
   - v1~v4 행에 새 형식 항목(`stages` 키가 있는 프로토콜 항목) 또는 최상위 `protocolOptions` 키 → `protocol_stages_require_v5`
-  - 새 형식 항목 판독 실패(v5.2 모양·상한·값, `paths`·`stages` 둘 다 또는 둘 다 없음) → `invalid_protocol_rule:<id>`(꺼져 있어도 — 이전 형식과 같은 원칙)
+  - 새 형식 항목 판독 실패(v5.2 모양·상한·값 — 저장 단계 `dependsOn`이 앞뒤 ASCII 공백·탭·CR·LF를 뺀 값이 `NONE`인 문자열 포함, `paths`·`stages` 둘 다 또는 둘 다 없음) → `invalid_protocol_rule:<id>`(꺼져 있어도 — 이전 형식과 같은 원칙)
   - `protocolOptions` 판독 실패 → `invalid_rule_set_snapshot:protocolOptions`
   - 이전 형식 항목 판독은 v3.7 그대로
 - 되돌림: 첫 v5 행 전에만 API v4 코드·DB CHECK `(1,2,3,4)`로 되돌릴 수 있다. 그 뒤는 앞으로만 고친다
-- 판정 정의의 버전 갈래: 처음 보는 인터페이스 결과는 시도에 고정한 행의 hash 버전으로 고른다(v5 이상 = protocol-rules.md 15절, v4 이하 = 4.1 표)
+- 판정 정의의 버전 갈래: 처음 보는 인터페이스 결과는 시도에 고정한 행의 hash 버전으로 고른다(v5 이상 = protocol-rules.md 15절, v4 이하 = 4.1 표). **결과 갈래(N + review v2 / T + review v1)와 방법 버전 이름(`unregistered-interface-v2` / `-v1`)을 이 한 갈래 값에서 함께 정한다**(protocol-rules.md 15·18절 — 둘을 따로 고르지 않는다)
 
 ### v5.6 구현 시험 기준값 — v5
 
-- 2026-12-14 Python 3.10 `hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()`로 계산했고, Node 22로 따로 구현해(키 정렬은 `ruleSetContract.ts` `sortKeys`와 같음, 정렬은 코드 포인트 비교) 두 값 모두 같은 문자열·같은 값을 확인했다. 모두 **시험 입력**(실제 리비전 상태 아님, 값은 합성)이고, 정렬 함정을 보이려고 일부러 저장 순서(v5.2)를 따르지 않은 입력을 넣는다
+- 2026-12-14 Python 3.10 `hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()`로 계산했고, Node 22로 따로 구현해(키 정렬은 `ruleSetContract.ts` `sortKeys`와 같음, 정렬은 코드 포인트 비교) 두 값 모두 같은 문자열·같은 값을 확인했다(채널 값을 합성 이름 `CH_A`·`CH_B`·`CH_C`로 바꾼 뒤 Python 3.10·Node 22로 따로 다시 계산 — 정렬 함정은 `processId`·끝말에 있어 이름을 바꿔도 그대로다). 모두 **시험 입력**(실제 리비전 상태 아님, 값은 합성)이고, 정렬 함정을 보이려고 일부러 저장 순서(v5.2)를 따르지 않은 입력을 넣는다
 - (v5-a) 새 형식 두 항목 + `protocolOptions` 생략. 하드룰 `hard:unregistered-interface` 켬·`warning` 하나, 소프트·관계·창 규칙 빈 배열, **`protocolOptions` 키 없음**(→ 기본값을 정렬한 값). 프로토콜 항목 2개를 `hard:proto-0000000b` → `hard:proto-0000000a` 순서로 줌(정렬 순서와 반대)
-  - `hard:proto-0000000b`: `IF_B`, **꺼짐**, `warning`, 단계 `IF_B_PR002`(앞 `IF_B_PR001`, `DB.WRITER`, `SOL`) → `IF_B_PR001`(시작, `DB.READER`, `TSC`) 순서로 줌, 조합 `[["IF_B_PR002", "IF_B_PR001"]]`(조합 안 순서 뒤집힘), 확정 이상 없음, 항목 `source` 있음(빠짐)
-  - `hard:proto-0000000a`: `IF_A`, 켬, `critical`, 단계 `IF_A_PR002`(앞 `IF_A_PR001`, `DB.WRITER`, `SOL`) → `IF_A_PR001-B`(시작, `FILE.READER`, `HUB`) → `IF_A_PR001`(시작, `DB.READER`, `TSC`) 순서로 줌, 조합 `[["IF_A_PR002", "IF_A_PR001"], ["IF_A_PR001-B"]]`, 확정 이상 1개 `IF_A_PR001::DB.READER:TSC|IF_A_PR002:IF_A_PR001:DB.UPDATER:SOL`
+  - `hard:proto-0000000b`: `IF_B`, **꺼짐**, `warning`, 단계 `IF_B_PR002`(앞 `IF_B_PR001`, `DB.WRITER`, `CH_B`) → `IF_B_PR001`(시작, `DB.READER`, `CH_A`) 순서로 줌, 조합 `[["IF_B_PR002", "IF_B_PR001"]]`(조합 안 순서 뒤집힘), 확정 이상 없음, 항목 `source` 있음(빠짐)
+  - `hard:proto-0000000a`: `IF_A`, 켬, `critical`, 단계 `IF_A_PR002`(앞 `IF_A_PR001`, `DB.WRITER`, `CH_B`) → `IF_A_PR001-B`(시작, `FILE.READER`, `CH_C`) → `IF_A_PR001`(시작, `DB.READER`, `CH_A`) 순서로 줌, 조합 `[["IF_A_PR002", "IF_A_PR001"], ["IF_A_PR001-B"]]`, 확정 이상 1개 `IF_A_PR001::DB.READER:CH_A|IF_A_PR002:IF_A_PR001:DB.UPDATER:CH_B`
   - 조합 정렬 함정: 조합 정렬 키는 `IF_A_PR001:IF_A_PR002`와 `IF_A_PR001-B`이고 `-`(0x2D) < `:`(0x3A)라 `["IF_A_PR001-B"]`가 먼저다. 원소별 배열 비교면 `"IF_A_PR001"`이 `"IF_A_PR001-B"`의 앞부분이라 `["IF_A_PR001", "IF_A_PR002"]`가 먼저가 되어 값이 달라진다
-  - 직렬화 문자열(1,094자, UTF-8 1,094바이트) ``{"hardRules":[{"enabled":true,"id":"hard:unregistered-interface","severity":"warning"}],"protocolOptions":{"auxiliarySuffixes":["_DEV","_GW","_STUB"]},"protocolRules":[{"compositions":[["IF_A_PR001-B"],["IF_A_PR001","IF_A_PR002"]],"confirmedAnomalies":["IF_A_PR001::DB.READER:TSC|IF_A_PR002:IF_A_PR001:DB.UPDATER:SOL"],"enabled":true,"id":"hard:proto-0000000a","interfaceId":"IF_A","severity":"critical","stages":[{"adapterType":"DB.READER","channelId":"TSC","dependsOn":null,"processId":"IF_A_PR001"},{"adapterType":"FILE.READER","channelId":"HUB","dependsOn":null,"processId":"IF_A_PR001-B"},{"adapterType":"DB.WRITER","channelId":"SOL","dependsOn":"IF_A_PR001","processId":"IF_A_PR002"}]},{"compositions":[["IF_B_PR001","IF_B_PR002"]],"confirmedAnomalies":[],"enabled":false,"id":"hard:proto-0000000b","interfaceId":"IF_B","severity":"warning","stages":[{"adapterType":"DB.READER","channelId":"TSC","dependsOn":null,"processId":"IF_B_PR001"},{"adapterType":"DB.WRITER","channelId":"SOL","dependsOn":"IF_B_PR001","processId":"IF_B_PR002"}]}],"relationRules":[],"softRules":[],"trendRules":[]}`` → SHA-256 ``16e000fc7b34ff658d5d34716efd729ba77cb6c937e9fd17790865b755d8005a``
+  - 직렬화 문자열(1,101자, UTF-8 1,101바이트) ``{"hardRules":[{"enabled":true,"id":"hard:unregistered-interface","severity":"warning"}],"protocolOptions":{"auxiliarySuffixes":["_DEV","_GW","_STUB"]},"protocolRules":[{"compositions":[["IF_A_PR001-B"],["IF_A_PR001","IF_A_PR002"]],"confirmedAnomalies":["IF_A_PR001::DB.READER:CH_A|IF_A_PR002:IF_A_PR001:DB.UPDATER:CH_B"],"enabled":true,"id":"hard:proto-0000000a","interfaceId":"IF_A","severity":"critical","stages":[{"adapterType":"DB.READER","channelId":"CH_A","dependsOn":null,"processId":"IF_A_PR001"},{"adapterType":"FILE.READER","channelId":"CH_C","dependsOn":null,"processId":"IF_A_PR001-B"},{"adapterType":"DB.WRITER","channelId":"CH_B","dependsOn":"IF_A_PR001","processId":"IF_A_PR002"}]},{"compositions":[["IF_B_PR001","IF_B_PR002"]],"confirmedAnomalies":[],"enabled":false,"id":"hard:proto-0000000b","interfaceId":"IF_B","severity":"warning","stages":[{"adapterType":"DB.READER","channelId":"CH_A","dependsOn":null,"processId":"IF_B_PR001"},{"adapterType":"DB.WRITER","channelId":"CH_B","dependsOn":"IF_B_PR001","processId":"IF_B_PR002"}]}],"relationRules":[],"softRules":[],"trendRules":[]}`` → SHA-256 ``feba36aaefbce1c9e1276f32e1e7d49414940da1e8b58e18681fc774071ecfa6``
 - (v5-b) 이전 형식 항목 + 확정 전용 항목 + 보조 끝말 정렬 함정. 하드룰 `hard:unregistered-interface` 켬·`critical` 하나, 소프트·관계·창 규칙 빈 배열. 프로토콜 항목 2개를 `hard:proto-0000000d` → `hard:proto-0000000c` 순서로 줌
-  - `hard:proto-0000000d`: `IF_D`, 켬, `critical`, **확정 전용**(`stages: []`·`compositions: []`), 확정 이상 `["IF_D_PR001::DB.READER:TSC|IF_D_PR002:IF_D_PR001:DB.WRITER:SOL", "IF_D%3APR001::SERVICE.EXECUTOR:HUB"]` 순서로 줌(정렬하면 `%`(0x25) < `_`(0x5F)라 뒤집힌다 — 둘째 값은 `processId`에 `:`가 든 단계의 구성 키)
+  - `hard:proto-0000000d`: `IF_D`, 켬, `critical`, **확정 전용**(`stages: []`·`compositions: []`), 확정 이상 `["IF_D_PR001::DB.READER:CH_A|IF_D_PR002:IF_D_PR001:DB.WRITER:CH_B", "IF_D%3APR001::SERVICE.EXECUTOR:CH_C"]` 순서로 줌(정렬하면 `%`(0x25) < `_`(0x5F)라 뒤집힌다 — 둘째 값은 `processId`에 `:`가 든 단계의 구성 키)
   - `hard:proto-0000000c`: `IF_C`, 켬, `warning`, **이전 형식** 경로 `[{"channels": ["CH_B"], "source": {"kind": "draft"}}, {"channels": ["CH_A", "CH_B"]}]`(v3 모양 그대로, 경로 `source`는 빠짐)
   - `protocolOptions` `{"auxiliarySuffixes": ["_GW", "X:Y", "\u{10400}", "X-Y", "\u{FF3F}DEV"]}`. 코드 포인트 순은 `X-Y` < `X:Y` < `_GW` < `＿DEV`(U+FF3F) < `𐐀`(U+10400). JS 기본 정렬(UTF-16)은 U+10400(앞 단위 0xD801)을 U+FF3F보다 앞에 두어 값이 달라진다(Node로 확인)
-  - 직렬화 문자열(590자, UTF-8 595바이트) ``{"hardRules":[{"enabled":true,"id":"hard:unregistered-interface","severity":"critical"}],"protocolOptions":{"auxiliarySuffixes":["X-Y","X:Y","_GW","＿DEV","𐐀"]},"protocolRules":[{"enabled":true,"id":"hard:proto-0000000c","interfaceId":"IF_C","paths":[["CH_A","CH_B"],["CH_B"]],"severity":"warning"},{"compositions":[],"confirmedAnomalies":["IF_D%3APR001::SERVICE.EXECUTOR:HUB","IF_D_PR001::DB.READER:TSC|IF_D_PR002:IF_D_PR001:DB.WRITER:SOL"],"enabled":true,"id":"hard:proto-0000000d","interfaceId":"IF_D","severity":"critical","stages":[]}],"relationRules":[],"softRules":[],"trendRules":[]}`` → SHA-256 ``68517350a47703ef0e2cdef34cd94cdaa7299da0b857efe76fae5ac8e8fa6f70``
+  - 직렬화 문자열(593자, UTF-8 598바이트) ``{"hardRules":[{"enabled":true,"id":"hard:unregistered-interface","severity":"critical"}],"protocolOptions":{"auxiliarySuffixes":["X-Y","X:Y","_GW","＿DEV","𐐀"]},"protocolRules":[{"enabled":true,"id":"hard:proto-0000000c","interfaceId":"IF_C","paths":[["CH_A","CH_B"],["CH_B"]],"severity":"warning"},{"compositions":[],"confirmedAnomalies":["IF_D%3APR001::SERVICE.EXECUTOR:CH_C","IF_D_PR001::DB.READER:CH_A|IF_D_PR002:IF_D_PR001:DB.WRITER:CH_B"],"enabled":true,"id":"hard:proto-0000000d","interfaceId":"IF_D","severity":"critical","stages":[]}],"relationRules":[],"softRules":[],"trendRules":[]}`` → SHA-256 ``c2c0b1e8c9bc746ed2b2d0a637002ac0b2f1c993e5f175c2e068eeeaa0108b4a``
 - 구현 시험 위치(다음 단계): Python `worker/tests/test_rule_set_v5.py`(Detector `rule_set_content_hash(snapshot, 5)`), Node `backend/tests/rule-set-v5.test.mjs`(API `contentHash`) — 두 시험이 같은 입력에서 같은 문자열·같은 값을 확인하고, Node 시험은 v4-a처럼 저장 경로가 만든 스냅샷을 Detector 함수로 다시 계산해 대조한다(배포 안전 장치)
 - v1~v4 기준값은 앞 절 그대로(바뀌지 않음)
 

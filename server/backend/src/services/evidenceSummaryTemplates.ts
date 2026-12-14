@@ -182,6 +182,21 @@ export const hard = {
       check: withScreen("처리 경로가 허용 경로에서 빠진 것인지 프로토콜 설정에서 확인하세요", SCREEN.executionOrder),
     }),
   },
+  /**
+   * 정상 프로토콜 새 형식(단계 구성, 12/14) 확정 이상 `PROTO_STAGES_CONFIRMED_ANOMALY`: 관리자가 [이상으로 확정]한 구성과 같은 거래.
+   * 표 이번 값(문단에는 단계를 넣지 않는다): 비교한 단계 이름을 ` · `로 잇고 STAGE_LIMIT개 넘으면 `외 {n}개`(evidence steps 순서 = processId 코드 포인트 순).
+   * 이 틀은 새 경우에만 쓰여 기존 출력 글자가 바뀌지 않는다(TEMPLATE_VERSION 그대로).
+   */
+  protocolStagesConfirmed: {
+    condition: "이상으로 확정한 단계 구성과 같음",
+    STAGE_LIMIT: 5,
+    stages: (names: string[], more: number) => `${names.join(" · ")}${more > 0 ? ` 외 ${more}개` : ""}`,
+    lines: (i: string): Lines => ({
+      line: "이상으로 확정한 단계 구성과 같은 거래입니다",
+      sentence: `${HARD} ${slot("인터페이스", i)}의 단계 구성이 이상으로 확정한 구성과 같아 이상으로 판단했습니다.`,
+      check: withScreen("이상으로 확정한 구성이 지금도 맞는지 프로토콜 설정에서 확인하세요", SCREEN.logView),
+    }),
+  },
 };
 
 /** A.1 관계 규칙. */

@@ -201,7 +201,7 @@ test('change classification and summary follow the contract', () => {
   assert.deepEqual(result.summary, { hardEnabled: 0, hardDisabled: 1, hardUpdated: 0, softAdded: 1, softUpdated: 1, softRemoved: 1, softEnabled: 0, softDisabled: 1,
     relationAdded: 0, relationRemoved: 0, relationUpdated: 0, relationEnabled: 0, relationDisabled: 0,
     protocolAdded: 0, protocolRemoved: 0, protocolUpdated: 0, protocolEnabled: 0, protocolDisabled: 0,
-    trendRuleAdded: 0, trendRuleRemoved: 0, trendRuleUpdated: 0, trendRuleEnabled: 0, trendRuleDisabled: 0 });
+    trendRuleAdded: 0, trendRuleRemoved: 0, trendRuleUpdated: 0, trendRuleEnabled: 0, trendRuleDisabled: 0, protocolOptionsUpdated: 0 });
   assert.deepEqual(result.snapshot.softRules.map((rule) => rule.id), ['soft:elapsed_ms-1', 'soft:elapsed_ms-2', 'soft:elapsed_ms-3', 'soft:retry_count-0000000a']);
   assert.deepEqual(result.snapshot.softRules.map((rule) => rule.updatedAtRevision), [2, 2, 1, 2], 'untouched rule keeps its revision');
   assert.equal(result.snapshot.softRules[3].unit, 'count', 'server fills the catalog unit');

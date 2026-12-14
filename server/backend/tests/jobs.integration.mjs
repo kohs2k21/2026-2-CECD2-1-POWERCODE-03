@@ -393,6 +393,10 @@ try {
     protocolRuleId: null, routes: [{ channels: ['CH_A', 'CH_C'], pathKey: 'CH_A:CH_C', matched: false }] } });
   const noReviewDecision = await decision({});
   const v2ReviewDecision = await decision({ protocolReview: { ...review, version: 2 } });
+  // 12/14 단계 구성 v2 review(알림 목록에는 오르는 모양)도 설명 접수는 받지 않는다(protocol-explanation-job.md 머리말 — 설명은 v1만).
+  const stageReviewDecision = await decision({ protocolReview: { version: 2, kind: 'stage_changed', level: 'review', interfaceId: 'IF_SYN_PAY',
+    protocolRuleId: 'hard:proto-0000000a', ruleSetRevision: 1, transactionObservationId: null, compositionKey: 'IF_SYN_PAY_PR001::DB.READER:CH_A',
+    stages: [{ processId: 'IF_SYN_PAY_PR001', dependsOn: null, adapterType: 'DB.READER', channelId: 'CH_A', status: 'new' }], auxiliary: [], processCount: 1, stagesReason: null } });
   const otherKindDecision = await decision({ protocolReview: { ...review, kind: 'path_matched' } });
   const blankInterfaceDecision = await decision({ protocolReview: { ...review, interfaceId: '' } });
   const observed = (target) => ({ ...protocolExample.observedPaths.request, sourceId,
@@ -436,6 +440,7 @@ try {
     ['registered only in another revision', observed({ interfaceId: 'IF_REGISTERED_ONLY', ruleSetRevision: protocolRuleSet.revision })],
     ['decision without protocolReview', alert(noReviewDecision)],
     ['protocolReview version 2', alert(v2ReviewDecision)],
+    ['protocolReview v2 stage composition', alert(stageReviewDecision)],
     ['protocolReview other kind', alert(otherKindDecision)],
     ['protocolReview blank interface', alert(blankInterfaceDecision)],
   ]) await refuse(body, 400, 'protocol_explanation_facts_unavailable', label);

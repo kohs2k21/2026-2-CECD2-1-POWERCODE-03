@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { Pool } from 'pg';
 import { softRuleField } from './methodCatalog.js';
 import { CONTENT_HASH_VERSION, RuleSetError, THRESHOLD_MAX_LENGTH, sourceValueValid, thresholdFixedDecimal } from './ruleSetContract.js';
+import { readCurrentProtocolOptions } from './ruleSetStore.js';
 
 /**
  * 규칙 추천(층 B 관계 규칙·처리 시간 후보) 읽기·작업 요청 — contracts/rule-candidates-ui.md.
@@ -179,10 +180,13 @@ export async function latestRelationJobs(db: Queryable) {
   ]);
   return { latest: latest ?? null, succeeded: succeeded ?? null };
 }
-/** 건수 요약용 결과 일부: 결과 전체 대신 후보 배열·관측 경로 초안만 꺼낸다(그래프·데이터 집계는 읽지 않는다). */
+/**
+ * 건수 요약용 결과 일부: 결과 전체 대신 후보 배열·관측 구성 초안(`protocolStageDrafts`)만 꺼낸다(그래프·데이터 집계는 읽지 않는다).
+ * 12/14 전 결과의 `protocolPathDrafts`는 읽지 않는다(rule-candidates-ui.md 2-1절 — 그 결과의 프로토콜 건수는 0).
+ */
 export type RelationResultParts = JobRow & {
   resultType: string | null; contractVersion: string | null; candidates: unknown; thresholdCandidates: unknown;
-  hasProtocolDrafts: boolean | null; protocolPathDrafts: unknown;
+  hasProtocolDrafts: boolean | null; protocolStageDrafts: unknown;
 };
 /** 가장 최근 작업(상태 무관)과 가장 최근 성공 작업의 결과 일부(RelationResultParts). 결과 작업 고르는 순서는 목록과 같다. */
 export async function latestRelationJobParts(db: Queryable) {
@@ -190,8 +194,8 @@ export async function latestRelationJobParts(db: Queryable) {
     db.query<JobRow>(`SELECT ${JOB_COLUMNS} FROM run_jobs WHERE ${KIND} ORDER BY created_at DESC, id DESC LIMIT 1`),
     db.query<RelationResultParts>(`SELECT ${JOB_COLUMNS}, jsonb_typeof(result_summary) AS "resultType",
       result_summary->>'relationContractVersion' AS "contractVersion", result_summary->'candidates' AS candidates,
-      result_summary->'thresholdCandidates' AS "thresholdCandidates", (jsonb_typeof(result_summary) = 'object' AND (result_summary ? 'protocolPathDrafts')) AS "hasProtocolDrafts",
-      result_summary->'protocolPathDrafts' AS "protocolPathDrafts" FROM run_jobs WHERE ${LATEST_SUCCEEDED}`),
+      result_summary->'thresholdCandidates' AS "thresholdCandidates", (jsonb_typeof(result_summary) = 'object' AND (result_summary ? 'protocolStageDrafts')) AS "hasProtocolDrafts",
+      result_summary->'protocolStageDrafts' AS "protocolStageDrafts" FROM run_jobs WHERE ${LATEST_SUCCEEDED}`),
   ]);
   return { latest: latest ?? null, succeeded: succeeded ?? null };
 }
@@ -467,7 +471,8 @@ const JOB_RETURN = `id::text AS id, status::text AS status, kind::text AS kind, 
 /**
  * 후보 작업 요청(관리자). 작업 표 행은 기존 학습 작업과 같은 v03 training 모양(jobRoutes.ts)이고 입력은 Trainer parse_input 키 그대로.
  * 멱등: 같은 요청자·키의 작업을 스냅샷 확인보다 먼저 찾는다 → 재요청은 그 사이 스냅샷 상태가 바뀌어도 같은 작업 200.
- * request_hash는 요청 본문(kind·snapshotId·선택 키)만 — 스냅샷에서 읽는 sourceId는 넣지 않는다(재요청 때 스냅샷을 다시 읽지 않으므로).
+ * request_hash는 요청 본문(kind·snapshotId·선택 키)만 — 스냅샷에서 읽는 sourceId와 현재 룰 세트에서 읽는 protocolOptions(12/14, 보조 단계 끝말)는
+ * 넣지 않는다(서버가 정하는 값, 재요청 때 다시 읽지 않으므로 — rule-candidates-ui.md·trainer-service.md).
  * 그 전 구현으로 만든 작업은 sourceId를 넣은 hash(legacyRequestHash)라, 재요청 비교는 두 hash 중 하나와 같으면 같은 본문으로 본다.
  * DB 준비 전 실패는 원인별 503(relationJobUnavailable).
  */
@@ -498,7 +503,8 @@ export async function enqueueCandidateJob(pool: Pool, request: CandidateJobReque
     const { rows: [snapshot] } = await client.query<{ sourceId: string }>(`SELECT source_id::text AS "sourceId" FROM data_snapshots
       WHERE id = $1 AND status = 'ready' AND schema_version = 'process-v1'`, [request.snapshotId]);
     if (!snapshot) throw new RuleSetError('snapshot_not_ready', 409);
-    const input = { kind: RELATION_JOB_KIND, snapshotId: request.snapshotId, sourceId: snapshot.sourceId, ...options };
+    const protocolOptions = await readCurrentProtocolOptions(client);
+    const input = { kind: RELATION_JOB_KIND, snapshotId: request.snapshotId, sourceId: snapshot.sourceId, ...options, protocolOptions };
     const id = crypto.randomUUID();
     let inserted;
     try {

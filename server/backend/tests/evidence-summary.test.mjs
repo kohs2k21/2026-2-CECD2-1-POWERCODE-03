@@ -306,3 +306,45 @@ test('same display text after rounding: no number template (table keeps the valu
     assert.equal(member.actual, member.usual, 'table shows the same display text as is');
   }
 });
+
+// ---- 정상 프로토콜 새 형식(단계 구성, 12/14, protocol-rules.md 16·17절) ----
+test('protocol stages (rule set v5): confirmed anomaly, review v2 on a normal decision, new hold reasons', () => {
+  const steps = ['process:TX1:IF_A_PR001', 'process:TX1:IF_A_PR002', 'process:TX1:IF_A%3APR003', 'process:TX1:IF_A_PR004', 'process:TX1:IF_A_PR005', 'process:TX1:IF_A_PR006'];
+  const confirmed = { methodId: 'hard:proto-0000000a', category: 'hard', methodVersion: 'protocol-stages-v1', status: 'succeeded', anomalous: true,
+    code: 'PROTO_STAGES_CONFIRMED_ANOMALY', severity: 'critical', evidence: [{ interfaceMatched: true, review: null,
+      compositionKey: 'IF_A_PR001::DB.READER:CH_A|IF_A_PR002:IF_A_PR001:DB.UPDATER:CH_B', steps, auxiliarySteps: [] }] };
+  const anomalous = (methodResults, extra = {}) => ({ schemaVersion: 4, composite: { anomalous: true, status: 'complete', grade: 'anomaly',
+    risk: { status: 'rated', level: 'critical', determinedBy: [methodResults[0].methodId] } }, methodResults, ...extra });
+  const s = buildEvidenceSummary({ evidence: anomalous([confirmed]), interfaceId: 'IF_A' });
+  assert.deepEqual([s.summaryLine, s.sentences, s.table, s.checks, s.valueTokens, s.stateWords], [
+    { prefix: '위험', prefixKind: 'risk', text: '이상으로 확정한 단계 구성과 같은 거래입니다', kind: 'hard_protocol_confirmed' },
+    ['이상 규칙 - 인터페이스 IF_A의 단계 구성이 이상으로 확정한 구성과 같아 이상으로 판단했습니다.'],
+    [{ kind: 'rule', methodId: 'hard:proto-0000000a', condition: '이상으로 확정한 단계 구성과 같음',
+      observed: [{ name: null, value: 'IF_A_PR001 · IF_A_PR002 · IF_A:PR003 · IF_A_PR004 · IF_A_PR005 외 1개', unit: null, unitUnknown: false }], result: '이상' }],
+    [{ code: 'hard_protocol_confirmed', text: '이상으로 확정한 구성이 지금도 맞는지 프로토콜 설정에서 확인하세요(화면: Process Flow › 로그 구성).' }],
+    ['IF_A'], ['이상', '이상'],
+  ], 'stage names come from the evidence node ids (unescaped), the paragraph has no stage names');
+  // 단계 노드가 없으면 표 값은 값 없음, 인터페이스를 모르면 낱말만.
+  const bare = buildEvidenceSummary({ evidence: anomalous([{ ...confirmed, evidence: [{ steps: [] }] }]) });
+  assert.deepEqual([bare.table[0].observed[0].value, bare.sentences[0]], ['—', '이상 규칙 - 인터페이스의 단계 구성이 이상으로 확정한 구성과 같아 이상으로 판단했습니다.']);
+  // review v2는 정상 판정(N)에 붙는다: 정상 요약 그대로(단계 구성 확인은 알림·분석 상세 비교표가 보인다).
+  const review = { version: 2, kind: 'stage_changed', level: 'review', interfaceId: 'IF_A', protocolRuleId: 'hard:proto-0000000a', ruleSetRevision: 21,
+    transactionObservationId: null, compositionKey: 'K', stages: [], auxiliary: [], processCount: 2, stagesReason: null };
+  const normalN = { ...confirmed, anomalous: false, code: null, severity: null, evidence: [{ interfaceMatched: true, review: 'stage_changed', compositionKey: 'K', steps, auxiliarySteps: [] }] };
+  const normal = buildEvidenceSummary({ evidence: { schemaVersion: 4, composite: { anomalous: false, status: 'complete', grade: 'normal' }, methodResults: [normalN], protocolReview: review } });
+  assert.equal(normal.summaryLine.kind, 'normal_complete');
+  const unregisteredN = { methodId: 'hard:unregistered-interface', category: 'hard', methodVersion: 'unregistered-interface-v2', status: 'succeeded', anomalous: false, code: null,
+    evidence: [{ interfaceMatched: false, review: 'interface_new', compositionKey: null, steps: [], auxiliarySteps: [] }] };
+  assert.equal(buildEvidenceSummary({ evidence: { schemaVersion: 4, composite: { anomalous: false, status: 'complete', grade: 'normal' }, methodResults: [unregisteredN],
+    protocolReview: { ...review, kind: 'interface_new', compositionKey: null, protocolRuleId: null } } }).summaryLine.kind, 'normal_complete');
+  // 다른 근거로 이상인 판정: 새 형식 보류(12절 사유)·v5 미등록 보류는 미판정 문장·표에 넣지 않는다(관계·프로토콜 보류와 같음).
+  const failed = { methodId: 'hard:transaction-failed', category: 'hard', status: 'succeeded', anomalous: true, code: 'TRANSACTION_FAILED', evidence: [{ responseCode: 'E901' }] };
+  for (const cause of ['stage_ambiguous', 'stage_value_absent', 'stages_too_many', 'process_count_absent', 'stages_incomplete', 'process_count_mismatch']) {
+    const held = { methodId: 'hard:proto-0000000a', category: 'hard', methodVersion: 'protocol-stages-v1', status: 'not_ready', anomalous: null, code: null, cause,
+      evidence: [{ reason: cause }] };
+    const heldUnregistered = { ...unregisteredN, status: 'not_ready', anomalous: null, cause: 'interface_unknown', evidence: [{ reason: 'interface_unknown' }] };
+    const out = buildEvidenceSummary({ evidence: { ...anomalous([failed, held, heldUnregistered]), protocolReview: review } });
+    assert.deepEqual([out.summaryLine.kind, out.sentences.length, out.table.map((row) => row.methodId), out.checks.map((c) => c.code)],
+      ['hard_transaction_failed', 1, ['hard:transaction-failed'], ['hard_transaction_failed']], cause);
+  }
+});

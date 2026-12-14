@@ -6,7 +6,8 @@ import { protocolReviewListedSql } from '../services/notificationReadModel.js';
  * 프로토콜 경로 설명 접수(contracts/protocol-explanation-job.md 1절 요청·llm_spec, 10절 접수 검증).
  * - 형식(`parseProtocolExplanationRequest`)은 DB를 읽지 않는다. 워커 `protocol_explanation_job.parse_input`과 같은 키·값 범위다.
  * - 대상·사실(`protocolExplanationProblem`)은 워커 `build_facts`(관측 경로 분기)·`rules_by_interface`와 같은 조건으로 행을 읽어 판정한다.
- *   알림 대상의 근거 판별은 알림 목록과 같은 식(`protocolReviewListedSql`)을 쓴다. 판정 근거 룰 세트 버전의 행·항목은 보지 않는다(워커 방어에서만).
+ *   알림 대상의 근거 판별은 v1 판별(`protocolReviewListedSql`)을 쓴다 — 알림 목록은 v1·v2를 받지만(protocolReviewAlertSql) 이 작업은 v1만 다룬다
+ *   (12/14 단계 구성 v2 review는 400 protocol_explanation_facts_unavailable, protocol-explanation-job.md 머리말). 판정 근거 룰 세트 버전의 행·항목은 보지 않는다(워커 방어에서만).
  */
 export const PROTOCOL_EXPLANATION_KIND = 'explain_protocol';
 export const INVALID_PROTOCOL_EXPLANATION_REQUEST = 'invalid_protocol_explanation_request';
@@ -88,7 +89,7 @@ const registered = (rules: unknown, interfaceId: string) =>
  * 10절 접수 검증 — 대상·사실. 문제가 있으면 400 코드, 없으면 null. 호출자의 트랜잭션 안에서 읽기만 한다.
  * 관측 경로: (1) 작업 recommend_relations·succeeded·결과 sourceId 일치 (2) 리비전 행 → 아니면 대상 없음,
  *   (3) protocolPathDrafts version 1·interfaces 목록 (4) 초안 interfaces[] 또는 그 리비전 protocolRules[]에 interfaceId(정확 일치) → 아니면 사실 없음.
- * 알림: (1) 판정·관측 sourceId 일치 → 아니면 대상 없음 (2) evidence.protocolReview가 알림 목록 판별 통과 → 아니면 사실 없음.
+ * 알림: (1) 판정·관측 sourceId 일치 → 아니면 대상 없음 (2) evidence.protocolReview가 v1 판별 통과 → 아니면 사실 없음(v2 포함).
  */
 export async function protocolExplanationProblem(db: Pick<Pool, 'query'>, input: ProtocolExplanationInput): Promise<string | null> {
   const { target } = input;

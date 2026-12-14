@@ -147,7 +147,7 @@ SELECT r.rolname,
 - explain: 판정 구성이 NULL이면 작업 `input_config_version_id`·`run_llm_results.config_version_id`도 NULL, 그 밖에는 지금처럼 일치 요구. explain 작업 자체는 v03
 - `ops_pipeline_measurements.config_version_id`: detector 단계만 NULL 허용(CHECK `ops_pipeline_measurements_config_check`, 031에서 `judgment_store` 단계도 NULL 허용), feature 단계는 필수. 측정 행에 작업 참조가 없어 v04 작업까지 좁히지 못함. `run_decision_interims`는 구성 열이 없어 `validate_decision_interim`의 버전 조건만 고침. `data_feature_materializations`·`ops_input_controls` 변경 없음
 - 재정의 함수 3개(`erd_v03_validate_job`·`erd_v03_validate_result`·`validate_decision_interim`): 원본 최신판 기준으로 표시한 줄만 변경, `search_path` 설정·SECURITY INVOKER·소유자 유지. SECURITY DEFINER 함수 2개는 버전 조건이 없어 변경 없음
-- 룰 세트: `content_hash_version smallint`(016: 1 또는 2, 020 이후 1·2·3, 열 기본값은 계속 2). 기존 행 1(fast default), 열 기본값 2 → 열을 생략한 저장도 2. 시스템 행 r1 = 하드룰 4개 켬·내장 기본 severity·소프트룰 없음(`contracts/detection-decision.md` 4.3 값), `content_hash_version = 2`, `content_hash = de6a2ad8d0dcee189f36852a279263d3408f826632b95b4f14a97406b801bed0`(`contracts/rule-set.md` v2 정규 객체), `saved_by_actor_id = system`, `note` NULL, `changes`는 새 규칙 2개의 `hard_enabled`
+- 룰 세트: `content_hash_version smallint`(016: 1 또는 2, 020 이후 1·2·3, 039 이후 1~4, 040 이후 1~5, 열 기본값은 계속 2). 기존 행 1(fast default), 열 기본값 2 → 열을 생략한 저장도 2. 시스템 행 r1 = 하드룰 4개 켬·내장 기본 severity·소프트룰 없음(`contracts/detection-decision.md` 4.3 값), `content_hash_version = 2`, `content_hash = de6a2ad8d0dcee189f36852a279263d3408f826632b95b4f14a97406b801bed0`(`contracts/rule-set.md` v2 정규 객체), `saved_by_actor_id = system`, `note` NULL, `changes`는 새 규칙 2개의 `hard_enabled`
 - r1 삽입 조건: 최대 리비전이 0일 때만. 저장된 리비전이 있으면 `RAISE EXCEPTION`으로 016 전체가 되돌아감(메시지에 사유·조치). 이 검사가 파일 맨 앞쪽이라 큰 표를 잠그기 전에 멈춘다. API 공통 잠금 81739는 잡지 않음(표 ACCESS EXCLUSIVE를 쥔 채 기다리면 API 저장과 교착, 표 잠금만으로 직렬화됨)
 - 뷰 `ops_operational_state`: 합의 열 6개의 이름·순서·형식은 그대로, 맨 뒤에 `rule_set_content_hash_version` 추가(`contracts/model-version.md` 일관 읽기 요구사항이 contentHashVersion을 함께 읽음). 뷰 권한·`security_invoker` 유지
 - 잠금(COMMIT까지): `ops_rule_set_revisions`·`run_jobs`·`run_process_decisions`·`run_llm_results`·`ops_pipeline_measurements`와 뷰 `ops_operational_state`에 ACCESS EXCLUSIVE. 표 재작성 없음. CHECK 검증과 부분 인덱스 빌드로 heap을 읽음(`run_jobs` 4회, `run_process_decisions` 2회, `run_llm_results`·`ops_pipeline_measurements` 1회, TOAST 값은 읽지 않음). 012와 같이 작업자를 멈추고 적용(켠 채 적용하면 표 잠금 순서 차이로 교착 가능). 참고 실측: 세 표 각 100만 행(판정 표 1.9GB, 로컬 embedded PostgreSQL 17)에서 016 전체 3.7초. NOT VALID 미사용: 같은 트랜잭션의 CREATE INDEX가 어차피 heap을 읽고 CONCURRENTLY는 트랜잭션 밖에서만 가능하므로 원자성만 잃음
@@ -442,6 +442,15 @@ SELECT r.rolname,
 - **배포 순서: migration 039 → 역할 스크립트 재적용 → Detector·Trainer → API(+ WebUI)**. 이전 Detector는 039 뒤에도 그대로 동작한다(`ON CONFLICT ON CONSTRAINT run_trend_decisions_key`는 이름으로 찾고, 쓰는 ML 행은 새 CHECK의 ML 분기를 만족). 규칙 행은 새 API가 v4 룰 세트를 저장한 뒤에만 생기므로 API를 맨 뒤에 둔다
 - 시험: `worker/tests/integration_trend_decision.py`(규칙 절 — 규칙 행·evidence `rule`·구간 위험도·ML 행과 같은 tick 공존·끄면 구간 닫힘), `worker/tests/integration_trend_training.py`(기준 학습 작업 성공·실패), `backend/tests/trend.integration.mjs` 10절(접수·권한·불변·CHECK·유일 키·읽기·알림), `rule-set*.integration.mjs`(hash 버전 4)
 - 함께 바꾼 기존 시험: `prepare-runtime-db.py` 039 한 줄. `schema.dbml`에 새 표·열·참조·enum 값
+
+## 040 룰 세트 hash 버전 5 허용
+
+- 파일 `040_rule_set_hash_v5.sql`, 039 적용 뒤 한 번 실행(`psql -v ON_ERROR_STOP=1 -f`), 표 소유자로 실행. 문장 1개(`ALTER TABLE` 안의 DROP·ADD가 함께 성공·실패, 020과 같이 BEGIN..COMMIT 없음), 새 표·권한 변경 없음 → `database-roles.sql` 변경 없음, 자동 down migration 없음. 재실행해도 결과 같음. 계약: `contracts/rule-set.md` v5 절(v5.5)
+- 왜: hash v5는 프로토콜 새 형식 항목(단계 구성 `stages`·`compositions`·`confirmedAnomalies`)과 최상위 `protocolOptions`(보조 단계 끝말)를 정규 객체에 넣는다. 둘 다 `snapshot jsonb` 안의 값이라 새 표·열이 없고, DB는 허용 버전 값만 넓힌다
+- 변경: CHECK `ops_rule_set_revisions_content_hash_version_check`를 같은 이름으로 `(1,2,3,4)` → `(1,2,3,4,5)`. 열 DEFAULT 2 유지(API `ruleSetStore.ts`가 버전을 명시해 저장), 기존 행 변경 없음
+- 잠금: 문장 동안 `ops_rule_set_revisions`에 ACCESS EXCLUSIVE, CHECK 검증으로 리비전 행을 한 번 읽음(작은 표). 새 조건이 이전보다 넓어 검증 실패 없음
+- **배포 순서: DB 040 → Detector·Trainer v5(같은 배포) → API v5(+ WebUI)**. 040만 적용한 상태에서 기존 코드는 4를 그대로 씀. Trainer가 API보다 먼저인 이유: API v5는 규칙 후보 작업 입력에 `protocolOptions`를 넣는데 옛 Trainer는 모르는 키를 `relation_input_invalid`로 거절한다. 되돌림은 v5 행이 생기기 전에만 가능(행 불변)
+- 시험: `backend/tests/rule-set.integration.mjs`·`notifications.integration.mjs`(001~040, v5 저장·hash 버전 5·v2 알림 묶음). 함께 바꾼 기존 시험: `prepare-runtime-db.py` 040 한 줄, `erd-v03-detect-v04.mjs`의 "마지막 허용 집합 밖" 값을 4 → 6(039 뒤 4가 허용되어 이미 맞지 않던 값)
 
 ## 큐와 소유권
 

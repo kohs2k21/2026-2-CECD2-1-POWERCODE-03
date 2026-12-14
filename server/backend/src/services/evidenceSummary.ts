@@ -159,11 +159,19 @@ const describeHard = (m: Rec, input: EvidenceSummaryInput, evidence: Rec): Descr
     return fromLines(id, "hard_transaction_failed", t.lines(c, meaning === null ? null : T.shortMeaning(meaning)),
       [ruleRow(id, t.condition, [obs(t.failed), obs(meaning === null ? c : T.codeWithMeaning(c, meaning))], A)], [c]);
   }
+  // protocolReview v1(경로 알림)·v2(단계 구성 확인 — 정상 판정에 붙음) 모두 interfaceId를 둔다. 경로(routes)는 v1에만 있다.
   const review = record(evidence.protocolReview) ? evidence.protocolReview : null;
   const iface = shown(str(review?.interfaceId) ?? str(input.interfaceId));
   if (id === "hard:unregistered-interface") {
     return fromLines(id, "hard_unregistered_interface", T.hard.unregisteredInterface.lines(iface),
       [ruleRow(id, T.hard.unregisteredInterface.condition, [obs(iface)], A)], [iface]);
+  }
+  // 새 형식(단계 구성, 12/14) 확정 이상 T: protocolReview가 없다(review는 정상 판정에만 붙음) — 단계는 evidence steps(노드 id)에서 읽는다.
+  if (id.startsWith("hard:proto-") && (code === "PROTO_STAGES_CONFIRMED_ANOMALY" || m.methodVersion === "protocol-stages-v1")) {
+    const t = T.hard.protocolStagesConfirmed;
+    const names = (Array.isArray(first.steps) ? first.steps : []).map((node) => nodeProcess(node) ?? T.NO_VALUE);
+    const stages = names.length ? t.stages(names.slice(0, t.STAGE_LIMIT), names.length - t.STAGE_LIMIT) : T.NO_VALUE;
+    return fromLines(id, "hard_protocol_confirmed", t.lines(iface), [ruleRow(id, t.condition, [obs(stages)], A)], [iface]);
   }
   if (id.startsWith("hard:proto-")) {
     const t = T.hard.protocolPath;
@@ -308,7 +316,7 @@ const describe = (m: Rec, input: EvidenceSummaryInput, evidence: Rec): Described
   return null;
 };
 
-// ---- 미판정(not_ready·failed). 아직 오지 않은 결과(pending)와 관계·프로토콜 보류는 문장 없음 ----
+// ---- 미판정(not_ready·failed). 아직 오지 않은 결과(pending)와 관계·프로토콜 보류(새 형식 단계 구성 보류 사유 포함)는 문장 없음 ----
 const unresolvedRow = (m: Rec, input: EvidenceSummaryInput, evidence: Rec): SummaryRuleRow => {
   const id = m.methodId as string;
   const U = T.RESULT_WORDS.unresolved;

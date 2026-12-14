@@ -685,6 +685,140 @@ try {
   const finalRead = await ok('POST', '/api/notifications/read', admin, { through: laterList.latestSeq, jobsThrough: laterList.latestJobAt });
   assert.equal(finalRead.unreadByType.job, 0);
   console.log('PASS job notifications: train/compare finished only, admin only, includeJobs, window by finish time, item and read-all by finish time, tied sequence newest first');
+
+  // 15) 프로토콜 v2 알림(12/14, protocol-settings-ui.md 5.1·5.2절, 합성 인터페이스·단계): 단계 구성 review(정상 판정에 붙음)는 (인터페이스, compositionKey)마다
+  //     항목 1개, 키는 v1과 겹치지 않음, 묶음 값은 최근 판정, 상태는 현재 룰 세트와 대조(confirmed → added → null, 켜짐 무관), [이상 유지] 없음,
+  //     v1 경로 알림은 그 인터페이스 항목이 새 형식이면 추가됨, 확인 대기 요약은 알림 목록과 같은 수.
+  const allItems = async (token) => {
+    const items = [];
+    let cursor = null;
+    do {
+      const body = await list(`view=all&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, token);
+      items.push(...body.items);
+      cursor = body.nextCursor;
+    } while (cursor);
+    return items;
+  };
+  const stageReview = (kind, interfaceId, compositionKey, stages, extra = {}) => ({ version: 2, kind, level: kind === 'combination_new' ? 'info' : 'review',
+    interfaceId, protocolRuleId: kind === 'interface_new' ? null : 'hard:proto-000000c1', ruleSetRevision: 7, transactionObservationId: id(), compositionKey, stages,
+    auxiliary: [], processCount: Array.isArray(stages) && stages.length ? stages.length : null, stagesReason: null, ...extra });
+  const s1 = { processId: 'IF_V2_A_PR001', dependsOn: null, adapterType: 'DB.READER', channelId: 'CH_A', status: 'known' };
+  const s2 = { processId: 'IF_V2_A_PR002', dependsOn: 'IF_V2_A_PR001', adapterType: 'DB.UPDATER', channelId: 'CH_B', status: 'changed',
+    registered: { dependsOn: 'IF_V2_A_PR001', adapterType: 'DB.WRITER', channelId: 'CH_B' } };
+  const keyA = 'IF_V2_A_PR001::DB.READER:CH_A|IF_V2_A_PR002:IF_V2_A_PR001:DB.UPDATER:CH_B';
+  const keyCombo = 'IF_V2_A_PR001::DB.READER:CH_A';
+  const normal = v4({ anomalous: false, grade: 'normal' });
+  await writeProtocol('v2a1', 0.5, stageReview('stage_changed', 'IF_V2_A', keyA, [s1, s2]), normal);
+  await writeProtocol('v2a2', 0.49, stageReview('stage_changed', 'IF_V2_A', keyA, [s1, s2], { auxiliary: ['IF_V2_A_STUB'], processCount: 3 }), normal);
+  await writeProtocol('v2a3', 0.48, stageReview('combination_new', 'IF_V2_A', keyCombo, [s1]), normal);
+  await writeProtocol('v2n', 0.47, stageReview('interface_new', 'IF_V2_N', null, [], { stagesReason: 'stage_value_absent' }), normal);
+  // 형식이 다른 v2: level이 kind와 다름, compositionKey 빈 문자열, stages가 배열 아님, compositionKey 키 없음 → 항목 없음.
+  await writeProtocol('v2bad1', 0.46, stageReview('combination_new', 'IF_V2_BAD', 'K', [s1], { level: 'review' }), normal);
+  await writeProtocol('v2bad2', 0.45, stageReview('stage_changed', 'IF_V2_BAD', '', [s1]), normal);
+  await writeProtocol('v2bad3', 0.44, stageReview('stage_changed', 'IF_V2_BAD', 'K', null), normal);
+  const { compositionKey: _absent, ...noKey } = stageReview('stage_changed', 'IF_V2_BAD', 'K', [s1]);
+  await writeProtocol('v2bad4', 0.43, noKey, normal);
+  // 같은 인터페이스·같은 글자의 v1 경로 알림은 v2와 다른 항목(키 원소 수가 다르다).
+  await writeProtocol('v2v1', 0.42, review('path_unmatched', 'IF_V2_A', [{ channels: ['CH_V2'], pathKey: keyA, matched: false }]), normal);
+  const v2Key = (interfaceId, compositionKey) => `protocol:${sha(`[2, "${interfaceId}", "${compositionKey}"]`)}`;
+  const protocolOf = async () => (await allItems(admin)).filter((item) => item.type === 'protocol');
+  const v2Of = async () => (await protocolOf()).filter((item) => item.protocol.reviewVersion === 2);
+  const v2First = await v2Of();
+  assert.deepEqual(v2First.map((item) => [item.key, item.protocol.interfaceId, item.protocol.compositionKey, item.protocol.kind, item.protocol.level,
+    item.protocol.decisions, item.reason, item.unread, item.protocol.resolution]), [
+    [v2Key('IF_V2_N', ''), 'IF_V2_N', null, 'interface_new', 'review', 1, 'first_seen', true, null],
+    [v2Key('IF_V2_A', keyCombo), 'IF_V2_A', keyCombo, 'combination_new', 'info', 1, 'first_seen', true, null],
+    [v2Key('IF_V2_A', keyA), 'IF_V2_A', keyA, 'stage_changed', 'review', 2, 'first_seen', true, null],
+  ], 'one item per (interface, compositionKey), newest first-seen first; malformed v2 reviews make none');
+  const itemA = v2First[2];
+  const seqOfDecision = async (decisionId) => (await pool.query('SELECT id::text AS id FROM run_decision_events WHERE decision_id=$1', [decisionId])).rows[0].id;
+  assert.deepEqual([itemA.seq, itemA.protocol.decisionId, itemA.protocol.stages, itemA.protocol.auxiliary, itemA.protocol.processCount, itemA.protocol.stagesReason,
+    itemA.protocol.protocolRuleId, itemA.protocol.ruleSetRevision], [await seqOfDecision(P.v2a1), P.v2a2, [s1, s2], ['IF_V2_A_STUB'], 3, null, 'hard:proto-000000c1', 7],
+  'seq = first occurrence, values = latest decision review as it is');
+  assert.deepEqual(Object.keys(itemA.protocol).sort(), ['auxiliary', 'compositionKey', 'decisionId', 'decisions', 'interfaceId', 'kind', 'level', 'processCount',
+    'processId', 'protocolRuleId', 'resolution', 'reviewVersion', 'ruleSetRevision', 'stages', 'stagesReason', 'transactionId'], 'no v1-only keys');
+  assert.equal(v2First[0].protocol.stagesReason, 'stage_value_absent');
+  const v1Same = (await protocolOf()).find((item) => item.protocol.reviewVersion === 1 && item.protocol.interfaceId === 'IF_V2_A');
+  assert.ok(v1Same && v1Same.protocol.pathKey === keyA && v1Same.key !== itemA.key, 'v1 and v2 groups do not share keys');
+  assert.ok((await protocolOf()).every((item) => [1, 2].includes(item.protocol.reviewVersion)), 'every protocol item carries reviewVersion');
+  assert.equal((await allItems(user)).filter((item) => item.type === 'protocol').length, 0, 'v2 items are admin only too');
+  // [이상 유지]는 v1 묶음만 찾는다: v2 묶음만 있는 (인터페이스, 키)는 404.
+  await code('POST', '/api/notifications/protocol-alerts/keep', 404, 'protocol_alert_not_found', { interfaceId: 'IF_V2_N', pathKey: null }, admin);
+  await code('POST', '/api/notifications/protocol-alerts/keep', 404, 'protocol_alert_not_found', { interfaceId: 'IF_V2_A', pathKey: keyCombo }, admin);
+  // 항목 읽음: v2 키도 023 표.
+  await ok('POST', '/api/notifications/read', admin, { items: [{ key: itemA.key, seq: itemA.seq }] });
+  assert.equal(Number((await pool.query('SELECT count(*) AS n FROM ops_user_protocol_alert_reads WHERE item_key=$1', [itemA.key])).rows[0].n), 1);
+  assert.equal((await v2Of()).find((item) => item.key === itemA.key).unread, false);
+  const adminCount = await ok('GET', '/api/notifications/unread-count', admin);
+  assert.equal(adminCount.unreadByType.protocol, (await protocolOf()).filter((item) => item.unread).length, 'badge counts v1 and v2 protocol items like the list');
+  // 확인 대기 요약: 권한·쿼리 키·응답 모양, 알림 목록과 같은 수.
+  assert.equal((await call('GET', '/api/rule-set/protocol-reviews/summary', null)).status, 401);
+  await code('GET', '/api/rule-set/protocol-reviews/summary', 403, 'admin_required', undefined, user);
+  await code('GET', '/api/rule-set/protocol-reviews/summary?interfaceId=IF_V2_A', 400, 'unknown_protocol_review_filter', undefined, admin);
+  const expectedSummary = (items) => {
+    const groups = new Map();
+    for (const item of items.filter((entry) => entry.protocol.reviewVersion === 2 && entry.protocol.resolution === null)) {
+      const row = groups.get(item.protocol.interfaceId) ?? { interfaceId: item.protocol.interfaceId, review: 0, info: 0 };
+      row[item.protocol.level] += 1;
+      groups.set(item.protocol.interfaceId, row);
+    }
+    return groups;
+  };
+  const summaryMatchesList = async (label) => {
+    const [summary, items, page] = [await ok('GET', '/api/rule-set/protocol-reviews/summary', admin), await protocolOf(), await list('view=all&limit=1', admin)];
+    const expected = expectedSummary(items);
+    assert.deepEqual(summary.items.map(({ interfaceId, review: r, info }) => ({ interfaceId, review: r, info })).sort((a, b) => (a.interfaceId < b.interfaceId ? -1 : 1)),
+      [...expected.values()].sort((a, b) => (a.interfaceId < b.interfaceId ? -1 : 1)), `${label}: summary counts = unresolved v2 list items`);
+    assert.deepEqual(summary.totals, { interfaces: expected.size, review: summary.items.reduce((n, item) => n + item.review, 0),
+      info: summary.items.reduce((n, item) => n + item.info, 0) });
+    const { truncatedBy: _by, ...window } = page.window;
+    assert.deepEqual(summary.window, window, `${label}: same window as the admin notification list`);
+    const { rows: [{ r }] } = await pool.query('SELECT max(revision)::integer AS r FROM ops_rule_set_revisions');
+    assert.equal(summary.ruleSetRevision, r);
+    assert.match(summary.observedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+    return summary;
+  };
+  const before = await summaryMatchesList('before any rule');
+  const lastSeen = async (decisionId) => (await pool.query(`SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at
+    FROM run_decision_events WHERE decision_id=$1`, [decisionId])).rows[0].at;
+  assert.deepEqual(before.items, [{ interfaceId: 'IF_V2_N', review: 1, info: 0, lastSeenAt: await lastSeen(P.v2n) },
+    { interfaceId: 'IF_V2_A', review: 1, info: 1, lastSeenAt: await lastSeen(P.v2a3) }], 'lastSeenAt newest first');
+  // 상태: 룰 세트 행을 직접 더해(저장 경로는 rule-set 시험) 현재 룰 세트와 대조되는지 본다.
+  const ruleSetRow = async (protocolRules) => {
+    const { rows: [{ r }] } = await pool.query('SELECT max(revision)::bigint AS r FROM ops_rule_set_revisions');
+    await pool.query(`INSERT INTO ops_rule_set_revisions(revision,content_hash,content_hash_version,snapshot,changes,summary,saved_by_actor_id,saved_at)
+      VALUES($1,$2,5,$3::jsonb,'[]','{}','fixture',clock_timestamp())`, [Number(r) + 1, sha(`protocol-v2-${r}`),
+      JSON.stringify({ hardRules: [], softRules: [], relationRules: [], trendRules: [], protocolOptions: { auxiliarySuffixes: ['_STUB'] },
+        protocolRules: protocolRules.map((rule, index) => ({ id: `hard:proto-0000d00${index}`, severity: 'critical', enabled: true, source: null, createdAtRevision: 1,
+          updatedAtRevision: 1, ...rule })) })]);
+  };
+  const def = (processId, dependsOn, adapterType, channelId) => ({ processId, dependsOn, adapterType, channelId });
+  // (가) IF_V2_A PR002가 등록 정의(DB.WRITER)와 다르고 조합 키는 확정, IF_V2_N은 확정 전용(단계 0개) 항목.
+  await ruleSetRow([
+    { interfaceId: 'IF_V2_A', stages: [def('IF_V2_A_PR001', null, 'DB.READER', 'CH_A'), def('IF_V2_A_PR002', 'IF_V2_A_PR001', 'DB.WRITER', 'CH_B')],
+      compositions: [['IF_V2_A_PR001', 'IF_V2_A_PR002']], confirmedAnomalies: [keyCombo] },
+    { interfaceId: 'IF_V2_N', stages: [], compositions: [], confirmedAnomalies: ['OTHER'] },
+  ]);
+  const resolutions = async () => Object.fromEntries((await v2Of()).map((item) => [item.protocol.compositionKey ?? 'null', item.protocol.resolution]));
+  assert.deepEqual(await resolutions(), { [keyA]: null, [keyCombo]: 'confirmed', null: null },
+    'different stage definition → null; key in confirmedAnomalies → confirmed; stages [] needs a new-format item with a stage');
+  assert.equal((await protocolOf()).find((item) => item.key === v1Same.key).protocol.resolution, 'added', 'v1 path alert: interface item is new-format → added');
+  const middle = await summaryMatchesList('after rule (a)');
+  assert.deepEqual(middle.items.map((item) => [item.interfaceId, item.review, item.info]), [['IF_V2_N', 1, 0], ['IF_V2_A', 1, 0]]);
+  // (나) 같은 정의로 등록(꺼진 항목이어도 — 켜짐은 보지 않음), IF_V2_N에 단계 1개 → 모두 처리됨, 요약은 빈 목록.
+  await ruleSetRow([
+    { interfaceId: 'IF_V2_A', enabled: false, stages: [def('IF_V2_A_PR001', null, 'DB.READER', 'CH_A'), def('IF_V2_A_PR002', 'IF_V2_A_PR001', 'DB.UPDATER', 'CH_B')],
+      compositions: [['IF_V2_A_PR002', 'IF_V2_A_PR001'], ['IF_V2_A_PR001']], confirmedAnomalies: [] },
+    { interfaceId: 'IF_V2_N', stages: [def('IF_V2_N_PR001', null, 'FILE.READER', 'CH_C')], compositions: [['IF_V2_N_PR001']], confirmedAnomalies: [] },
+  ]);
+  assert.deepEqual(await resolutions(), { [keyA]: 'added', [keyCombo]: 'added', null: 'added' });
+  const after = await summaryMatchesList('after rule (b)');
+  assert.deepEqual([after.items, after.totals], [[], { interfaces: 0, review: 0, info: 0 }]);
+  // (다) 되돌려 등록이 빠지면 다시 처리 전(의도, protocol-settings-ui.md 5.1절).
+  await ruleSetRow([]);
+  assert.deepEqual(await resolutions(), { [keyA]: null, [keyCombo]: null, null: null });
+  assert.equal((await summaryMatchesList('after rule (c)')).totals.review, 2);
+  console.log('PASS protocol v2 alerts: grouping, keys apart from v1, latest values, resolution vs current rule set, no keep, summary = list');
   console.log('PASS notifications integration');
 } finally {
   child?.kill();

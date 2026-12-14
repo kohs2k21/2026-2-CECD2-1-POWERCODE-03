@@ -67,9 +67,9 @@ const inputs = {
     paths: [{ channels: ['A:'] }, { channels: ['A%3A'] }] }] },
 };
 
-test('new saves use hash v4 (v3 + trendRules) and rule candidates approval opens with it', () => {
-  assert.equal(CONTENT_HASH_VERSION, 4);
-  assert.deepEqual(approvalState(), { available: true, reason: null, contentHashVersion: 4 });
+test('new saves use hash v5 (v4 + protocolOptions, rule-set.md v5) and rule candidates approval opens with it', () => {
+  assert.equal(CONTENT_HASH_VERSION, 5);
+  assert.deepEqual(approvalState(), { available: true, reason: null, contentHashVersion: 5 });
 });
 
 test('v3 reference values (c)-(h) match the contract string and hash', () => {
@@ -80,7 +80,7 @@ test('v3 reference values (c)-(h) match the contract string and hash', () => {
     assert.equal(contentHash(inputs[letter], 3), V3[letter], `(${letter}) hash`);
   }
   assert.equal(contractValue('h').canonical, H_CANONICAL);
-  assert.equal(contentHash(inputs.h), contentHash(inputs.h, 4), 'the default version is 4 (rule-set.md v4)');
+  assert.equal(contentHash(inputs.h), contentHash(inputs.h, 5), 'the default version is 5 (rule-set.md v5)');
 });
 
 test('v3 hash ignores source, display interfaceId, audit fields and stored order', () => {

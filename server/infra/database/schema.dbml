@@ -1245,7 +1245,7 @@ Table ops_rule_set_revisions {
   saved_by_actor_id text [not null]
   saved_at timestamptz [not null, default: `clock_timestamp()`]
   content_hash_version smallint [not null, default: 2]
-  Note: '015·016. 룰 세트 리비전(rule-set.md). revision ≥ 0, r0 = 마이그레이션 시드(하드룰 2개 켬·소프트룰 없음, saved_by_actor_id system, content_hash_version 1), r1 = 016 시스템 행(하드룰 4개 켬, 버전 2), 이후 저장 기본값 2. content_hash_version 허용 값 1·2(016), 020 이후 1·2·3(v3 = 관계 규칙·소프트룰 범위 포함, 규칙은 API·Detector 계약), 기본값은 계속 2. content_hash 소문자 hex 64, snapshot = hardRules[]·softRules[] 전체, restored_from_revision은 자기 참조·revision 미만. API SELECT·INSERT, Detector SELECT.'
+  Note: '015·016. 룰 세트 리비전(rule-set.md). revision ≥ 0, r0 = 마이그레이션 시드(하드룰 2개 켬·소프트룰 없음, saved_by_actor_id system, content_hash_version 1), r1 = 016 시스템 행(하드룰 4개 켬, 버전 2), 이후 저장 기본값 2. content_hash_version 허용 값 1·2(016), 020 이후 1·2·3(v3 = 관계 규칙·소프트룰 범위 포함, 규칙은 API·Detector 계약), 039 이후 1~4(v4 = 창 변화 규칙), 040 이후 1~5(v5 = 프로토콜 단계 구성 항목·protocolOptions), 기본값은 계속 2. content_hash 소문자 hex 64, snapshot = hardRules[]·softRules[] 전체, restored_from_revision은 자기 참조·revision 미만. API SELECT·INSERT, Detector SELECT.'
 }
 
 Table ops_active_model_set_revisions {

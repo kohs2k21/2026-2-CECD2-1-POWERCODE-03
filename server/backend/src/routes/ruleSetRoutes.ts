@@ -16,12 +16,15 @@ import {
 import { parseProtocolDraftQuery, readProtocolDrafts } from '../ruleset/protocolDrafts.js';
 import { readCandidateSummary } from '../ruleset/candidateSummary.js';
 import { enqueueTrendReferenceJob, parseTrendReferenceJobRequest, readTrendReference } from '../ruleset/trendReferences.js';
+import { readProtocolReviewSummary } from '../services/notificationReadModel.js';
+import { loadNotificationSettings } from '../services/userSettings.js';
 
 /**
  * 룰 세트 API(rule-set.md)·규칙별 수식 추천(llm-recommendation-job.md).
  * 읽기·이력: 로그인 사용자. 저장·미리보기·수식 추천: 관리자. Bearer만 쓰므로 CSRF 토큰 없음. 본문은 JSON만, 64KB 상한 —
  * 저장·미리보기만 관리자 확인 뒤 2MB(v3 저장 본문은 프로토콜 경로 전체를 담는다, protocol-settings-ui.md 1절).
  * 규칙 추천(rule-candidates-ui.md)·프로토콜 초안(protocol-settings-ui.md): 읽기·작업 요청 모두 관리자(탐지 설정 화면, 작업 결과는 관리자만 읽음).
+ * 프로토콜 확인 대기 요약(protocol-settings-ui.md 5.2절): 관리자.
  */
 const BODY_ERROR_CODES: Record<string, string> = {
   'entity.parse.failed': 'invalid_json', 'entity.too.large': 'request_too_large',
@@ -114,6 +117,11 @@ export function createRuleSetRouter(database: () => Pool = getDatabasePool, user
   }));
   router.get('/protocol-drafts', admin, route(async (req, res) => {
     res.json(await readProtocolDrafts(database(), parseProtocolDraftQuery(req.query as Record<string, unknown>)));
+  }));
+  // 확인 대기 요약(protocol-settings-ui.md 5.2절): 요청한 관리자의 알림 조회 범위로 알림 목록과 같은 묶음·상태 계산을 센다.
+  router.get('/protocol-reviews/summary', admin, route(async (req, res) => {
+    if (Object.keys(req.query).length) throw new RuleSetError('unknown_protocol_review_filter');
+    res.json(await readProtocolReviewSummary(database(), await loadNotificationSettings(database(), req.user!.id)));
   }));
   router.post('/candidates/jobs', admin, route(async (req, res) => {
     const header = req.headers['idempotency-key'];

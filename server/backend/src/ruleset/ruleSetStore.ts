@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
-  CONTENT_HASH_VERSION, RULE_SET_CONTRACT, RuleSetError, planRuleSetChange, projectHardRules, unscopedMethods,
+  CONTENT_HASH_VERSION, RULE_SET_CONTRACT, RuleSetError, planRuleSetChange, projectHardRules, protocolOptionsOf, unscopedMethods,
   type ProtocolRule, type RelationRule, type RuleSetRequest, type RuleSetSnapshot, type SoftRule, type StoredHardRule, type StoredSnapshot,
   type TrendReferenceRef, type TrendRule,
 } from './ruleSetContract.js';
@@ -23,7 +23,10 @@ const COLUMNS = `r.revision::text AS revision,content_hash AS "contentHash",cont
 
 type RevisionRow = {
   revision: string; contentHash: string; contentHashVersion: number;
-  snapshot: { hardRules?: StoredHardRule[]; softRules?: SoftRule[]; relationRules?: RelationRule[]; protocolRules?: ProtocolRule[]; trendRules?: TrendRule[] };
+  snapshot: {
+    hardRules?: StoredHardRule[]; softRules?: SoftRule[]; relationRules?: RelationRule[]; protocolRules?: ProtocolRule[]; trendRules?: TrendRule[];
+    protocolOptions?: unknown;
+  };
   changes: unknown[]; summary: Record<string, number>; note: string | null; restoredFromRevision: string | null; actorId: string; savedAt: string;
 };
 const revisionOf = (row: RevisionRow) => ({
@@ -40,17 +43,22 @@ const counts = ({ hardRules, softRules, relationRules, protocolRules, trendRules
 });
 /**
  * v1·v2 행은 관계·프로토콜 항목·소프트룰 scope가 없다 → `[]`·`null`로 읽는다(rule-set.md v3.7, 행은 고치지 않음). v1~v3 행의 창 규칙은 `[]`(v4).
- * 응답은 v3 스냅샷 형식(소프트룰 scope 키 항상)으로 낸다.
+ * v1~v4 행의 `protocolOptions`는 기본값을 정렬한 값(v5.2). 응답은 v5 스냅샷 형식(소프트룰 scope 키·`protocolOptions` 항상)으로 낸다.
  */
 const softRulesOf = (row: RevisionRow) => (row.snapshot.softRules ?? []).map((rule) => ({ ...rule, scope: rule.scope ?? null }));
 const currentSnapshot = (row: RevisionRow): RuleSetSnapshot => ({
   hardRules: projectHardRules(row.snapshot.hardRules ?? []), softRules: softRulesOf(row),
   relationRules: row.snapshot.relationRules ?? [], protocolRules: row.snapshot.protocolRules ?? [], trendRules: row.snapshot.trendRules ?? [],
+  protocolOptions: protocolOptionsOf(row.snapshot.protocolOptions),
 });
-/** 과거 스냅샷은 저장 내용 그대로 비교한다(내장 목록에서 사라진 규칙도 남긴다 — 되돌릴 때 hard_rule_unknown). 없는 배열만 빈 값으로 읽는다. */
+/**
+ * 과거 스냅샷은 저장 내용 그대로 비교한다(내장 목록에서 사라진 규칙도 남긴다 — 되돌릴 때 hard_rule_unknown). 없는 배열만 빈 값으로,
+ * 없는 `protocolOptions`는 기본값으로 읽는다(되돌리기 생략 = 그 스냅샷 값, 없으면 기본값 — rule-set.md v5.3).
+ */
 const storedSnapshot = (row: RevisionRow): StoredSnapshot => ({
   hardRules: row.snapshot.hardRules ?? [], softRules: softRulesOf(row),
   relationRules: row.snapshot.relationRules ?? [], protocolRules: row.snapshot.protocolRules ?? [], trendRules: row.snapshot.trendRules ?? [],
+  protocolOptions: protocolOptionsOf(row.snapshot.protocolOptions),
 });
 
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -103,11 +111,25 @@ export async function readCurrentSoftRules(db: Queryable) {
   return { revision, contentHash, contentHashVersion, softRules: currentSnapshot(row).softRules };
 }
 
-/** 현재 리비전의 번호와 소프트·관계·프로토콜 규칙. 규칙 추천 건수에서 이미 있는 조건을 빼는 데 쓴다(rule-candidates-ui.md 8절 건수 요약). */
+/**
+ * 현재 리비전의 번호와 소프트·관계·프로토콜 규칙·보조 단계 설정. 규칙 추천 건수에서 이미 있는 조건을 빼고(rule-candidates-ui.md 8절 건수 요약),
+ * 규칙 후보 작업 입력 `protocolOptions`를 채우는 데 쓴다(trainer-service.md).
+ */
 export async function readCurrentRules(db: Queryable) {
   const row = await latest(db);
-  const { softRules, relationRules, protocolRules } = currentSnapshot(row);
-  return { revision: Number(row.revision), softRules, relationRules, protocolRules };
+  const { softRules, relationRules, protocolRules, protocolOptions } = currentSnapshot(row);
+  return { revision: Number(row.revision), softRules, relationRules, protocolRules, protocolOptions };
+}
+
+/**
+ * 현재 리비전(최대 버전)의 보조 단계 설정. 규칙 후보 작업 입력 `protocolOptions`를 서버가 채울 때 쓴다(rule-candidates-ui.md, trainer-service.md).
+ * 스냅샷 전체를 읽지 않고 그 키만 꺼낸다. 행에 없으면(v1~v4) 기본값을 정렬한 값.
+ */
+export async function readCurrentProtocolOptions(db: Queryable) {
+  const { rows: [row] } = await db.query<{ protocolOptions: unknown }>(
+    `SELECT snapshot->'protocolOptions' AS "protocolOptions" FROM ops_rule_set_revisions ORDER BY revision DESC LIMIT 1`);
+  if (!row) throw new Error('rule_set_revision_row_missing');
+  return protocolOptionsOf(row.protocolOptions);
 }
 
 /** 현재 리비전의 내장 하드룰 1개(켜짐·위험도, 내장 목록 해석 그대로). 응답 코드 목록·상세의 코드별 위험도 표시용(response-codes-ui.md 3절). */
@@ -236,8 +258,17 @@ export async function readHistory(db: Queryable, filter: { limit: number; before
   };
 }
 
+/**
+ * 이력 한 건의 스냅샷: 없는 배열만 빈 값으로 채우고 `protocolOptions`는 저장된 그대로(v1~v4 행은 키 없음 — 기본값을 채우지 않는다).
+ * 기본값 해석은 현재 상태(`GET /api/rule-set`)·되돌리기 비교·판정에서만 한다(rule-set.md v5.2).
+ */
+const historySnapshot = (row: RevisionRow) => {
+  const { protocolOptions: _filled, ...snapshot } = storedSnapshot(row);
+  return { ...snapshot, ...(row.snapshot.protocolOptions === undefined ? {} : { protocolOptions: row.snapshot.protocolOptions }) };
+};
+
 export async function readHistoryItem(db: Queryable, revision: number, actor: ActorResolver) {
   const row = await atRevision(db, revision);
   if (!row) throw new RuleSetError('rule_set_revision_not_found', 404);
-  return { ...(await historyItem(row, actor)), snapshot: storedSnapshot(row) };
+  return { ...(await historyItem(row, actor)), snapshot: historySnapshot(row) };
 }

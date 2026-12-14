@@ -29,7 +29,8 @@ const { readCandidateList, readCandidateDetail, RELATION_CONTRACT_VERSION } = aw
 const { readProtocolDrafts } = await import('../dist/ruleset/protocolDrafts.js');
 const { readCandidateSummary } = await import('../dist/ruleset/candidateSummary.js');
 // Trainer protocol_paths.py를 합성 거래로 실행한 출력(protocol-drafts.test.mjs와 같은 고정값).
-const protocolDrafts = JSON.parse(await readFile(path.join(here, 'fixtures/protocol-path-drafts.json'), 'utf8'));
+const protocolDrafts = JSON.parse(await readFile(path.join(here, 'fixtures/protocol-stage-drafts.json'), 'utf8'));
+const oldProtocolDrafts = JSON.parse(await readFile(path.join(here, 'fixtures/protocol-path-drafts.json'), 'utf8'));
 const temporary = await mkdtemp(path.join(os.tmpdir(), 'powercode-rule-candidates-'));
 const pool = new pg.Pool({ connectionString: url });
 const api = new pg.Pool({ connectionString: url, options: '-c role=powercode_api' });
@@ -197,7 +198,7 @@ try {
 
   // 2) 결과 없음 — enum 값이 없어도 kind::text 비교라 503이 아니라 result null.
   const empty = await request(base, '/api/rule-set/candidates', admin);
-  assert.deepEqual([empty.status, empty.body], [200, { latestJob: null, approval: { available: true, reason: null, contentHashVersion: 4 }, result: null }]);
+  assert.deepEqual([empty.status, empty.body], [200, { latestJob: null, approval: { available: true, reason: null, contentHashVersion: 5 }, result: null }]);
   const emptySummary = await request(base, '/api/rule-set/candidates/summary', admin);
   assert.deepEqual([emptySummary.status, emptySummary.body.latestJob, emptySummary.body.job, emptySummary.body.counts, typeof emptySummary.body.ruleSetRevision],
     [200, null, null, { anomaly: 0, relation: 0, protocol: 0 }, 'number'], 'summary without a result: zero counts');
@@ -221,8 +222,9 @@ try {
   const created = await enqueue({ snapshotId: seeded.snapshotId, excludeProcessIds: ['IF_A_STUB'] }, 'qa-key-1');
   assert.equal(created.status, 201, JSON.stringify(created.body));
   assert.deepEqual([created.body.kind, created.body.status, created.body.inputSpec],
-    ['recommend_relations', 'queued', { kind: 'recommend_relations', snapshotId: seeded.snapshotId, sourceId: seeded.sourceId, excludeProcessIds: ['IF_A_STUB'] }],
-    'input keys are exactly the Trainer parse_input keys');
+    ['recommend_relations', 'queued', { kind: 'recommend_relations', snapshotId: seeded.snapshotId, sourceId: seeded.sourceId, excludeProcessIds: ['IF_A_STUB'],
+      protocolOptions: { auxiliarySuffixes: ['_DEV', '_GW', '_STUB'] } }],
+    'input keys are exactly the Trainer parse_input keys; protocolOptions = current rule set value (r0 has none → sorted default, rule-set.md v5)');
   const { rows: [row] } = await pool.query(`SELECT contract_version, queue::text AS queue, producer_kind::text AS producer, requester_role::text AS role, input_snapshot_id::text AS snapshot
     FROM run_jobs WHERE id=$1`, [created.body.id]);
   assert.deepEqual(row, { contract_version: 'v03', queue: 'training', producer: 'user', role: 'admin', snapshot: seeded.snapshotId });
@@ -261,7 +263,7 @@ try {
   assert.deepEqual([thresholdDetail.body.threshold.threshold, thresholdDetail.body.ruleDraft.threshold], [704, 704], 'ruleDraft.threshold = PUT /api/rule-set number');
   assert.deepEqual(Object.values(await request(base, '/api/rule-set/candidates?interfaceId=IF-Z', admin)), [404, { code: 'rule_candidate_interface_not_found' }]);
   assert.deepEqual(Object.values(await request(base, '/api/rule-set/candidates?x=1', admin)), [400, { code: 'unknown_candidate_filter' }]);
-  // 건수 요약(8절): 실제 jsonb 꺼내기(후보 배열·초안 키 있음 여부). 이 결과에는 protocolPathDrafts 키가 없다 → 프로토콜 0.
+  // 건수 요약(8절): 실제 jsonb 꺼내기(후보 배열·초안 키 있음 여부). 이 결과에는 protocolStageDrafts 키가 없다 → 프로토콜 0.
   const summary = await request(base, '/api/rule-set/candidates/summary', admin);
   assert.deepEqual([summary.status, summary.body.job?.id, summary.body.counts], [200, jobId, { anomaly: 1, relation: 1, protocol: 0 }], JSON.stringify(summary.body));
   const detail = await request(base, `/api/rule-set/candidates/${jobId}.r0`, admin);
@@ -281,7 +283,8 @@ try {
   assert.equal(viaApi.result.job.id, jobId);
   const detailViaApi = await readCandidateDetail(api, `${jobId}.r0`);
   assert.equal(detailViaApi.counterexamples[0].decisionId, seeded.d.p2);
-  // 7) 프로토콜 초안(protocol-settings-ui.md 2절): 최근 성공 결과에 protocolPathDrafts 키가 없으면 명시 상태, 있으면 인터페이스 요약·상세.
+  // 7) 프로토콜 초안(protocol-settings-ui.md 2절, 12/14 단계 구성): 최근 성공 결과에 protocolStageDrafts 키가 없으면 명시 상태, 있으면 인터페이스 요약·상세.
+  //    옛 결과(protocolPathDrafts만)도 not_in_result다.
   const draftsBefore = await request(base, '/api/rule-set/protocol-drafts', admin);
   assert.deepEqual([draftsBefore.status, draftsBefore.body.state, draftsBefore.body.reason, draftsBefore.body.job.id], [200, 'protocol_drafts_unavailable', 'not_in_result', jobId]);
   assert.equal((await request(base, '/api/rule-set/protocol-drafts', user)).status, 403, 'admin only');
@@ -293,15 +296,23 @@ try {
   await pool.query(`INSERT INTO run_job_attempts(id,job_id,attempt_no,status,worker_id,lease_token,lease_until,started_at)
     VALUES($1,$2,1,'running','qa-worker',$3,clock_timestamp() + interval '5 minutes',clock_timestamp())`, [draftAttempt, draftJob, id()]);
   await pool.query(`UPDATE run_jobs SET status='succeeded', current_attempt_id=$2, attempt_count=1, finished_at=clock_timestamp(), result_summary=$3::jsonb WHERE id=$1`,
-    [draftJob, draftAttempt, JSON.stringify({ ...resultFor(draftJob, seeded.sourceId, seeded.snapshotId), protocolPathDrafts: protocolDrafts })]);
+    [draftJob, draftAttempt, JSON.stringify({ ...resultFor(draftJob, seeded.sourceId, seeded.snapshotId), protocolPathDrafts: oldProtocolDrafts })]);
+  const oldOnly = await request(base, '/api/rule-set/protocol-drafts', admin);
+  assert.deepEqual([oldOnly.status, oldOnly.body.state, oldOnly.body.reason, oldOnly.body.job.id], [200, 'protocol_drafts_unavailable', 'not_in_result', draftJob],
+    'a result with only the old protocolPathDrafts key has no stage drafts');
+  assert.equal((await request(base, '/api/rule-set/candidates/summary', admin)).body.counts.protocol, 0, 'old drafts are not counted');
+  await pool.query(`UPDATE run_jobs SET result_summary=$2::jsonb WHERE id=$1`,
+    [draftJob, JSON.stringify({ ...resultFor(draftJob, seeded.sourceId, seeded.snapshotId), protocolStageDrafts: protocolDrafts })]);
   const draftList = await request(base, '/api/rule-set/protocol-drafts', admin);
   assert.equal(draftList.status, 200, JSON.stringify(draftList.body));
-  assert.deepEqual([draftList.body.state, draftList.body.job.id, draftList.body.interfaces.map((item) => [item.interfaceId, item.listedPaths])],
-    ['available', draftJob, [['IF_SYN_NOTICE', 1], ['IF_SYN_ORDER', 5], ['IF_SYN_PAY', 2]]]);
+  assert.deepEqual([draftList.body.state, draftList.body.job.id, draftList.body.version,
+    draftList.body.interfaces.map((item) => [item.interfaceId, item.status, item.listedStages, item.listedCompositions, 'stages' in item])],
+  ['available', draftJob, 1, [['IF_SYN_NOTICE', 'insufficient_evidence', 1, 1, false], ['IF_SYN_ORDER', 'draft', 3, 2, false], ['IF_SYN_PAY', 'draft', 2, 1, false]]]);
   const draftOne = await request(base, `/api/rule-set/protocol-drafts?interfaceId=${encodeURIComponent('IF_SYN_PAY')}`, admin);
-  assert.deepEqual(draftOne.body.interface.paths[0].channels, ['CH_GW', 'CH_PAY', 'CH_BANK:01', 'CH_PAY']);
+  assert.deepEqual([draftOne.body.interface.stages.map((stage) => stage.processId), draftOne.body.interface.compositions[0].processIds],
+    [['IF_SYN_PAY:01', 'IF_SYN_PAY%02'], ['IF_SYN_PAY%02', 'IF_SYN_PAY:01']], 'Trainer values as they are (no re-sorting, no splitting)');
   assert.deepEqual(Object.values(await request(base, '/api/rule-set/protocol-drafts?x=1', admin)), [400, { code: 'unknown_protocol_draft_filter' }]);
-  assert.equal((await readProtocolDrafts(api, 'IF_SYN_ORDER')).interface.paths.length, 5, 'API role reads the same result');
+  assert.equal((await readProtocolDrafts(api, 'IF_SYN_ORDER')).interface.compositions.length, 2, 'API role reads the same result');
   const draftSummary = await request(base, '/api/rule-set/candidates/summary', admin);
   assert.deepEqual([draftSummary.status, draftSummary.body.job?.id, draftSummary.body.counts], [200, draftJob, { anomaly: 1, relation: 1, protocol: 2 }],
     'draft interfaces (not insufficient_evidence) are counted');

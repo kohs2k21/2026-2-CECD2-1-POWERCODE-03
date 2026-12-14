@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { compareCodePoints } from '../ruleset/ruleSetContract.js';
 import { decisionProtocolReviewSql, decisionSignalUnknownSql, decisionSignalYesSql } from './decisionSignal.js';
 import { parseGroupKey } from './incidentReadModel.js';
 import { NOTIFICATION_WINDOW_DAYS, RISK_RANK, type NotificationSettings } from './userSettings.js';
@@ -33,6 +34,11 @@ import { NOTIFICATION_WINDOW_DAYS, RISK_RANK, type NotificationSettings } from '
  *    [이상 유지](023 ops_protocol_alert_keeps) 뒤에는 순번이 누른 시점 순번을 넘지 않고, 그 순번이 범위 밖이면 읽음으로 본다(읽음 행이 범위 정리로 지워져도)
  *    → 같은 묶음을 다시 알리지 않는다(목록에는 남김).
  *    항목 읽음은 023 ops_user_protocol_alert_reads(022 항목 읽음 표의 키 형식이 UUID로 고정이라 따로 둔다).
+ * 5-1) 프로토콜 v2 항목(12/14, protocol-settings-ui.md 5.1절·protocol-rules.md 17·20절): 단계 구성 비교 review(정상 판정에 붙음)는 판정마다 묶음 1개
+ *    (interfaceId, compositionKey 또는 ''). 키 protocol:<sha256(2, interfaceId, compositionKey)> — 원소 3개라 v1 키와 겹치지 않는다.
+ *    알림 시점·범위 이동·관리자만·읽음은 v1과 같다. [이상 유지]는 없다(유지 기록을 읽지 않음, keep 명령은 v1 묶음만 찾음).
+ *    묶음의 kind·level·단계 값은 가장 최근 판정 review 값. 상태(resolution)는 저장하지 않고 읽을 때 현재 룰 세트와 대조한다(protocolResolution).
+ *    확인 대기 요약(readProtocolReviewSummary)은 같은 CTE(pgroup)·같은 상태 함수로 센다.
  * 6) 작업 항목(key work:<run_jobs id>, 028, contracts/notifications.md "작업 알림" 절): v03 training 큐의 train·compare 작업 중 succeeded·failed로 끝난 것
  *    (대기·실행 중·재시도 대기·blocked 제외). 관리자 ∧ 설정 includeJobs일 때만. 조회 기간 = 종료 시각(finished_at)이 지금 − windowDays일 이후(이벤트 수 상한과 무관).
  *    작업 종료는 판정 이벤트 순번을 받지 않으므로 읽음은 종료 시각으로 판단한다: 미확인 = finished_at > max(모두 읽음 작업 경계 jobs_read_through, 항목 읽음 read_through).
@@ -59,50 +65,86 @@ export type NotificationCursor = { seq: string; at: string; key: string };
 const ISO = (column: string) => `to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 const RATED = (risk: string) => `coalesce(${risk}->>'status'='rated' AND ${risk}->>'level' IN ('critical','warning','info'),false)`;
 
-/** 프로토콜 알림 항목 키(023 표 CHECK와 같은 형식). */
+/** 프로토콜 알림 항목 키(023 표 CHECK와 같은 형식). v1 = (interfaceId, pathKey), v2 = (2, interfaceId, compositionKey) — 원소 수가 달라 겹치지 않는다. */
 const PROTOCOL_KEY_SQL = (interfaceId: string, pathKey: string) =>
   `'protocol:'||encode(sha256(convert_to(jsonb_build_array(${interfaceId},${pathKey})::text,'UTF8')),'hex')`;
+const PROTOCOL_V2_KEY_SQL = (interfaceId: string, compositionKey: string) =>
+  `'protocol:'||encode(sha256(convert_to(jsonb_build_array(2,${interfaceId},${compositionKey})::text,'UTF8')),'hex')`;
+/** v1 판별 본문(객체 여부 제외): 버전 1, 종류 2가지, interfaceId 비지 않은 문자열. */
+const protocolReviewV1Sql = (review: string) => `${review}->'version'='1'::jsonb
+    AND ${review}->>'kind' IN ('path_unmatched','interface_unregistered')
+    AND jsonb_typeof(${review}->'interfaceId')='string' AND ${review}->>'interfaceId'<>''`;
 /**
- * 알림 목록에 오르는 protocolReview 판별(판정 단위): v1 객체, 종류 2가지, interfaceId 비지 않은 문자열. `review`는 jsonb SQL 식이다.
- * 프로토콜 경로 설명 접수(routes/protocolExplanationContract.ts, protocol-explanation-job.md 10절)도 이 식을 그대로 쓴다.
+ * v2 판별 본문(객체 여부 제외, protocol-settings-ui.md 5.1절): 버전 2, 종류 3가지와 맞는 level(combination_new만 info), interfaceId 비지 않은 문자열,
+ * compositionKey 비지 않은 문자열 또는 null(키 없음은 형식 오류), stages 배열.
+ */
+const protocolReviewV2Sql = (review: string) => `${review}->'version'='2'::jsonb
+    AND ((${review}->>'kind' IN ('stage_changed','interface_new') AND ${review}->'level'='"review"'::jsonb)
+      OR (${review}->>'kind'='combination_new' AND ${review}->'level'='"info"'::jsonb))
+    AND jsonb_typeof(${review}->'interfaceId')='string' AND ${review}->>'interfaceId'<>''
+    AND (jsonb_typeof(${review}->'compositionKey')='null' OR (jsonb_typeof(${review}->'compositionKey')='string' AND ${review}->>'compositionKey'<>''))
+    AND jsonb_typeof(${review}->'stages')='array'`;
+/**
+ * 프로토콜 경로 설명 접수(routes/protocolExplanationContract.ts, protocol-explanation-job.md 10절)가 쓰는 protocolReview 판별(판정 단위): **v1만**.
+ * 알림 목록은 v1·v2를 받는 protocolReviewAlertSql을 쓴다(설명은 v1만 — 12/14 계약, protocol-settings-ui.md 5.1절). `review`는 jsonb SQL 식이다.
  * 값이 없으면(NULL) 결과도 NULL일 수 있다 — 조건으로 쓰면 거짓과 같다.
  */
-export const protocolReviewListedSql = (review: string) => `(jsonb_typeof(${review})='object' AND ${review}->'version'='1'::jsonb
-    AND ${review}->>'kind' IN ('path_unmatched','interface_unregistered')
-    AND jsonb_typeof(${review}->'interfaceId')='string' AND ${review}->>'interfaceId'<>'')`;
+export const protocolReviewListedSql = (review: string) => `(jsonb_typeof(${review})='object' AND ${protocolReviewV1Sql(review)})`;
+/** 알림 목록·확인 대기 요약에 오르는 protocolReview 판별: v1 또는 v2. 값이 없으면 NULL일 수 있다(조건으로 쓰면 거짓). */
+export const protocolReviewAlertSql = (review: string) => `(jsonb_typeof(${review})='object' AND ((${protocolReviewV1Sql(review)})
+    OR (${protocolReviewV2Sql(review)})))`;
 /**
- * 프로토콜 알림 원천 CTE(top 다음 — top.lo = 범위 시작 순번(이 순번 초과가 범위)). pkeyed: 일치하지 않은 경로마다 1행(seq, decision_id, 종류, 인터페이스, pathKey, channels…, item_key).
+ * 프로토콜 알림 원천 CTE(top 다음 — top.lo = 범위 시작 순번(이 순번 초과가 범위)).
+ * pkeyed: v1은 일치하지 않은 경로마다, v2는 판정마다 1행(seq, decision_id, review_version, 종류, 인터페이스, path_key(v2 = compositionKey 또는 ''),
+ *   channels…, review(v2만), item_key, latest(묶음의 가장 최근 행)).
+ * pgroup: 묶음마다 1행 — 첫 순번·시각, 마지막 판정 시각(last_at), 최근 판정, 판정 수, v1 값(최근), v2 최근 판정 review.
  * protocolReview 형식이 다르면(버전·종류·인터페이스·경로 모양) 그 판정·경로는 알림을 만들지 않는다(Detector 계약 밖 값은 해석하지 않음).
  */
 const protocolCte = (included: boolean) => `pev AS (
-  SELECT e.id AS seq,e.created_at,d.id AS decision_id,d.evidence->'protocolReview' AS review
+  SELECT e.id AS seq,e.created_at,d.id AS decision_id,d.evidence->'protocolReview' AS review,
+    CASE WHEN d.evidence->'protocolReview'->'version'='2'::jsonb THEN 2 ELSE 1 END AS review_version
   FROM top JOIN run_decision_events e ON e.id>top.lo AND e.event_kind='final'
   JOIN run_process_decisions d ON d.id=e.decision_id
-  WHERE ${included ? 'true' : 'false'} AND ${decisionProtocolReviewSql('d')} AND ${protocolReviewListedSql(`d.evidence->'protocolReview'`)}
+  WHERE ${included ? 'true' : 'false'} AND ${decisionProtocolReviewSql('d')} AND ${protocolReviewAlertSql(`d.evidence->'protocolReview'`)}
 ), proute AS (
-  SELECT pev.seq,pev.created_at,pev.decision_id,pev.review->>'kind' AS pkind,pev.review->>'interfaceId' AS interface_id,
+  SELECT pev.seq,pev.created_at,pev.decision_id,1 AS review_version,pev.review->>'kind' AS pkind,pev.review->>'interfaceId' AS interface_id,
     coalesce(rt->>'pathKey','') AS path_key,rt->'channels' AS channels,
     CASE WHEN jsonb_typeof(pev.review->'routesReason')='string' THEN pev.review->>'routesReason' END AS routes_reason,
-    CASE WHEN jsonb_typeof(pev.review->'protocolRuleId')='string' THEN pev.review->>'protocolRuleId' END AS protocol_rule_id
+    CASE WHEN jsonb_typeof(pev.review->'protocolRuleId')='string' THEN pev.review->>'protocolRuleId' END AS protocol_rule_id,
+    NULL::jsonb AS review
   FROM pev CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(pev.review->'routes')='array' AND jsonb_array_length(pev.review->'routes')>0
     THEN pev.review->'routes' WHEN pev.review->>'kind'='interface_unregistered' THEN '[{"matched":false}]'::jsonb ELSE '[]'::jsonb END) rt
-  WHERE jsonb_typeof(rt)='object' AND rt->'matched'='false'::jsonb
+  WHERE pev.review_version=1 AND jsonb_typeof(rt)='object' AND rt->'matched'='false'::jsonb
     AND ((rt->'pathKey' IS NULL AND rt->'channels' IS NULL) OR (jsonb_typeof(rt->'pathKey')='string' AND rt->>'pathKey'<>''
       AND jsonb_typeof(rt->'channels')='array' AND jsonb_array_length(rt->'channels')>0))
+  UNION ALL
+  SELECT pev.seq,pev.created_at,pev.decision_id,2,pev.review->>'kind',pev.review->>'interfaceId',coalesce(pev.review->>'compositionKey',''),NULL::jsonb,NULL::text,
+    CASE WHEN jsonb_typeof(pev.review->'protocolRuleId')='string' THEN pev.review->>'protocolRuleId' END,pev.review
+  FROM pev WHERE pev.review_version=2
 ), pkeyed AS (
-  SELECT proute.*,${PROTOCOL_KEY_SQL('proute.interface_id', 'proute.path_key')} AS item_key FROM proute
+  SELECT k.*,row_number() OVER (PARTITION BY k.item_key ORDER BY k.seq DESC)=1 AS latest
+  FROM (SELECT proute.*,CASE WHEN proute.review_version=2 THEN ${PROTOCOL_V2_KEY_SQL('proute.interface_id', 'proute.path_key')}
+    ELSE ${PROTOCOL_KEY_SQL('proute.interface_id', 'proute.path_key')} END AS item_key FROM proute) k
+), pgroup AS (
+  SELECT p.item_key,p.review_version,min(p.seq) AS first_seq,(array_agg(p.created_at ORDER BY p.seq))[1] AS first_at,max(p.created_at) AS last_at,
+    (array_agg(p.decision_id ORDER BY p.seq DESC))[1] AS decision_id,count(DISTINCT p.decision_id)::integer AS decisions,
+    (array_agg(p.interface_id))[1] AS interface_id,(array_agg(p.pkind ORDER BY p.seq DESC))[1] AS pkind,nullif((array_agg(p.path_key))[1],'') AS path_key,
+    (array_agg(p.channels ORDER BY p.seq DESC))[1] AS channels,(array_agg(p.routes_reason ORDER BY p.seq DESC))[1] AS routes_reason,
+    (array_agg(p.protocol_rule_id ORDER BY p.seq DESC))[1] AS protocol_rule_id,(jsonb_agg(p.review) FILTER (WHERE p.latest))->0 AS review
+  FROM pkeyed p GROUP BY p.item_key,p.review_version
 )`;
 
 /**
  * 범위 CTE `top`: top = 최대 이벤트 id, lo = 범위 시작(id > lo가 범위), by_days = 기간 경계가 개수 경계보다 좁음.
  * $1 범위 이벤트 수, $6 조회 기간(일). 기간 경계는 개수 범위 안만 PK 역순으로 읽는다(최대 $1행, created_at 색인 불필요).
  */
-const windowCte = `top AS (
-  SELECT t.top,greatest(t.top-$1::bigint,coalesce(b.old,t.top-$1::bigint)) AS lo,b.old IS NOT NULL AS by_days
+const windowCteSql = (events: string, days: string) => `top AS (
+  SELECT t.top,greatest(t.top-${events}::bigint,coalesce(b.old,t.top-${events}::bigint)) AS lo,b.old IS NOT NULL AS by_days
   FROM (SELECT coalesce(max(id),0) AS top FROM run_decision_events) t
   CROSS JOIN LATERAL (SELECT max(e.id) AS old FROM run_decision_events e
-    WHERE e.id>t.top-$1::bigint AND e.created_at<now()-make_interval(days=>$6::integer)) b
+    WHERE e.id>t.top-${events}::bigint AND e.created_at<now()-make_interval(days=>${days}::integer)) b
 )`;
+const windowCte = windowCteSql('$1', '$6');
 
 /**
  * 공통 CTE. 인자: $1 범위 이벤트 수, $2 판정 기준, $3 하한 순위(1~3), $4 미정 포함, $5 actor_id, $6 조회 기간(일).
@@ -214,18 +256,19 @@ const stateCte = (protocol: boolean, jobs = false, trend = false) => `WITH RECUR
     incident_id,count(*)::integer AS members,NULL::jsonb AS extra
   FROM iprior GROUP BY incident_id
 ), pitems AS (
-  SELECT 'protocol'::text AS kind,p.item_key,
-    CASE WHEN k.alert_key IS NULL THEN min(p.seq) ELSE least(min(p.seq),k.kept_through_seq) END AS notify_seq,
-    (array_agg(p.created_at ORDER BY p.seq))[1] AS notified_at,'first_seen'::text AS reason,
-    NULL::text AS last_event,NULL::uuid AS job_id,(array_agg(p.decision_id ORDER BY p.seq DESC))[1] AS decision_id,
+  -- [이상 유지] 기록은 v1 묶음만 읽는다(v2에는 유지가 없다, 5-1).
+  SELECT 'protocol'::text AS kind,g.item_key,
+    CASE WHEN k.alert_key IS NULL THEN g.first_seq ELSE least(g.first_seq,k.kept_through_seq) END AS notify_seq,
+    g.first_at AS notified_at,'first_seen'::text AS reason,
+    NULL::text AS last_event,NULL::uuid AS job_id,g.decision_id,
     NULL::text AS completeness,NULL::text AS final_signal,NULL::text AS grade,NULL::text AS risk_level,false AS has_unrated,
-    NULL::uuid AS incident_id,count(DISTINCT p.decision_id)::integer AS members,
-    jsonb_build_object('kind',(array_agg(p.pkind ORDER BY p.seq DESC))[1],'interfaceId',(array_agg(p.interface_id))[1],
-      'pathKey',nullif((array_agg(p.path_key))[1],''),'channels',(array_agg(p.channels ORDER BY p.seq DESC))[1],
-      'routesReason',(array_agg(p.routes_reason ORDER BY p.seq DESC))[1],'protocolRuleId',(array_agg(p.protocol_rule_id ORDER BY p.seq DESC))[1],
-      'keptAt',${ISO('k.kept_at')},'keptBy',k.kept_by_actor_id) AS extra
-  FROM pkeyed p LEFT JOIN ops_protocol_alert_keeps k ON k.alert_key=p.item_key
-  GROUP BY p.item_key,k.alert_key,k.kept_through_seq,k.kept_at,k.kept_by_actor_id
+    NULL::uuid AS incident_id,g.decisions AS members,
+    CASE WHEN g.review_version=2 THEN jsonb_build_object('reviewVersion',2,'kind',g.pkind,'level',g.review->'level','interfaceId',g.interface_id,
+      'compositionKey',g.review->'compositionKey','stages',g.review->'stages','auxiliary',g.review->'auxiliary','processCount',g.review->'processCount',
+      'stagesReason',g.review->'stagesReason','protocolRuleId',g.protocol_rule_id,'ruleSetRevision',g.review->'ruleSetRevision')
+    ELSE jsonb_build_object('reviewVersion',1,'kind',g.pkind,'interfaceId',g.interface_id,'pathKey',g.path_key,'channels',g.channels,
+      'routesReason',g.routes_reason,'protocolRuleId',g.protocol_rule_id,'keptAt',${ISO('k.kept_at')},'keptBy',k.kept_by_actor_id) END AS extra
+  FROM pgroup g LEFT JOIN ops_protocol_alert_keeps k ON g.review_version=1 AND k.alert_key=g.item_key
 ), items AS (
   SELECT * FROM ditems UNION ALL SELECT * FROM iitems UNION ALL SELECT * FROM pitems UNION ALL SELECT * FROM jitems UNION ALL SELECT * FROM titems
 ), state AS (
@@ -347,35 +390,100 @@ const stageOf = (row: Row) => row.decision_id
   : row.reason === 'withdrawn' ? 'no_final'
   : (({ first_anomaly: 'interim', evidence_added: 'updated', superseded: 'superseded', no_final: 'no_final' } as Record<string, string>)[row.last_event] ?? 'interim');
 
-/** 현재 룰 세트 프로토콜 항목(인터페이스 → 허용 경로 목록). 프로토콜 알림의 "추가됨" 판단에만 쓴다(읽기 1회). */
-type ProtocolEntries = Map<string, string[][]>;
+/**
+ * 현재 룰 세트(최대 버전) 프로토콜 항목 — 인터페이스 → 이전 형식(허용 경로 목록) 또는 새 형식(단계 정의·조합 집합·확정 이상 키).
+ * 프로토콜 알림의 상태(resolution) 판단에만 쓴다(읽기 1회). 형식은 저장 검증을 거친 값이라 여기서는 모양만 방어한다.
+ */
+type StageDefinition = { dependsOn: unknown; adapterType: unknown; channelId: unknown };
+type ProtocolEntry =
+  | { format: 'paths'; paths: string[][] }
+  | { format: 'stages'; stages: Map<string, StageDefinition>; compositions: Set<string>; confirmed: Set<string> };
+type ProtocolEntries = { revision: number | null; rules: Map<string, ProtocolEntry> };
+const NO_ENTRIES: ProtocolEntries = { revision: null, rules: new Map() };
+/** processId 집합 비교 키(정렬해 이어 붙임 — 양쪽이 같은 정렬을 쓰므로 순서와 무관한 집합 비교). */
+const processSetKey = (processIds: readonly string[]) => JSON.stringify([...new Set(processIds)].sort());
+const textList = (value: unknown) => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
 async function currentProtocolEntries(db: Queryable): Promise<ProtocolEntries> {
-  const { rows: [row] } = await db.query(`SELECT snapshot->'protocolRules' AS rules FROM ops_rule_set_revisions ORDER BY revision DESC LIMIT 1`);
-  const entries: ProtocolEntries = new Map();
+  const { rows: [row] } = await db.query(`SELECT revision,snapshot->'protocolRules' AS rules FROM ops_rule_set_revisions ORDER BY revision DESC LIMIT 1`);
+  const rules = new Map<string, ProtocolEntry>();
   for (const rule of Array.isArray(row?.rules) ? row.rules : []) {
-    if (typeof rule?.interfaceId !== 'string' || !Array.isArray(rule.paths)) continue;
-    entries.set(rule.interfaceId, rule.paths.map((path: { channels?: unknown }) => (Array.isArray(path?.channels) ? path.channels as string[] : [])));
+    if (typeof rule?.interfaceId !== 'string') continue;
+    if (Array.isArray(rule.stages)) {
+      const stages = new Map<string, StageDefinition>();
+      for (const stage of rule.stages) {
+        if (typeof stage?.processId === 'string') stages.set(stage.processId, { dependsOn: stage.dependsOn, adapterType: stage.adapterType, channelId: stage.channelId });
+      }
+      const compositions = new Set<string>((Array.isArray(rule.compositions) ? rule.compositions : []).map((item: unknown) => processSetKey(textList(item))));
+      rules.set(rule.interfaceId, { format: 'stages', stages, compositions, confirmed: new Set(textList(rule.confirmedAnomalies)) });
+    } else if (Array.isArray(rule.paths)) {
+      rules.set(rule.interfaceId, { format: 'paths',
+        paths: rule.paths.map((path: { channels?: unknown }) => (Array.isArray(path?.channels) ? path.channels as string[] : [])) });
+    }
   }
-  return entries;
+  return { revision: row ? Number(row.revision) : null, rules };
 }
 const sameChannels = (left: readonly unknown[], right: readonly unknown[]) => left.length === right.length && left.every((value, index) => value === right[index]);
 /**
- * 프로토콜 항목 처리 상태: kept([이상 유지]) / added(현재 룰 세트에 그 경로 — 경로 없는 미등록 알림은 그 인터페이스 항목 — 가 있음, 옛 알림 "추가됨") / null(처리 전).
- * Detector는 옛 판정을 고치지 않으므로(protocol-rules.md 5.3) 추가됨은 화면이 현재 룰 세트와 대조해 보인다.
+ * v1 묶음 "추가됨"(protocol-settings-ui.md 5절, v5 개정): 경로 있는 알림 = 그 인터페이스 이전 형식 항목 경로에 그 경로가 있거나 항목이 새 형식임,
+ * 경로 없는 미등록 알림 = 형식과 무관하게 그 인터페이스 항목이 있음.
+ */
+function pathAlertAdded(interfaceId: string, channels: string[] | null, entries: ProtocolEntries) {
+  const entry = entries.rules.get(interfaceId);
+  if (entry === undefined) return false;
+  if (channels === null || entry.format === 'stages') return true;
+  return entry.paths.some((path) => sameChannels(path, channels));
+}
+export type ProtocolReviewResolution = 'added' | 'confirmed' | null;
+/**
+ * v2 묶음 상태(protocol-rules.md 20절 — 위에서부터 처음 맞는 것, 항목 켜짐 여부는 보지 않음): confirmed(새 형식 항목 confirmedAnomalies에 구성 키) →
+ * added(review 단계가 모두 같은 정의로 등록되고 processId 집합이 조합에 있음, review 단계가 없으면 단계 1개 이상인 새 형식 항목이 있음) → null.
+ * 행이 빠진 거래의 구성(review processCount가 정수이고 단계 수 < processCount)은 조합 조건을 보지 않는다(같은 절 — [정상 프로토콜에 추가]가 조합을 더하지 않음).
+ * review 단계 모양이 계약과 다르면(processId 없음 등) 등록을 확인할 수 없으므로 added가 아니다. 알림 목록과 확인 대기 요약이 함께 쓴다.
+ */
+export function protocolResolution(review: { interfaceId: string; compositionKey: string | null; stages: unknown; processCount: unknown },
+  entries: ProtocolEntries): ProtocolReviewResolution {
+  const entry = entries.rules.get(review.interfaceId);
+  if (entry === undefined || entry.format !== 'stages') return null;
+  if (review.compositionKey !== null && entry.confirmed.has(review.compositionKey)) return 'confirmed';
+  const stages = Array.isArray(review.stages) ? review.stages as Record<string, unknown>[] : [];
+  if (stages.length === 0) return entry.stages.size > 0 ? 'added' : null;
+  const registered = stages.every((stage) => {
+    if (typeof stage !== 'object' || stage === null || typeof stage.processId !== 'string') return false;
+    const known = entry.stages.get(stage.processId);
+    return known !== undefined && known.dependsOn === stage.dependsOn && known.adapterType === stage.adapterType && known.channelId === stage.channelId;
+  });
+  if (!registered) return null;
+  const rowsMissing = Number.isInteger(review.processCount) && stages.length < (review.processCount as number);
+  return rowsMissing || entry.compositions.has(processSetKey(stages.map((stage) => stage.processId as string))) ? 'added' : null;
+}
+const stringOrNull = (value: unknown) => (typeof value === 'string' ? value : null);
+/**
+ * 프로토콜 항목(notifications.md protocol). reviewVersion으로 두 모양을 가른다.
+ * v1: kept([이상 유지]) / added(pathAlertAdded) / null(처리 전). v2: confirmed / added / null(protocolResolution) — v1 전용 키(pathKey·channels·routesReason·keptAt·keptBy)는 없다.
+ * Detector는 옛 판정을 고치지 않으므로(protocol-rules.md 5.3·20절) 상태는 화면이 현재 룰 세트와 대조해 보인다.
  */
 function protocolOf(row: Row, entries: ProtocolEntries) {
   const extra = (row.extra ?? {}) as Record<string, unknown>;
   const interfaceId = extra.interfaceId as string;
+  const common = { decisionId: row.decision_id as string, decisions: row.members as number, processId: row.process_id ?? null, transactionId: row.transaction_id ?? null };
+  if (extra.reviewVersion === 2) {
+    const compositionKey = stringOrNull(extra.compositionKey);
+    return {
+      reviewVersion: 2 as const, kind: extra.kind as 'stage_changed' | 'combination_new' | 'interface_new', level: extra.level as 'review' | 'info',
+      interfaceId, compositionKey, stages: extra.stages as unknown[], auxiliary: extra.auxiliary ?? null, processCount: extra.processCount ?? null,
+      stagesReason: extra.stagesReason ?? null, protocolRuleId: stringOrNull(extra.protocolRuleId), ruleSetRevision: extra.ruleSetRevision ?? null,
+      ...common, resolution: protocolResolution({ interfaceId, compositionKey, stages: extra.stages, processCount: extra.processCount }, entries),
+    };
+  }
   const channels = Array.isArray(extra.channels) && extra.channels.every((value) => typeof value === 'string') ? extra.channels as string[] : null;
-  const allowed = entries.get(interfaceId);
-  const added = allowed !== undefined && (channels === null ? true : allowed.some((path) => sameChannels(path, channels)));
   return {
+    reviewVersion: 1 as const,
     kind: extra.kind as 'path_unmatched' | 'interface_unregistered', interfaceId, pathKey: (extra.pathKey as string | null) ?? null, channels,
     routesReason: (extra.routesReason as string | null) ?? null, protocolRuleId: (extra.protocolRuleId as string | null) ?? null,
-    decisionId: row.decision_id as string, decisions: row.members as number,
-    resolution: extra.keptAt ? 'kept' as const : added ? 'added' as const : null,
+    decisionId: common.decisionId, decisions: common.decisions,
+    resolution: extra.keptAt ? 'kept' as const : pathAlertAdded(interfaceId, channels, entries) ? 'added' as const : null,
     keptAt: (extra.keptAt as string | null) ?? null, keptBy: (extra.keptBy as string | null) ?? null,
-    processId: row.process_id ?? null, transactionId: row.transaction_id ?? null,
+    processId: common.processId, transactionId: common.transactionId,
   };
 }
 
@@ -442,7 +550,7 @@ export async function readNotifications(db: Queryable, actorId: string, settings
   [...baseParams(actorId, settings, windowEvents), view, cursor?.seq ?? null, cursor?.key ?? null, limit + 1, cursor?.at ?? null]);
   const rows = row.items as Row[];
   const page = rows.slice(0, limit);
-  const entries = page.some((item) => item.kind === 'protocol') ? await currentProtocolEntries(db) : new Map();
+  const entries = page.some((item) => item.kind === 'protocol') ? await currentProtocolEntries(db) : NO_ENTRIES;
   const last = page.at(-1);
   const lo = BigInt(row.lo as string);
   const fromSeq = lo > 0n ? lo + 1n : 1n;
@@ -569,7 +677,8 @@ export class ProtocolAlertError extends Error {
 export type ProtocolKeepRequest = { interfaceId: string; pathKey: string | null };
 /**
  * POST /api/notifications/protocol-alerts/keep(관리자, contracts/protocol-settings-ui.md 5절): [이상 유지]. 룰 세트·판정은 바꾸지 않는다(판정은 이상 그대로).
- * 지금 조회 범위에 그 묶음(인터페이스, pathKey — null = 경로 없는 미등록 인터페이스 알림)이 있어야 한다(없으면 404 protocol_alert_not_found).
+ * 지금 조회 범위에 그 v1 묶음(인터페이스, pathKey — null = 경로 없는 미등록 인터페이스 알림)이 있어야 한다(없으면 404 protocol_alert_not_found).
+ * v2 묶음(단계 구성)에는 [이상 유지]가 없다 — v2 묶음만 있으면 404(protocol-settings-ui.md 5.1절).
  * 기록 = 그 묶음의 현재 최대 순번까지(kept_through_seq) → 그 뒤 같은 묶음은 다시 알리지 않는다. 이미 기록돼 있으면 처음 기록 그대로(alreadyKept).
  * 누른 관리자에게는 그 항목을 읽음으로 둔다.
  */
@@ -580,7 +689,7 @@ export async function keepProtocolAlert(pool: Pool, actorId: string, request: Pr
     // 범위 = 개수 범위만(관리자 명령, 사용자 조회 기간과 무관 — 기간 범위보다 넓어 화면에 보이는 묶음은 모두 찾는다).
     const { rows: [found] } = await client.query(`WITH top AS (SELECT coalesce(max(id),0)-$1::bigint AS lo FROM run_decision_events), ${protocolCte(true)}
       SELECT item_key,max(seq)::text AS seq,(array_agg(decision_id ORDER BY seq DESC))[1] AS decision_id
-      FROM pkeyed WHERE interface_id=$2 AND path_key=$3 GROUP BY item_key`, [windowEvents, request.interfaceId, request.pathKey ?? '']);
+      FROM pkeyed WHERE review_version=1 AND interface_id=$2 AND path_key=$3 GROUP BY item_key`, [windowEvents, request.interfaceId, request.pathKey ?? '']);
     if (!found) throw new ProtocolAlertError('protocol_alert_not_found', 404);
     const inserted = await client.query(`INSERT INTO ops_protocol_alert_keeps(alert_key,interface_id,path_key,kept_through_seq,decision_id,kept_by_actor_id)
       VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (alert_key) DO NOTHING`, [found.item_key, request.interfaceId, request.pathKey ?? '', found.seq, found.decision_id, actorId]);
@@ -598,4 +707,40 @@ export async function keepProtocolAlert(pool: Pool, actorId: string, request: Pr
   } finally {
     client.release();
   }
+}
+
+/**
+ * GET /api/rule-set/protocol-reviews/summary(관리자, protocol-settings-ui.md 5.2절): 확인 대기 요약.
+ * 범위 = 요청한 관리자의 알림 조회 범위(최근 windowEvents개 이벤트 ∩ 설정 windowDays일 — 알림 목록과 같은 top CTE).
+ * 대상 = 범위 안 v2 묶음(알림 목록과 같은 protocolCte·pgroup) 중 상태(protocolResolution, 알림 목록과 같은 함수)가 null인 것. v1 묶음은 세지 않는다.
+ * 인터페이스별 level(review·info) 묶음 수와 처리 전 묶음들의 가장 늦은 판정 이벤트 시각. 정렬 lastSeenAt 내림차순, 같으면 interfaceId 코드 포인트 순.
+ */
+export async function readProtocolReviewSummary(db: Queryable, settings: NotificationSettings, windowEvents = NOTIFICATION_WINDOW_EVENTS) {
+  const { rows: [row] } = await db.query(`WITH ${windowCteSql('$1', '$2')}, ${protocolCte(true)}
+    SELECT ${ISO('clock_timestamp()')} AS observed_at,(SELECT lo::text FROM top) AS lo,
+      (SELECT coalesce(jsonb_agg(jsonb_build_object('interfaceId',g.interface_id,'level',g.review->'level','compositionKey',g.review->'compositionKey',
+        'stages',g.review->'stages','processCount',g.review->'processCount','lastSeenAt',${ISO('g.last_at')})),'[]'::jsonb) FROM pgroup g WHERE g.review_version=2) AS groups`,
+  [windowEvents, settings.windowDays]);
+  const entries = await currentProtocolEntries(db);
+  const byInterface = new Map<string, { interfaceId: string; review: number; info: number; lastSeenAt: string }>();
+  for (const group of row.groups as { interfaceId: string; level: string; compositionKey: unknown; stages: unknown; processCount: unknown; lastSeenAt: string }[]) {
+    if (protocolResolution({ interfaceId: group.interfaceId, compositionKey: stringOrNull(group.compositionKey), stages: group.stages,
+      processCount: group.processCount }, entries) !== null) continue;
+    const item = byInterface.get(group.interfaceId) ?? { interfaceId: group.interfaceId, review: 0, info: 0, lastSeenAt: group.lastSeenAt };
+    if (group.level === 'info') item.info += 1; else item.review += 1;
+    // 시각은 고정 형식(UTC 마이크로초 6자리)이라 문자열 비교가 시각 비교와 같다.
+    if (group.lastSeenAt > item.lastSeenAt) item.lastSeenAt = group.lastSeenAt;
+    byInterface.set(group.interfaceId, item);
+  }
+  const items = [...byInterface.values()].sort((left, right) => (left.lastSeenAt === right.lastSeenAt
+    ? compareCodePoints(left.interfaceId, right.interfaceId) : left.lastSeenAt < right.lastSeenAt ? 1 : -1));
+  const lo = BigInt(row.lo as string);
+  const fromSeq = lo > 0n ? lo + 1n : 1n;
+  return {
+    observedAt: row.observed_at as string,
+    ruleSetRevision: entries.revision,
+    window: { events: windowEvents, days: settings.windowDays, fromSeq: String(fromSeq), truncated: fromSeq > 1n },
+    totals: { interfaces: items.length, review: items.reduce((sum, item) => sum + item.review, 0), info: items.reduce((sum, item) => sum + item.info, 0) },
+    items,
+  };
 }

@@ -81,8 +81,8 @@ const rejects = async (promise, code, status) => {
 };
 
 test('approval opens with hash v3+ saves and stays off on a v2 build (rule-set.md v3.7)', () => {
-  assert.equal(CONTENT_HASH_VERSION, 4, 'API v4: deploy only after Detector v4');
-  assert.deepEqual(approvalState(), { available: true, reason: null, contentHashVersion: 4 });
+  assert.equal(CONTENT_HASH_VERSION, 5, 'API v5: deploy only after DB 040 and Detector·Trainer v5');
+  assert.deepEqual(approvalState(), { available: true, reason: null, contentHashVersion: 5 });
   assert.deepEqual(approvalState(2), { available: false, reason: 'rule_set_hash_v3_pending', contentHashVersion: 2 });
   assert.deepEqual(approvalState(3), { available: true, reason: null, contentHashVersion: 3 });
 });
@@ -207,7 +207,8 @@ test('request parsing', () => {
     { snapshotId: id, excludeProcessIds: ['X_STUB'], handoffMismatchSuffixPatterns: [] });
   for (const body of [null, {}, { snapshotId: 'x' }, { snapshotId: id, extra: 1 }, { snapshotId: id, excludeProcessIds: ['a', 'a'] },
     { snapshotId: id, excludeProcessIds: [''] }, { snapshotId: id, handoffMismatchSuffixPatterns: Array(11).fill(0).map((_, i) => `-${i}`) },
-    { snapshotId: id, handoffMismatchSuffixPatterns: ['x'.repeat(101)] }]) {
+    { snapshotId: id, handoffMismatchSuffixPatterns: ['x'.repeat(101)] },
+    { snapshotId: id, protocolOptions: { auxiliarySuffixes: ['_STUB'] } }]) { // protocolOptions는 서버가 채우는 값이라 본문 키가 아니다(12/14)
     assert.throws(() => parseCandidateJobRequest(body), { code: 'invalid_candidate_job_request' }, JSON.stringify(body)?.slice(0, 60));
   }
 });
@@ -247,13 +248,14 @@ test('503 mapping is limited to the DB-not-ready causes', () => {
 });
 
 /** 작업 요청용 가짜 연결: SQL 문자열로 분기, 모든 질의를 기록. */
-const fakePool = ({ existing = null, snapshot = { sourceId: SOURCE }, insertError = null } = {}) => {
+const fakePool = ({ existing = null, snapshot = { sourceId: SOURCE }, insertError = null, protocolOptions = null } = {}) => {
   const calls = [];
   const client = {
     query: async (sql, params = []) => {
       calls.push({ sql, params });
       if (sql.includes('FROM run_jobs') && sql.includes('idempotency_key')) return { rows: existing ? [existing] : [] };
       if (sql.includes('FROM data_snapshots')) return { rows: snapshot ? [snapshot] : [] };
+      if (sql.includes('FROM ops_rule_set_revisions')) return { rows: [{ protocolOptions }] };
       if (sql.includes('INSERT INTO run_jobs')) {
         if (insertError) throw insertError;
         const input = JSON.parse(params[6]);
@@ -273,10 +275,18 @@ test('enqueue: idempotency lookup comes before the snapshot check', async () => 
   assert.equal(created.created, true);
   const insert = first.calls.find((call) => call.sql.includes('INSERT INTO run_jobs'));
   const hash = insert.params[4];
-  assert.deepEqual(JSON.parse(insert.params[6]), { kind: 'recommend_relations', snapshotId: SNAP, sourceId: SOURCE, excludeProcessIds: ['X'] });
+  // protocolOptions(12/14): 현재 룰 세트 값, 행에 없으면(v1~v4) 기본값을 정렬한 값. 서버가 넣는 값이라 request_hash 밖.
+  assert.deepEqual(JSON.parse(insert.params[6]), { kind: 'recommend_relations', snapshotId: SNAP, sourceId: SOURCE, excludeProcessIds: ['X'],
+    protocolOptions: { auxiliarySuffixes: ['_DEV', '_GW', '_STUB'] } });
   const order = first.calls.map((call) => call.sql.includes('idempotency_key = $2') ? 'lookup' : call.sql.includes('data_snapshots') ? 'snapshot'
-    : call.sql.includes('INSERT INTO run_jobs') ? 'insert' : call.sql.includes('training_jobs') ? 'queue' : call.sql.trim());
-  assert.deepEqual(order, ['BEGIN', 'lookup', 'snapshot', 'insert', 'queue', 'COMMIT']);
+    : call.sql.includes('ops_rule_set_revisions') ? 'rules' : call.sql.includes('INSERT INTO run_jobs') ? 'insert' : call.sql.includes('training_jobs') ? 'queue'
+      : call.sql.trim());
+  assert.deepEqual(order, ['BEGIN', 'lookup', 'snapshot', 'rules', 'insert', 'queue', 'COMMIT']);
+  const custom = fakePool({ protocolOptions: { auxiliarySuffixes: ['_X'] } });
+  await enqueueCandidateJob(custom, { snapshotId: SNAP, excludeProcessIds: ['X'] }, 'admin-1', 'key-2');
+  const customInsert = custom.calls.find((call) => call.sql.includes('INSERT INTO run_jobs'));
+  assert.deepEqual(JSON.parse(customInsert.params[6]).protocolOptions, { auxiliarySuffixes: ['_X'] }, 'current rule set value as it is');
+  assert.equal(customInsert.params[4], hash, 'request_hash does not change with protocolOptions');
 
   // 재요청: 스냅샷이 더 이상 ready가 아니어도 같은 작업 200, 스냅샷·삽입·큐 질의 없음.
   const job1 = { id: created.job.id, status: 'queued', kind: 'recommend_relations', inputSpec: created.job.inputSpec, request_hash: hash };
@@ -322,9 +332,10 @@ test('AI recommendation targets: empty or absent scope values are not eligible (
 });
 
 test('summary: counts only what the current rule set does not have yet, without reading the whole result', async () => {
-  const drafts = JSON.parse(await readFile(new URL('./fixtures/protocol-path-drafts.json', import.meta.url), 'utf8'));
+  const drafts = JSON.parse(await readFile(new URL('./fixtures/protocol-stage-drafts.json', import.meta.url), 'utf8'));
+  const oldDrafts = JSON.parse(await readFile(new URL('./fixtures/protocol-path-drafts.json', import.meta.url), 'utf8'));
   const parts = (value) => ({ ...job(JOB), resultType: 'object', contractVersion: value.relationContractVersion, candidates: value.candidates,
-    thresholdCandidates: value.thresholdCandidates, hasProtocolDrafts: 'protocolPathDrafts' in value, protocolPathDrafts: value.protocolPathDrafts ?? null });
+    thresholdCandidates: value.thresholdCandidates, hasProtocolDrafts: 'protocolStageDrafts' in value, protocolStageDrafts: value.protocolStageDrafts ?? null });
   const soft = (field, scope) => ({ id: `soft:${field}-0000000${scope?.processId ?? 'g'}`, name: 'r', field, operator: 'gt', threshold: 1, unit: 'ms', severity: 'warning', enabled: false,
     createdAtRevision: 1, updatedAtRevision: 1, scope });
   const fake = ({ succeeded, snapshot = {} }) => {
@@ -340,25 +351,34 @@ test('summary: counts only what the current rule set does not have yet, without 
     } };
   };
   // 아무 규칙도 없으면 목록 totals와 같다(처리 시간 candidate 2 · 승인 가능 관계 2 · draft 초안 2).
-  const fresh = await readCandidateSummary(fake({ succeeded: parts({ ...result(), protocolPathDrafts: drafts }) }));
+  const fresh = await readCandidateSummary(fake({ succeeded: parts({ ...result(), protocolStageDrafts: drafts }) }));
   assert.deepEqual([fresh.latestJob.status, fresh.job.id, fresh.ruleSetRevision, fresh.counts], ['queued', JOB, 12, { anomaly: 2, relation: 2, protocol: 2 }]);
   // 이미 있는 조건은 뺀다: t0과 같은 field+scope(표시용 interfaceId·임계값·꺼짐 무관), r0(required_step IF-A)와 같은 조건, 등록된(꺼진) 프로토콜 항목.
   const r0 = relationRuleDraft(relationItem(JOB, 0, result().candidates[0]), null);
-  const db = fake({ succeeded: parts({ ...result(), protocolPathDrafts: drafts }), snapshot: {
+  const proto = (id, interfaceId, format) => ({ id, interfaceId, ...format, severity: 'warning', enabled: false, source: null, createdAtRevision: 1, updatedAtRevision: 1 });
+  const db = fake({ succeeded: parts({ ...result(), protocolStageDrafts: drafts }), snapshot: {
     softRules: [soft('elapsed_ms', { processId: 'P1', adapterType: 'HTTP', interfaceId: 'IF-Z' }), soft('elapsed_ms', { processId: 'P9' }), soft('retry_count', { processId: 'P9', adapterType: 'HTTP' })],
     relationRules: [{ ...r0, id: 'hard:rel-00000001', severity: 'warning', source: null, createdAtRevision: 1, updatedAtRevision: 1 }],
-    protocolRules: [{ id: 'hard:proto-00000001', interfaceId: 'IF_SYN_PAY', paths: [], severity: 'warning', enabled: false, source: null, createdAtRevision: 1, updatedAtRevision: 1 }],
+    protocolRules: [proto('hard:proto-00000001', 'IF_SYN_PAY', { paths: [{ channels: ['CH'], source: null }] })],
   } });
   const body = await readCandidateSummary(db);
   assert.deepEqual(body.counts, { anomaly: 1, relation: 1, protocol: 1 }, 't9(P9, HTTP) stays new: the P9 rule has no adapter; retry_count is another field');
+  // 새 형식 항목(확정 전용 포함)도 등록으로 본다. 근거 부족(IF_SYN_NOTICE)은 등록 여부와 무관하게 세지 않는다.
+  const both = fake({ succeeded: parts({ ...result(), protocolStageDrafts: drafts }), snapshot: { protocolRules: [
+    proto('hard:proto-00000001', 'IF_SYN_PAY', { paths: [{ channels: ['CH'], source: null }] }),
+    proto('hard:proto-00000002', 'IF_SYN_ORDER', { stages: [], compositions: [], confirmedAnomalies: ['K'] })] } });
+  assert.equal((await readCandidateSummary(both)).counts.protocol, 0);
   const resultRead = db.calls.find((sql) => sql.includes("status = 'succeeded'"));
   assert.ok(!/result_summary AS result/.test(resultRead) && /result_summary->'candidates'/.test(resultRead), 'only candidate arrays and drafts are read, not the graph');
   // 결과 없음 0, 초안 키 없는 옛 결과는 프로토콜 0, 모양·버전 오류는 목록과 같은 503.
   assert.deepEqual((await readCandidateSummary(fake({ succeeded: null }))).counts, { anomaly: 0, relation: 0, protocol: 0 });
   assert.equal((await readCandidateSummary(fake({ succeeded: parts(result()) }))).counts.protocol, 0);
+  // 옛 결과(protocolPathDrafts만): 옛 키는 읽지 않는다 → 0(모양을 보지도 않음).
+  assert.equal((await readCandidateSummary(fake({ succeeded: parts({ ...result(), protocolPathDrafts: oldDrafts }) }))).counts.protocol, 0);
   await rejects(readCandidateSummary(fake({ succeeded: { ...parts(result()), contractVersion: 'other' } })), 'rule_candidate_contract_unsupported', 503);
   await rejects(readCandidateSummary(fake({ succeeded: { ...parts(result()), resultType: 'array' } })), 'rule_candidate_result_invalid', 503);
   await rejects(readCandidateSummary(fake({ succeeded: { ...parts(result()), thresholdCandidates: null } })), 'rule_candidate_result_invalid', 503);
   await rejects(readCandidateSummary(fake({ succeeded: parts({ ...result(), thresholdCandidates: [threshold('P1', ['IF-A'], { threshold: '1e3' })] }) })), 'rule_candidate_result_invalid', 503);
-  await rejects(readCandidateSummary(fake({ succeeded: parts({ ...result(), protocolPathDrafts: { ...drafts, version: 2 } }) })), 'protocol_drafts_version_unsupported', 503);
+  await rejects(readCandidateSummary(fake({ succeeded: parts({ ...result(), protocolStageDrafts: { ...drafts, version: 2 } }) })), 'protocol_drafts_version_unsupported', 503);
+  await rejects(readCandidateSummary(fake({ succeeded: parts({ ...result(), protocolStageDrafts: { ...drafts, interfaces: null } }) })), 'protocol_drafts_invalid', 503);
 });

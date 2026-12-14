@@ -7,13 +7,15 @@ import { SOFT_RULE, softRuleField, type SoftRuleOperator } from './methodCatalog
  * DB를 읽지 않는다. 호출자가 현재 상태·되돌릴 스냅샷·활성 모델 수를 넘긴다.
  * v3(rule-set.md v3.1~v3.8): 관계 규칙(`relationRules`)·프로토콜 규칙(`protocolRules`)·소프트룰 `scope`·내장 하드룰 6개.
  * v4(rule-set.md v4): 창 변화 규칙(`trendRules`, robust z) — 이상 징후 규칙의 창 규칙 종류. 시계열 판정 작업만 쓴다.
+ * v5(rule-set.md v5): 프로토콜 새 형식 항목(단계 구성 `stages`·`compositions`·`confirmedAnomalies`)과 최상위 `protocolOptions`(보조 단계 끝말).
+ *   이전 형식 항목(`paths`)은 v3 그대로 계속 받는다.
  */
 export const RULE_SET_CONTRACT = 'rule-set-v1';
 /**
- * 새 저장의 hash 버전(rule-set.md v4: API v4 배포 뒤 모든 저장은 4). 1~3은 기존 행 대조용으로만 남는다.
- * 배포 시점 상수이고 실행 중 전환 스위치는 없다. Detector v3 배포 확인 뒤에만 이 값의 API를 연다.
+ * 새 저장의 hash 버전(rule-set.md v5.5: API v5 배포 뒤 모든 저장은 5). 1~4는 기존 행 대조용으로만 남는다.
+ * 배포 시점 상수이고 실행 중 전환 스위치는 없다. DB 040(CHECK 1~5)·Detector·Trainer v5 배포 확인 뒤에만 이 값의 API를 연다.
  */
-export const CONTENT_HASH_VERSION = 4;
+export const CONTENT_HASH_VERSION = 5;
 export const THRESHOLD_MAX_LENGTH = 40;
 export const SIGNIFICANT_DIGITS_MAX = 15;
 const NOTE_MAX = 500;
@@ -27,6 +29,15 @@ export const PROTOCOL_PATHS_MAX = 64;
 export const PROTOCOL_PATH_STEPS_MAX = 64;
 /** 원천 값 문자열 길이(코드 포인트). ruleCandidates.ts INTERFACE_MAX와 같다. */
 export const SOURCE_VALUE_MAX = 512;
+/** rule-set.md v5.2 새 형식 항목 상한: 단계·조합·확정 이상 각 64개, 확정 이상 키 16384 코드 포인트. */
+export const PROTOCOL_STAGES_MAX = 64;
+export const PROTOCOL_COMPOSITIONS_MAX = 64;
+export const PROTOCOL_CONFIRMED_MAX = 64;
+export const PROTOCOL_CONFIRMED_LENGTH_MAX = 16384;
+/** rule-set.md v5.2 `protocolOptions.auxiliarySuffixes`: 16개 이하, 각 1~32 코드 포인트. 기본값은 이 순서로 적고 저장·hash는 코드 포인트 순. */
+export const AUXILIARY_SUFFIXES_MAX = 16;
+export const AUXILIARY_SUFFIX_LENGTH_MAX = 32;
+export const DEFAULT_AUXILIARY_SUFFIXES: readonly string[] = ['_STUB', '_DEV', '_GW'];
 /** rule-set.md v4 창 변화 규칙: 종류 1개, 상한 4개, 판정선 0 < t ≤ 10(z 자름 값), id `soft:trend_robust_z-<hex 8>`. */
 export const TREND_RULE_KIND = 'robust_z' as const;
 export const TREND_RULE_MAX = 4;
@@ -72,10 +83,20 @@ export type RelationRule = {
   severity: Severity; enabled: boolean; source: unknown; createdAtRevision: number; updatedAtRevision: number;
 };
 export type ProtocolPath = { channels: string[]; source: unknown };
-export type ProtocolRule = {
-  id: string; interfaceId: string; paths: ProtocolPath[]; severity: Severity; enabled: boolean; source: unknown;
-  createdAtRevision: number; updatedAtRevision: number;
+/** 새 형식 단계 정의(rule-set.md v5.2). `dependsOn` null = 시작 단계. */
+export type ProtocolStage = { processId: string; dependsOn: string | null; adapterType: string; channelId: string };
+type ProtocolRuleBase = {
+  id: string; interfaceId: string; severity: Severity; enabled: boolean; source: unknown; createdAtRevision: number; updatedAtRevision: number;
 };
+/** 이전 형식(채널 경로, v3.2). */
+export type ProtocolPathRule = ProtocolRuleBase & { paths: ProtocolPath[] };
+/** 새 형식(단계 구성, v5.2). 확정 전용 항목은 `stages: []`·`compositions: []`·`confirmedAnomalies` 1개 이상. */
+export type ProtocolStageRule = ProtocolRuleBase & { stages: ProtocolStage[]; compositions: string[][]; confirmedAnomalies: string[] };
+export type ProtocolRule = ProtocolPathRule | ProtocolStageRule;
+/** 항목 형식: `stages` 키가 있으면 새 형식(저장값은 API 검증을 거쳐 두 형식 중 정확히 하나다). */
+export const isStageRule = (rule: object): rule is ProtocolStageRule => Array.isArray((rule as { stages?: unknown }).stages);
+/** 최상위 보조 단계 설정(rule-set.md v5.2). */
+export type ProtocolOptions = { auxiliarySuffixes: string[] };
 /** 창 변화 규칙(rule-set.md v4). referenceId = 기준 학습 결과 행(ops_trend_rule_references.id). */
 export type TrendRule = {
   id: string; kind: typeof TREND_RULE_KIND; name: string; threshold: number; severity: Severity; enabled: boolean; referenceId: string;
@@ -88,9 +109,11 @@ export type TrendRuleRequest = {
 export type TrendReferenceRef = { id: string; sourceId: string; lookbackMinutes: number };
 export type RuleSetSnapshot = {
   hardRules: HardRuleState[]; softRules: SoftRule[]; relationRules: RelationRule[]; protocolRules: ProtocolRule[]; trendRules: TrendRule[];
+  protocolOptions: ProtocolOptions;
 };
 export type StoredSnapshot = {
   hardRules: StoredHardRule[]; softRules: SoftRule[]; relationRules: RelationRule[]; protocolRules: ProtocolRule[]; trendRules: TrendRule[];
+  protocolOptions: ProtocolOptions;
 };
 export type SoftRuleRequest = {
   id: string | null; clientRef: string | null; name: string; field: string; operator: string;
@@ -104,8 +127,13 @@ export type RelationRuleRequest = {
   severity: string; enabled: boolean; source?: unknown;
 };
 export type ProtocolPathRequest = { channels: unknown; source?: unknown };
+/**
+ * 프로토콜 항목 요청 — 이전 형식(`paths`) 또는 새 형식(`stages`·`compositions`·`confirmedAnomalies`). 없는 키는 undefined.
+ * 어느 형식인지·섞였는지·배열인지는 422 `protocol_rule_format_invalid`(rule-set.md v5.3 순서 3)에서 본다.
+ */
 export type ProtocolRuleRequest = {
-  id: string | null; clientRef: string | null; interfaceId: string; paths: ProtocolPathRequest[]; severity: string; enabled: boolean; source?: unknown;
+  id: string | null; clientRef: string | null; interfaceId: string; severity: string; enabled: boolean; source?: unknown;
+  paths?: ProtocolPathRequest[]; stages?: unknown; compositions?: unknown; confirmedAnomalies?: unknown;
 };
 export type RuleSetRequest = {
   expectedRevision: number; confirmHardRuleDisable: boolean; restoreFromRevision: number | null; note: string | null;
@@ -113,14 +141,18 @@ export type RuleSetRequest = {
   relationRules: RelationRuleRequest[]; protocolRules: ProtocolRuleRequest[];
   /** null(본문에 키 없음) = 지금 창 규칙 그대로(되돌리기면 그 스냅샷 값). v4 전 화면의 저장이 창 규칙을 지우지 않게 한다. */
   trendRules: TrendRuleRequest[] | null;
+  /** undefined(본문에 키 없음) = 지금 값 그대로(되돌리기면 그 스냅샷 값, rule-set.md v5.3). 모양 검사는 422 `protocol_options_invalid`. */
+  protocolOptions?: unknown;
 };
-export type RuleSetChange = { type: string; id: string | null; [key: string]: unknown };
+/** 변경 기록 한 줄. `protocol_options_updated`만 id가 없다(rule-set.md v5.3). */
+export type RuleSetChange = { type: string; id?: string | null; [key: string]: unknown };
 export type RuleSetSummary = {
   hardEnabled: number; hardDisabled: number; hardUpdated: number; softAdded: number; softUpdated: number;
   softRemoved: number; softEnabled: number; softDisabled: number;
   relationAdded: number; relationRemoved: number; relationUpdated: number; relationEnabled: number; relationDisabled: number;
   protocolAdded: number; protocolRemoved: number; protocolUpdated: number; protocolEnabled: number; protocolDisabled: number;
   trendRuleAdded: number; trendRuleRemoved: number; trendRuleUpdated: number; trendRuleEnabled: number; trendRuleDisabled: number;
+  protocolOptionsUpdated: number;
 };
 export type RuleSetWarning = { code: keyof typeof WARNING_MESSAGES; ruleId: string | null; message: string; clientRef?: string };
 
@@ -243,13 +275,51 @@ const sortedChannelLists = (paths: unknown[]) => {
     ? [...(lists as string[][])].sort(byPathKey) : lists;
 };
 
+const texts = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === 'string');
+/** 코드 포인트 순으로 정렬한 사본(문자열 배열일 때만 — 검증 전 요청 값은 그대로 둔다). */
+const sortedTexts = (values: unknown): unknown => (texts(values) ? [...values].sort(compareCodePoints) : values);
+/** 단계 정의 정규형: 정확히 네 키(rule-set.md v5.4). */
+const stageOf = (stage: unknown): unknown => (plainObject(stage)
+  ? { processId: stage.processId, dependsOn: stage.dependsOn, adapterType: stage.adapterType, channelId: stage.channelId } : stage);
+/** 단계는 processId 코드 포인트 순(rule-set.md v5.2 저장 순서·v5.4). */
+const sortedStages = (stages: unknown): unknown => (Array.isArray(stages) && stages.every((stage) => plainObject(stage) && typeof stage.processId === 'string')
+  ? stages.map(stageOf).sort((left, right) => compareCodePoints((left as ProtocolStage).processId, (right as ProtocolStage).processId)) : stages);
+/**
+ * 조합: 각 조합의 원소를 코드 포인트 순으로 정렬한 뒤, 조합끼리 조합 정렬 키(정렬한 원소를 pathKey와 같은 방식으로 이스케이프해 `:`로 이음)의
+ * 코드 포인트 순(rule-set.md v5.4 — 원소별 배열 비교가 아니다).
+ */
+const sortedCompositions = (compositions: unknown): unknown => (Array.isArray(compositions) && compositions.every(texts)
+  ? compositions.map((composition) => [...composition].sort(compareCodePoints)).sort((left, right) => compareCodePoints(pathKey(left), pathKey(right)))
+  : compositions);
+/** 조합 집합 비교 키(정렬한 원소의 조합 정렬 키). */
+const compositionKeyOf = (composition: readonly string[]) => pathKey([...composition].sort(compareCodePoints));
+/** 기본 보조 끝말을 정렬한 값(rule-set.md v5.2 — v1~v4 행·키 없는 스냅샷의 해석). */
+export const defaultProtocolOptions = (): ProtocolOptions => ({ auxiliarySuffixes: [...DEFAULT_AUXILIARY_SUFFIXES].sort(compareCodePoints) });
+/** 저장된 스냅샷의 `protocolOptions` 해석: 키가 없으면 기본값, 있으면 끝말을 코드 포인트 순으로(저장값은 이미 정렬돼 있다). */
+export const protocolOptionsOf = (value: unknown): ProtocolOptions => (plainObject(value) && texts(value.auxiliarySuffixes)
+  ? { auxiliarySuffixes: [...value.auxiliarySuffixes].sort(compareCodePoints) } : defaultProtocolOptions());
+/** 정규형 `{auxiliarySuffixes: 정렬}`. 문자열 배열이 아니면(검증 전 요청 값) 그대로 — 비교에서 다르게 나온다. */
+const canonicalProtocolOptions = (value: unknown): unknown => (plainObject(value)
+  ? { auxiliarySuffixes: sortedTexts(value.auxiliarySuffixes) } : value);
+
+type HashProtocolRule = {
+  id: string; interfaceId: string; severity: string; enabled: boolean;
+  paths?: unknown[]; stages?: unknown; compositions?: unknown; confirmedAnomalies?: unknown;
+};
 type HashSnapshot = {
   hardRules: { id: string; enabled: boolean; severity?: unknown }[];
   softRules: Pick<SoftRule, 'id' | 'field' | 'operator' | 'threshold' | 'severity' | 'enabled' | 'scope'>[];
   relationRules?: Pick<RelationRule, 'id' | 'kind' | 'scope' | 'from' | 'to' | 'match' | 'severity' | 'enabled'>[];
-  protocolRules?: { id: string; interfaceId: string; paths: unknown[]; severity: string; enabled: boolean }[];
+  protocolRules?: HashProtocolRule[];
   trendRules?: Pick<TrendRule, 'id' | 'kind' | 'threshold' | 'severity' | 'enabled' | 'referenceId'>[];
+  /** v5. 없으면 기본값(rule-set.md v5.4). */
+  protocolOptions?: unknown;
 };
+/** 프로토콜 항목 정규형(id 제외 비교에도 쓴다): 새 형식(`stages` 키 있음)은 v5.4, 이전 형식은 v3.3. source·clientRef·리비전 번호는 빠진다. */
+const protocolCondition = (rule: Omit<HashProtocolRule, 'id'>) => (rule.stages !== undefined
+  ? { interfaceId: rule.interfaceId, stages: sortedStages(rule.stages), compositions: sortedCompositions(rule.compositions),
+    confirmedAnomalies: sortedTexts(rule.confirmedAnomalies), severity: rule.severity, enabled: rule.enabled }
+  : { interfaceId: rule.interfaceId, paths: sortedChannelLists(rule.paths ?? []), severity: rule.severity, enabled: rule.enabled });
 const thresholdText = (rule: { field: string; threshold: number }) =>
   thresholdFixedDecimal(rule.threshold, softRuleField(rule.field)?.valueType ?? 'number') ?? decimalString(rule.threshold);
 
@@ -257,7 +327,8 @@ const thresholdText = (rule: { field: string; threshold: number }) =>
 export const trendThresholdText = (value: number) => thresholdFixedDecimal(value, 'number');
 /**
  * 정규 객체. v1은 이상 규칙 `{id, enabled}`, v2는 `severity`를 더하고, v3는 네 배열·`byCode` 배열·scope(rule-set.md v3.3),
- * v4는 v3 + `trendRules`(항상, 항목 `{id, kind, threshold(고정소수), severity, enabled, referenceId}`, rule-set.md v4).
+ * v4는 v3 + `trendRules`(항상, 항목 `{id, kind, threshold(고정소수), severity, enabled, referenceId}`, rule-set.md v4),
+ * v5는 v4 + `protocolOptions`(항상, 끝말 코드 포인트 순, 없으면 기본값)와 프로토콜 새 형식 항목(rule-set.md v5.4).
  */
 export function canonicalObject(snapshot: HashSnapshot, version = CONTENT_HASH_VERSION): unknown {
   const softRules = [...snapshot.softRules].sort(byId).map((rule) => ({
@@ -272,14 +343,15 @@ export function canonicalObject(snapshot: HashSnapshot, version = CONTENT_HASH_V
     relationRules: [...(snapshot.relationRules ?? [])].sort(byId).map((rule) => ({
       id: rule.id, ...relationCondition(rule), severity: rule.severity, enabled: rule.enabled,
     })),
-    protocolRules: [...(snapshot.protocolRules ?? [])].sort(byId).map((rule) => ({
-      id: rule.id, interfaceId: rule.interfaceId, paths: sortedChannelLists(rule.paths), severity: rule.severity, enabled: rule.enabled,
-    })),
+    protocolRules: [...(snapshot.protocolRules ?? [])].sort(byId).map((rule) => ({ id: rule.id, ...protocolCondition(rule) })),
     ...(version >= 4 ? {
       trendRules: [...(snapshot.trendRules ?? [])].sort(byId).map((rule) => ({
         id: rule.id, kind: rule.kind, threshold: trendThresholdText(rule.threshold) ?? decimalString(rule.threshold),
         severity: rule.severity, enabled: rule.enabled, referenceId: rule.referenceId,
       })),
+    } : {}),
+    ...(version >= 5 ? {
+      protocolOptions: snapshot.protocolOptions === undefined ? defaultProtocolOptions() : canonicalProtocolOptions(snapshot.protocolOptions),
     } : {}),
   };
 }
@@ -311,17 +383,27 @@ function parseRelationRule(value: unknown): RelationRuleRequest {
   if ((id !== null && typeof id !== 'string') || typeof kind !== 'string' || typeof severity !== 'string' || typeof enabled !== 'boolean') throw malformed();
   return { id, clientRef: refOf(id, clientRef), kind, scope, from, to, match, severity, enabled, ...(source === undefined ? {} : { source }) };
 }
+/**
+ * 키 집합은 두 형식의 합집합(rule-set.md v5.3 — 밖이면 400). `paths`가 있으면 v3.6 그대로 배열·경로 객체 키를 400으로 보고,
+ * 새 형식 키(`stages`·`compositions`·`confirmedAnomalies`)는 값 그대로 넘겨 422 단계에서 본다.
+ */
 function parseProtocolRule(value: unknown): ProtocolRuleRequest {
-  if (!plainObject(value) || !keysWithin(value, ['id', 'interfaceId', 'paths', 'severity', 'enabled'], ['clientRef', 'source'])) throw malformed();
-  const { id, clientRef, interfaceId, paths, severity, enabled, source } = value;
-  if ((id !== null && typeof id !== 'string') || typeof interfaceId !== 'string' || !Array.isArray(paths) ||
+  if (!plainObject(value) || !keysWithin(value, ['id', 'interfaceId', 'severity', 'enabled'],
+    ['clientRef', 'source', 'paths', 'stages', 'compositions', 'confirmedAnomalies'])) throw malformed();
+  const { id, clientRef, interfaceId, paths, stages, compositions, confirmedAnomalies, severity, enabled, source } = value;
+  if ((id !== null && typeof id !== 'string') || typeof interfaceId !== 'string' || (paths !== undefined && !Array.isArray(paths)) ||
       typeof severity !== 'string' || typeof enabled !== 'boolean') throw malformed();
   return {
     id, clientRef: refOf(id, clientRef), interfaceId, severity, enabled, ...(source === undefined ? {} : { source }),
-    paths: paths.map((path) => {
-      if (!plainObject(path) || !keysWithin(path, ['channels'], ['source'])) throw malformed();
-      return { channels: path.channels, ...(path.source === undefined ? {} : { source: path.source }) };
+    ...(paths === undefined ? {} : {
+      paths: (paths as unknown[]).map((path) => {
+        if (!plainObject(path) || !keysWithin(path, ['channels'], ['source'])) throw malformed();
+        return { channels: path.channels, ...(path.source === undefined ? {} : { source: path.source }) };
+      }),
     }),
+    ...(stages === undefined ? {} : { stages }),
+    ...(compositions === undefined ? {} : { compositions }),
+    ...(confirmedAnomalies === undefined ? {} : { confirmedAnomalies }),
   };
 }
 
@@ -335,13 +417,14 @@ function parseTrendRule(value: unknown): TrendRuleRequest {
 
 /**
  * 본문 키 집합·타입 검사(400). v3는 `relationRules`·`protocolRules` 필수(rule-set.md v3.6 — 없음 = 유지로 두지 않음).
- * v4 `trendRules`는 선택(없음 = 지금 창 규칙 유지, rule-set.md v4). 값의 의미 검사는 planRuleSetChange.
+ * v4 `trendRules`는 선택(없음 = 지금 창 규칙 유지, rule-set.md v4). v5 `protocolOptions`도 선택(없음 = 지금 값 유지, 모양은 422).
+ * 값의 의미 검사는 planRuleSetChange.
  */
 export function parseRuleSetRequest(body: unknown): RuleSetRequest {
   if (!plainObject(body) || !keysWithin(body, ['expectedRevision', 'hardRules', 'softRules', 'relationRules', 'protocolRules'],
-    ['confirmHardRuleDisable', 'restoreFromRevision', 'note', 'trendRules'])) throw malformed();
+    ['confirmHardRuleDisable', 'restoreFromRevision', 'note', 'trendRules', 'protocolOptions'])) throw malformed();
   const { expectedRevision, confirmHardRuleDisable = false, restoreFromRevision = null, note = null, hardRules, softRules, relationRules, protocolRules,
-    trendRules } = body;
+    trendRules, protocolOptions } = body;
   if (trendRules !== undefined && !Array.isArray(trendRules)) throw malformed();
   if (!revisionNumber(expectedRevision) || typeof confirmHardRuleDisable !== 'boolean' ||
       (restoreFromRevision !== null && !revisionNumber(restoreFromRevision)) ||
@@ -357,6 +440,7 @@ export function parseRuleSetRequest(body: unknown): RuleSetRequest {
     relationRules: relationRules.map(parseRelationRule),
     protocolRules: protocolRules.map(parseProtocolRule),
     trendRules: trendRules === undefined ? null : (trendRules as unknown[]).map(parseTrendRule),
+    ...(protocolOptions === undefined ? {} : { protocolOptions }),
   };
 }
 
@@ -402,7 +486,7 @@ export function projectHardRules(stored: StoredHardRule[]): HardRuleState[] {
 const filledByServer = (rule: HardRuleDefinition, stored: StoredHardRule | undefined) => !stored || stored.methodVersion !== rule.methodVersion;
 
 // ---------------------------------------------------------------------------------------------------------------
-// 되돌리기 비교 — v3 정규 객체(채운 뒤 기준) + 소프트룰 name. source·표시용 interfaceId는 비교 밖(rule-set.md v3.6 되돌리기)
+// 되돌리기 비교 — v5 정규 객체(채운 뒤 기준) + 소프트룰 name. source·표시용 interfaceId는 비교 밖(rule-set.md v3.6·v5.3 되돌리기)
 
 const softSame = (left: SoftRuleRequest, right: SoftRule) =>
   left.name === right.name && left.field === right.field && left.operator === right.operator &&
@@ -412,8 +496,8 @@ const relationKey = (rule: RelationRuleRequest | RelationRule) => canonicalJson(
 const trendSame = (left: TrendRuleRequest, right: TrendRule) =>
   left.name === right.name && left.kind === right.kind && left.threshold === right.threshold && left.severity === right.severity &&
   left.enabled === right.enabled && left.referenceId === right.referenceId;
-const protocolKey = (rule: ProtocolRuleRequest | ProtocolRule) =>
-  canonicalJson({ interfaceId: rule.interfaceId, paths: sortedChannelLists(rule.paths), severity: rule.severity, enabled: rule.enabled });
+/** 두 형식 공통: 형식이 다르면 다른 키(이전 형식은 `paths`, 새 형식은 `stages`·`compositions`·`confirmedAnomalies`). */
+const protocolKey = (rule: ProtocolRuleRequest | ProtocolRule) => canonicalJson(protocolCondition(rule as HashProtocolRule));
 /** 요청 배열이 스냅샷 배열과 id 집합·내용이 같은가(id 중복·없는 id·null id면 다름). */
 function sameItems<R extends { id: string | null }, S extends { id: string }>(requested: R[], snapshot: S[], same: (left: R, right: S) => boolean) {
   const byKey = new Map(snapshot.map((item) => [item.id, item]));
@@ -441,7 +525,12 @@ function checkRestore(request: RuleSetRequest & { trendRules: TrendRuleRequest[]
     return sameSeverity(canonicalSeverityV3(validSeverity(rule, body.severity) ?? body.severity), canonicalSeverityV3(filled.severity));
   });
   const trendSameAsSnapshot = sameItems(request.trendRules, snapshot.trendRules, trendSame);
-  if (!softSameAsSnapshot || !relationSame || !protocolSame || !leftoverSame || !builtInSame || !trendSameAsSnapshot) throw rejected('restore_payload_mismatch');
+  // 본문 protocolOptions(넣었을 때만)는 스냅샷 값(기본값 채운 뒤)과 정규형이 같아야 한다(rule-set.md v5.3).
+  const optionsSame = request.protocolOptions === undefined ||
+    canonicalJson(canonicalProtocolOptions(request.protocolOptions)) === canonicalJson(canonicalProtocolOptions(snapshot.protocolOptions));
+  if (!softSameAsSnapshot || !relationSame || !protocolSame || !leftoverSame || !builtInSame || !trendSameAsSnapshot || !optionsSame) {
+    throw rejected('restore_payload_mismatch');
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -582,10 +671,38 @@ function checkRelationRules(request: RuleSetRequest, current: RuleSetSnapshot, r
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// 프로토콜 규칙 검사(rule-set.md v3.6 표, protocol-rules.md 4절)
+// 프로토콜 규칙 검사(rule-set.md v5.3 표 — v3.6 표의 프로토콜 행 자리, protocol-rules.md 4절·rule-set.md v5.2)
 
 const channelListValid = (channels: unknown): channels is string[] =>
   Array.isArray(channels) && channels.length > 0 && channels.length <= PROTOCOL_PATH_STEPS_MAX && channels.every(sourceValueValid);
+const STAGE_KEYS = ['processId', 'dependsOn', 'adapterType', 'channelId'];
+/**
+ * 앞 단계 값: null(시작) 또는 문자열 공통 규칙. 앞뒤 ASCII 공백·탭·CR·LF를 뺀 값이 정확히 `NONE`인 문자열은 거절한다 —
+ * 구성 만들기는 그 값을 시작 단계로 읽으므로(protocol-rules.md 12절 4) 저장 값으로는 null만 시작을 뜻한다.
+ */
+const dependsOnValid = (value: unknown) => value === null || (sourceValueValid(value) && value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '') !== 'NONE');
+const stageValid = (stage: unknown): stage is ProtocolStage => plainObject(stage) && exactKeys(stage, STAGE_KEYS) &&
+  sourceValueValid(stage.processId) && sourceValueValid(stage.adapterType) && sourceValueValid(stage.channelId) && dependsOnValid(stage.dependsOn);
+const confirmedValid = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && [...value].length <= PROTOCOL_CONFIRMED_LENGTH_MAX && storable(value);
+/** 보조 끝말 하나: 문자열 공통 규칙(없음 값 거절·storable)에 길이만 1~32 코드 포인트(rule-set.md v5.2). */
+const auxiliarySuffixValid = (value: unknown): value is string =>
+  typeof value === 'string' && !graphValueAbsent(value) && [...value].length <= AUXILIARY_SUFFIX_LENGTH_MAX && storable(value);
+export const protocolOptionsValid = (value: unknown): value is ProtocolOptions => {
+  if (!plainObject(value) || !exactKeys(value, ['auxiliarySuffixes'])) return false;
+  const list = value.auxiliarySuffixes;
+  return Array.isArray(list) && list.length <= AUXILIARY_SUFFIXES_MAX && list.every(auxiliarySuffixValid) && new Set(list).size === list.length;
+};
+/** 형식 검사(순서 3)를 통과한 새 형식 항목의 세 배열. */
+type StageParts = { stages: unknown[]; compositions: unknown[]; confirmedAnomalies: unknown[] };
+const stagePartsOf = (rule: ProtocolRuleRequest) => rule as ProtocolRuleRequest & StageParts;
+const formatValid = (rule: ProtocolRuleRequest) => {
+  const hasPaths = rule.paths !== undefined;
+  const hasStages = rule.stages !== undefined;
+  if (hasPaths === hasStages) return false;
+  if (hasPaths) return rule.compositions === undefined && rule.confirmedAnomalies === undefined;
+  return Array.isArray(rule.stages) && Array.isArray(rule.compositions) && Array.isArray(rule.confirmedAnomalies);
+};
 
 function checkProtocolRules(request: RuleSetRequest, current: RuleSetSnapshot, restore: StoredSnapshot | null) {
   const existing = new Map(current.protocolRules.map((rule) => [rule.id, rule]));
@@ -606,18 +723,56 @@ function checkProtocolRules(request: RuleSetRequest, current: RuleSetSnapshot, r
     if (interfaces.has(rule.interfaceId)) throw rejected(`protocol_rule_interface_duplicate:${reference(rule)}`);
     interfaces.add(rule.interfaceId);
   }
-  for (const rule of request.protocolRules) {
-    if (!rule.paths.every((path) => channelListValid(path.channels))) throw rejected(`protocol_path_invalid:${reference(rule)}`);
+  // 3: 형식(두 형식 중 정확히 하나, 섞임 없음, 새 형식 세 키는 배열). 4~14는 검사 종류마다 모든 항목을 돈다.
+  for (const rule of request.protocolRules) if (!formatValid(rule)) throw rejected(`protocol_rule_format_invalid:${reference(rule)}`);
+  const pathRules = request.protocolRules.filter((rule) => rule.paths !== undefined);
+  const stageRules = request.protocolRules.filter((rule) => rule.stages !== undefined).map(stagePartsOf);
+  for (const rule of pathRules) {
+    if (!rule.paths!.every((path) => channelListValid(path.channels))) throw rejected(`protocol_path_invalid:${reference(rule)}`);
   }
-  for (const rule of request.protocolRules) {
-    const keys = rule.paths.map((path) => JSON.stringify(path.channels));
+  for (const rule of pathRules) {
+    const keys = rule.paths!.map((path) => JSON.stringify(path.channels));
     if (new Set(keys).size !== keys.length) throw rejected(`protocol_path_duplicate:${reference(rule)}`);
   }
-  for (const rule of request.protocolRules) {
-    if (rule.paths.length === 0 || rule.paths.length > PROTOCOL_PATHS_MAX) throw rejected(`protocol_path_limit_exceeded:${reference(rule)}`);
+  for (const rule of pathRules) {
+    if (rule.paths!.length === 0 || rule.paths!.length > PROTOCOL_PATHS_MAX) throw rejected(`protocol_path_limit_exceeded:${reference(rule)}`);
+  }
+  for (const rule of stageRules) if (!rule.stages.every(stageValid)) throw rejected(`protocol_stage_invalid:${reference(rule)}`);
+  for (const rule of stageRules) {
+    const processIds = (rule.stages as ProtocolStage[]).map((stage) => stage.processId);
+    if (new Set(processIds).size !== processIds.length) throw rejected(`protocol_stage_duplicate:${reference(rule)}`);
+  }
+  for (const rule of stageRules) {
+    if (rule.stages.length > PROTOCOL_STAGES_MAX || (rule.stages.length === 0 && rule.confirmedAnomalies.length === 0)) {
+      throw rejected(`protocol_stage_limit_exceeded:${reference(rule)}`);
+    }
+  }
+  for (const rule of stageRules) {
+    const known = new Set((rule.stages as ProtocolStage[]).map((stage) => stage.processId));
+    // 원소 상한(64)은 따로 보지 않는다: 단계 ≤ 64(순서 9)이고 원소가 서로 다른 단계 processId여야 하므로 넘을 수 없다.
+    const valid = rule.compositions.every((composition) => Array.isArray(composition) && composition.length > 0 &&
+      composition.every((processId) => typeof processId === 'string' && known.has(processId)) && new Set(composition).size === composition.length);
+    if (!valid) throw rejected(`protocol_composition_invalid:${reference(rule)}`);
+  }
+  for (const rule of stageRules) {
+    const keys = (rule.compositions as string[][]).map(compositionKeyOf);
+    if (new Set(keys).size !== keys.length) throw rejected(`protocol_composition_duplicate:${reference(rule)}`);
+  }
+  for (const rule of stageRules) {
+    if (rule.compositions.length > PROTOCOL_COMPOSITIONS_MAX || (rule.stages.length > 0 && rule.compositions.length === 0)) {
+      throw rejected(`protocol_composition_limit_exceeded:${reference(rule)}`);
+    }
+  }
+  for (const rule of stageRules) {
+    const confirmed = rule.confirmedAnomalies;
+    if (!confirmed.every(confirmedValid) || new Set(confirmed).size !== confirmed.length) throw rejected(`protocol_confirmed_invalid:${reference(rule)}`);
+  }
+  for (const rule of stageRules) {
+    if (rule.confirmedAnomalies.length > PROTOCOL_CONFIRMED_MAX) throw rejected(`protocol_confirmed_limit_exceeded:${reference(rule)}`);
   }
   for (const rule of request.protocolRules) if (!isLevel(rule.severity)) throw rejected(`protocol_rule_severity_invalid:${reference(rule)}`);
   if (request.protocolRules.length > PROTOCOL_RULE_MAX) throw rejected('protocol_rule_limit_exceeded');
+  if (request.protocolOptions !== undefined && !protocolOptionsValid(request.protocolOptions)) throw rejected('protocol_options_invalid');
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -705,6 +860,7 @@ const emptySummary = (): RuleSetSummary => ({
   relationAdded: 0, relationRemoved: 0, relationUpdated: 0, relationEnabled: 0, relationDisabled: 0,
   protocolAdded: 0, protocolRemoved: 0, protocolUpdated: 0, protocolEnabled: 0, protocolDisabled: 0,
   trendRuleAdded: 0, trendRuleRemoved: 0, trendRuleUpdated: 0, trendRuleEnabled: 0, trendRuleDisabled: 0,
+  protocolOptionsUpdated: 0,
 });
 const camel = (type: string) => type.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()) as keyof RuleSetSummary;
 const DIFF_KEYS = ['name', 'operator', 'threshold', 'severity', 'enabled'] as const;
@@ -715,9 +871,10 @@ export type RuleSetPlan = {
   warnings: RuleSetWarning[];
 };
 type PlanInput = {
-  /** v1~v3 스냅샷은 `trendRules`가 없을 수 있다(없음 = 창 규칙 없음). */
-  request: RuleSetRequest; current: Omit<RuleSetSnapshot, 'trendRules'> & { trendRules?: TrendRule[] };
-  restore: (Omit<StoredSnapshot, 'trendRules'> & { trendRules?: TrendRule[] }) | null; activeModelCount: number; nextRevision: number;
+  /** v1~v3 스냅샷은 `trendRules`가 없을 수 있다(없음 = 창 규칙 없음). v1~v4는 `protocolOptions`가 없을 수 있다(없음 = 기본값). */
+  request: RuleSetRequest; current: Omit<RuleSetSnapshot, 'trendRules' | 'protocolOptions'> & { trendRules?: TrendRule[]; protocolOptions?: ProtocolOptions };
+  restore: (Omit<StoredSnapshot, 'trendRules' | 'protocolOptions'> & { trendRules?: TrendRule[]; protocolOptions?: ProtocolOptions }) | null;
+  activeModelCount: number; nextRevision: number;
   /** 요청이 가리키는 기준값 행(있는 것만). 호출자가 DB에서 읽는다. 생략 = 빈 표(창 규칙이 있으면 trend_rule_reference_unknown). */
   trendReferences?: Map<string, TrendReferenceRef>;
   /**
@@ -832,6 +989,76 @@ function plannedPaths(paths: ProtocolPathRequest[], before: ProtocolPath[]): Pro
     return { channels: [...channels], source: kept ? kept.source ?? null : path.source ?? null };
   }).sort((left, right) => byPathKey(left.channels, right.channels));
 }
+/** 새 형식 세 배열을 저장 순서로(rule-set.md v5.2: 단계 processId 순, 조합 원소·조합 정렬 키 순, 확정 이상 코드 포인트 순). */
+const plannedStageParts = (rule: ProtocolRuleRequest) => ({
+  stages: sortedStages(rule.stages) as ProtocolStage[],
+  compositions: sortedCompositions(rule.compositions) as string[][],
+  confirmedAnomalies: sortedTexts(rule.confirmedAnomalies) as string[],
+});
+type StagePartsOf = Pick<ProtocolStageRule, 'stages' | 'compositions' | 'confirmedAnomalies'>;
+const sameStage = (left: ProtocolStage, right: ProtocolStage) =>
+  left.dependsOn === right.dependsOn && left.adapterType === right.adapterType && left.channelId === right.channelId;
+/** 저장값(이미 정렬)도 한 번 더 정렬해 비교한다 — 변경 요약 배열은 저장 순서와 같은 정렬(rule-set.md v5.3). */
+const orderedParts = (rule: StagePartsOf): StagePartsOf => ({
+  stages: sortedStages(rule.stages) as ProtocolStage[], compositions: sortedCompositions(rule.compositions) as string[][],
+  confirmedAnomalies: sortedTexts(rule.confirmedAnomalies) as string[],
+});
+const EMPTY_STAGE_PARTS: StagePartsOf = { stages: [], compositions: [], confirmedAnomalies: [] };
+/** 새 형식 diff 일곱 배열(새 형식끼리, 또는 형식 변경 때 한쪽을 빈 값으로). */
+function stageDiff(beforeParts: StagePartsOf, afterParts: StagePartsOf) {
+  const before = orderedParts(beforeParts);
+  const after = orderedParts(afterParts);
+  const beforeStages = new Map(before.stages.map((stage) => [stage.processId, stage]));
+  const afterStages = new Map(after.stages.map((stage) => [stage.processId, stage]));
+  const beforeCompositions = new Set(before.compositions.map(compositionKeyOf));
+  const afterCompositions = new Set(after.compositions.map(compositionKeyOf));
+  const beforeConfirmed = new Set(before.confirmedAnomalies);
+  const afterConfirmed = new Set(after.confirmedAnomalies);
+  return {
+    stagesAdded: after.stages.filter((stage) => !beforeStages.has(stage.processId)).map((stage) => stage.processId),
+    stagesRemoved: before.stages.filter((stage) => !afterStages.has(stage.processId)).map((stage) => stage.processId),
+    stagesChanged: after.stages.filter((stage) => beforeStages.has(stage.processId) && !sameStage(beforeStages.get(stage.processId)!, stage))
+      .map((stage) => stage.processId),
+    compositionsAdded: after.compositions.filter((composition) => !beforeCompositions.has(compositionKeyOf(composition))),
+    compositionsRemoved: before.compositions.filter((composition) => !afterCompositions.has(compositionKeyOf(composition))),
+    confirmedAdded: after.confirmedAnomalies.filter((key) => !beforeConfirmed.has(key)),
+    confirmedRemoved: before.confirmedAnomalies.filter((key) => !afterConfirmed.has(key)),
+  };
+}
+const sortedPathChannels = (paths: ProtocolPath[]) => [...paths].sort((left, right) => byPathKey(left.channels, right.channels)).map((path) => path.channels);
+/** 이전 형식 diff(v3.6 그대로). */
+function pathDiff(before: ProtocolPath[], after: ProtocolPath[]) {
+  const beforeKeys = new Set(before.map((path) => JSON.stringify(path.channels)));
+  const afterKeys = new Set(after.map((path) => JSON.stringify(path.channels)));
+  return {
+    pathsAdded: sortedPathChannels(after).filter((channels) => !beforeKeys.has(JSON.stringify(channels))),
+    pathsRemoved: sortedPathChannels(before).filter((channels) => !afterKeys.has(JSON.stringify(channels))),
+  };
+}
+/**
+ * `protocol_updated` diff(rule-set.md v5.3): 이전 형식끼리 `{pathsAdded, pathsRemoved}`, 새 형식끼리 일곱 배열(비어도 항상),
+ * 형식이 바뀌면 `formatChanged: [이전, 이후]` + 두 형식의 키 전부(없어진 쪽은 모두 …Removed, 생긴 쪽은 모두 …Added).
+ */
+function protocolDiff(previous: ProtocolRule, next: ProtocolRule): { diff: Record<string, unknown>; changed: boolean } {
+  const severity = previous.severity !== next.severity ? { severity: [previous.severity, next.severity] } : {};
+  const nonEmpty = (parts: Record<string, unknown[]>) => Object.values(parts).some((list) => list.length > 0);
+  if (!isStageRule(previous) && !isStageRule(next)) {
+    const paths = pathDiff(previous.paths, next.paths);
+    return { diff: { ...paths, ...severity }, changed: nonEmpty(paths) || 'severity' in severity };
+  }
+  if (isStageRule(previous) && isStageRule(next)) {
+    const stages = stageDiff(previous, next);
+    return { diff: { ...stages, ...severity }, changed: nonEmpty(stages) || 'severity' in severity };
+  }
+  const formatChanged = isStageRule(next) ? ['paths', 'stages'] : ['stages', 'paths'];
+  const paths = pathDiff(isStageRule(previous) ? [] : previous.paths, isStageRule(next) ? [] : next.paths);
+  const stages = stageDiff(isStageRule(previous) ? previous : EMPTY_STAGE_PARTS, isStageRule(next) ? next : EMPTY_STAGE_PARTS);
+  return { diff: { formatChanged, ...paths, ...stages, ...severity }, changed: true };
+}
+/** `protocol_added` 표시 건수: 이전 형식 `paths`, 새 형식 `stages`·`compositions`·`confirmedAnomalies`(rule-set.md v5.3). */
+const addedCounts = (rule: ProtocolRule) => (isStageRule(rule)
+  ? { stages: rule.stages.length, compositions: rule.compositions.length, confirmedAnomalies: rule.confirmedAnomalies.length }
+  : { paths: rule.paths.length });
 
 function planProtocolRules(request: RuleSetRequest, current: RuleSetSnapshot, restore: StoredSnapshot | null, nextRevision: number, assignId: PlanInput['assignId']) {
   const existing = new Map(current.protocolRules.map((rule) => [rule.id, rule]));
@@ -839,41 +1066,43 @@ function planProtocolRules(request: RuleSetRequest, current: RuleSetSnapshot, re
   const taken = new Set([...existing.keys(), ...request.protocolRules.flatMap((rule) => (rule.id ? [rule.id] : []))]);
   const rules: ProtocolRule[] = [];
   const changes: { key: string; change: RuleSetChange }[] = [];
+  /** 형식별 저장 값. 경로 source는 같은 경로의 저장값을 유지한다(출처 항목이 새 형식이면 유지할 경로가 없다). */
+  const formatOf = (rule: ProtocolRuleRequest, before: ProtocolRule | undefined) => (rule.stages !== undefined
+    ? plannedStageParts(rule)
+    : { paths: plannedPaths(rule.paths!, before && !isStageRule(before) ? before.paths : []) });
   for (const rule of request.protocolRules) {
     const severity = rule.severity as Severity;
     const previous = rule.id ? existing.get(rule.id) : undefined;
     if (previous) {
-      const paths = plannedPaths(rule.paths, previous.paths);
-      const beforeKeys = new Set(previous.paths.map((path) => JSON.stringify(path.channels)));
-      const afterKeys = new Set(paths.map((path) => JSON.stringify(path.channels)));
-      const pathsAdded = paths.filter((path) => !beforeKeys.has(JSON.stringify(path.channels))).map((path) => path.channels);
-      const pathsRemoved = [...previous.paths].sort((left, right) => byPathKey(left.channels, right.channels))
-        .filter((path) => !afterKeys.has(JSON.stringify(path.channels))).map((path) => path.channels);
-      const updated = pathsAdded.length > 0 || pathsRemoved.length > 0 || previous.severity !== severity;
+      // 같은 id로 형식을 바꾸는 저장도 여기(rule-set.md v5.3 — id·createdAtRevision·항목 source 유지).
+      const next = { id: previous.id, interfaceId: previous.interfaceId, ...formatOf(rule, previous), severity, enabled: rule.enabled,
+        source: previous.source ?? null, createdAtRevision: previous.createdAtRevision, updatedAtRevision: previous.updatedAtRevision } as ProtocolRule;
+      const { diff, changed: updated } = protocolDiff(previous, next);
       const changed = updated || previous.enabled !== rule.enabled;
-      rules.push({ ...previous, paths, severity, enabled: rule.enabled, updatedAtRevision: changed ? nextRevision : previous.updatedAtRevision });
+      rules.push({ ...next, updatedAtRevision: changed ? nextRevision : previous.updatedAtRevision });
       if (previous.enabled !== rule.enabled) {
         changes.push({ key: previous.id, change: { type: rule.enabled ? 'protocol_enabled' : 'protocol_disabled', id: previous.id, interfaceId: previous.interfaceId } });
       }
       if (updated) {
-        changes.push({ key: `${previous.id}\u0001`, change: { type: 'protocol_updated', id: previous.id, interfaceId: previous.interfaceId,
-          diff: { pathsAdded, pathsRemoved, ...(previous.severity !== severity ? { severity: [previous.severity, severity] } : {}) } } });
+        changes.push({ key: `${previous.id}\u0001`, change: { type: 'protocol_updated', id: previous.id, interfaceId: previous.interfaceId, diff } });
       }
       continue;
     }
     if (rule.id) {
       const source = restorable.get(rule.id)!;
-      rules.push({ id: rule.id, interfaceId: rule.interfaceId, paths: plannedPaths(rule.paths, source.paths), severity, enabled: rule.enabled,
-        source: source.source ?? null, createdAtRevision: source.createdAtRevision, updatedAtRevision: nextRevision });
-      changes.push({ key: rule.id, change: { type: 'protocol_added', id: rule.id, interfaceId: rule.interfaceId, paths: rule.paths.length, restored: true } });
+      const restored = { id: rule.id, interfaceId: rule.interfaceId, ...formatOf(rule, source), severity, enabled: rule.enabled,
+        source: source.source ?? null, createdAtRevision: source.createdAtRevision, updatedAtRevision: nextRevision } as ProtocolRule;
+      rules.push(restored);
+      changes.push({ key: rule.id, change: { type: 'protocol_added', id: rule.id, interfaceId: rule.interfaceId, ...addedCounts(restored), restored: true } });
       continue;
     }
     const id = assignId('hard:proto-', taken);
     const key = id ?? `hard:proto-${rule.clientRef}`;
     taken.add(key);
-    rules.push({ id: key, interfaceId: rule.interfaceId, paths: plannedPaths(rule.paths, []), severity, enabled: rule.enabled, source: rule.source ?? null,
-      createdAtRevision: nextRevision, updatedAtRevision: nextRevision });
-    changes.push({ key, change: { type: 'protocol_added', id, clientRef: rule.clientRef, interfaceId: rule.interfaceId, paths: rule.paths.length } });
+    const added = { id: key, interfaceId: rule.interfaceId, ...formatOf(rule, undefined), severity, enabled: rule.enabled, source: rule.source ?? null,
+      createdAtRevision: nextRevision, updatedAtRevision: nextRevision } as ProtocolRule;
+    rules.push(added);
+    changes.push({ key, change: { type: 'protocol_added', id, clientRef: rule.clientRef, interfaceId: rule.interfaceId, ...addedCounts(added) } });
   }
   rules.sort(byId);
   changes.sort(byKey);
@@ -881,6 +1110,19 @@ function planProtocolRules(request: RuleSetRequest, current: RuleSetSnapshot, re
   const removed = current.protocolRules.filter((rule) => !kept.has(rule.id))
     .map((rule): RuleSetChange => ({ type: 'protocol_removed', id: rule.id, interfaceId: rule.interfaceId }));
   return { protocolRules: rules, changes: [...changes.map((item) => item.change), ...removed] };
+}
+
+/**
+ * 저장할 `protocolOptions`(rule-set.md v5.3): 본문 값(검증 뒤) > 되돌리기면 그 스냅샷 값 > 지금 값. 끝말은 코드 포인트 순으로 저장한다.
+ * 정렬한 목록이 지금 값과 다를 때만 `protocol_options_updated`.
+ */
+function planProtocolOptions(request: RuleSetRequest, current: RuleSetSnapshot, restore: StoredSnapshot | null) {
+  const chosen = request.protocolOptions !== undefined ? request.protocolOptions as ProtocolOptions : (restore ?? current).protocolOptions;
+  const protocolOptions = { auxiliarySuffixes: [...chosen.auxiliarySuffixes].sort(compareCodePoints) };
+  const from = [...current.protocolOptions.auxiliarySuffixes].sort(compareCodePoints);
+  const changes: RuleSetChange[] = canonicalJson(from) === canonicalJson(protocolOptions.auxiliarySuffixes) ? []
+    : [{ type: 'protocol_options_updated', diff: { auxiliarySuffixes: { from, to: protocolOptions.auxiliarySuffixes } } }];
+  return { protocolOptions, changes };
 }
 
 /**
@@ -913,9 +1155,10 @@ export const unscopedMethods = (snapshot: Pick<RuleSetSnapshot, 'hardRules' | 's
 
 /** rule-set.md 검증 순서(expectedRevision 다음부터, v3.6 표는 v2 표 다음)대로 검사하고 저장할 상태·변경 요약을 만든다. 첫 실패에서 RuleSetError. */
 export function planRuleSetChange({ request: body, current: given, restore: givenRestore, activeModelCount, nextRevision, assignId, trendReferences = new Map() }: PlanInput): RuleSetPlan {
-  // v1~v3 스냅샷(창 규칙 키 없음) = 창 규칙 없음(rule-set.md v4 하위 호환).
-  const current = { ...given, trendRules: given.trendRules ?? [] };
-  const restore = givenRestore ? { ...givenRestore, trendRules: givenRestore.trendRules ?? [] } : givenRestore;
+  // v1~v3 스냅샷(창 규칙 키 없음) = 창 규칙 없음(rule-set.md v4 하위 호환). v1~v4(protocolOptions 키 없음) = 기본값(v5.2).
+  const current: RuleSetSnapshot = { ...given, trendRules: given.trendRules ?? [], protocolOptions: given.protocolOptions ?? defaultProtocolOptions() };
+  const restore: StoredSnapshot | null = givenRestore
+    ? { ...givenRestore, trendRules: givenRestore.trendRules ?? [], protocolOptions: givenRestore.protocolOptions ?? defaultProtocolOptions() } : null;
   if (body.restoreFromRevision !== null && !restore) throw rejected('restore_revision_unknown');
   const request: PlannedRequest = { ...body, trendRules: trendRequestsOf(body, current, restore) };
   if (request.restoreFromRevision !== null) checkRestore(request, restore!);
@@ -942,12 +1185,15 @@ export function planRuleSetChange({ request: body, current: given, restore: give
   const soft = planSoftRules(request, current, restore, nextRevision, assignId);
   const relation = planRelationRules(request, current, restore, nextRevision, assignId);
   const protocol = planProtocolRules(request, current, restore, nextRevision, assignId);
+  const options = planProtocolOptions(request, current, restore);
   const trend = planTrendRules(request, current, restore, nextRevision, assignId);
   const snapshot: RuleSetSnapshot = {
     hardRules, softRules: soft.softRules, relationRules: relation.relationRules, protocolRules: protocol.protocolRules, trendRules: trend.trendRules,
+    protocolOptions: options.protocolOptions,
   };
   if (unscopedMethods(snapshot, activeModelCount) === 0) throw rejected('detection_methods_empty');
-  // 무변경: v3 정규 객체 + 소프트룰 이름. 현재 행이 v1·v2여도 같은 해석(빈 관계·프로토콜, scope null, 없는 내장 규칙 꺼짐)으로 비교한다.
+  // 무변경: v5 정규 객체 + 소프트룰·창 규칙 이름. 현재 행이 v1~v4여도 같은 해석(빈 관계·프로토콜·창 규칙, scope null, 없는 내장 규칙 꺼짐,
+  // protocolOptions 기본값)으로 비교한다(rule-set.md v5.3).
   const hash = contentHash(snapshot);
   const existing = new Map(current.softRules.map((rule) => [rule.id, rule]));
   const existingTrend = new Map(current.trendRules.map((rule) => [rule.id, rule]));
@@ -955,7 +1201,7 @@ export function planRuleSetChange({ request: body, current: given, restore: give
     trend.trendRules.every((rule) => existingTrend.get(rule.id)?.name === rule.name);
   if (hash === contentHash(current) && sameNames) throw new RuleSetError('rule_set_unchanged', 409);
   if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > SNAPSHOT_BYTES_MAX) throw rejected('rule_set_snapshot_too_large');
-  const changes = [...hardChanges, ...soft.changes, ...relation.changes, ...protocol.changes, ...trend.changes];
+  const changes = [...hardChanges, ...soft.changes, ...relation.changes, ...protocol.changes, ...options.changes, ...trend.changes];
   const summary = emptySummary();
   for (const change of changes) summary[camel(change.type)] += 1;
   return {

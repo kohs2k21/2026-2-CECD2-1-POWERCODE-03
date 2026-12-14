@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "experimental": true,
+  "split": "train",
+  "parameters": {
+    "auxiliarySuffixes": ["_DEV", "_GW", "_STUB"],
+    "minTransactions": 30,
+    "rarePercent": 1,
+    "maxStages": 64,
+    "maxProcessRows": 200,
+    "maxOutputStages": 256,
+    "maxVariants": 16,
+    "maxAuxiliaryProcessIds": 64,
+    "maxOutputCompositions": 64,
+    "reasonOrder": ["cross_split", "anomaly_label", "no_transaction_row", "transaction_row_ambiguous", "interface_absent", "graph_truncated",
+      "process_id_missing", "precedes_ambiguous", "depend_process_id_missing", "stage_ambiguous", "stage_value_absent", "stages_too_many",
+      "process_count_absent", "stages_incomplete", "process_count_mismatch"],
+    "note": "합성 고정값(계약 trainer-service.md 결과 모양을 손으로 적음)"
+  },
+  "interfaces": [
+    {
+      "interfaceId": "IF_SYN_NOTICE", "status": "insufficient_evidence", "transactions": 12, "completeTransactions": 10,
+      "excludedReasons": {"process_count_absent": 2},
+      "auxiliary": {"transactions": 0, "processIds": [], "omittedProcessIds": 0},
+      "stages": [{"processId": "IF_SYN_NOTICE_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "CH_A", "transactions": 10}],
+      "omittedStages": 0,
+      "compositions": [{"processIds": ["IF_SYN_NOTICE_PR001"], "transactions": 10, "ratio": 1.0, "rare": false}],
+      "distinctCompositions": 1,
+      "omittedCompositions": {"compositions": 0, "transactions": 0}
+    },
+    {
+      "interfaceId": "IF_SYN_ORDER", "status": "draft", "transactions": 220, "completeTransactions": 200,
+      "excludedReasons": {"process_count_absent": 5, "stages_incomplete": 15},
+      "auxiliary": {"transactions": 4, "processIds": ["IF_SYN_ORDER_STUB"], "omittedProcessIds": 0},
+      "stages": [
+        {"processId": "IF_SYN_ORDER_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "CH_A", "transactions": 200},
+        {"processId": "IF_SYN_ORDER_PR002", "dependsOn": "IF_SYN_ORDER_PR001", "adapterType": "DB.UPDATER", "channelId": "CH_B", "transactions": 200,
+         "variants": [{"dependsOn": "IF_SYN_ORDER_PR001", "adapterType": "DB.UPDATER", "channelId": "CH_B", "transactions": 140},
+                      {"dependsOn": "IF_SYN_ORDER_PR001", "adapterType": "DB.WRITER", "channelId": "CH_B", "transactions": 60}],
+         "omittedVariants": 0},
+        {"processId": "IF_SYN_ORDER_PR003", "dependsOn": "IF_SYN_ORDER_PR002", "adapterType": "FILE.WRITER", "channelId": "CH_C", "transactions": 1}
+      ],
+      "omittedStages": 0,
+      "compositions": [
+        {"processIds": ["IF_SYN_ORDER_PR001", "IF_SYN_ORDER_PR002"], "transactions": 199, "ratio": 0.995, "rare": false},
+        {"processIds": ["IF_SYN_ORDER_PR001", "IF_SYN_ORDER_PR002", "IF_SYN_ORDER_PR003"], "transactions": 1, "ratio": 0.005, "rare": true}
+      ],
+      "distinctCompositions": 2,
+      "omittedCompositions": {"compositions": 0, "transactions": 0}
+    },
+    {
+      "interfaceId": "IF_SYN_PAY", "status": "draft", "transactions": 40, "completeTransactions": 40,
+      "excludedReasons": {},
+      "auxiliary": {"transactions": 0, "processIds": [], "omittedProcessIds": 0},
+      "stages": [
+        {"processId": "IF_SYN_PAY:01", "dependsOn": null, "adapterType": "SERVICE.EXECUTOR", "channelId": "CH_C", "transactions": 40},
+        {"processId": "IF_SYN_PAY%02", "dependsOn": "IF_SYN_PAY:01", "adapterType": "DB.WRITER", "channelId": "BANK", "transactions": 40}
+      ],
+      "omittedStages": 0,
+      "compositions": [{"processIds": ["IF_SYN_PAY%02", "IF_SYN_PAY:01"], "transactions": 40, "ratio": 1.0, "rare": false}],
+      "distinctCompositions": 1,
+      "omittedCompositions": {"compositions": 0, "transactions": 0}
+    }
+  ],
+  "excludedReasons": {"no_transaction_row": 3, "process_count_absent": 7, "stages_incomplete": 15},
+  "transactionIdMissingRows": 0
+}

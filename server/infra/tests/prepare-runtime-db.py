@@ -15,6 +15,7 @@ later+=('036_trend_decision_time_index.sql',)  # 036(시계열 판정 시각 색
 later+=('037_push_alerts.sql',)  # 037(웹 푸시 알림)은 새 표만, 다른 줄과 겹치지 않게 따로 둔다
 later+=('038_decision_read_indexes.sql',)  # 038(판정 표 조회 색인)은 색인만, 다른 줄과 겹치지 않게 따로 둔다
 later+=('039_trend_rules.sql',)  # 039(창 변화 규칙)는 038 뒤, 다른 줄과 겹치지 않게 따로 둔다
+later+=('040_rule_set_hash_v5.sql',)  # 040(룰 세트 hash v5 허용)은 039 뒤, 다른 줄과 겹치지 않게 따로 둔다
 files=('001_postgres_queues.sql','002_core_erd.sql','003_erd_v03_enums.sql','004_erd_v03_contracts.sql',
        '003_rule_versions_immutable.sql','004_feature_pipeline.sql','005_research_runtime.sql',
        '006_service_transition.sql','007_api_collection_metrics.sql','008_demo_replay.sql','009_switchable_inputs.sql',

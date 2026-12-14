@@ -189,8 +189,8 @@ export async function detectV04_016({ Client, port, connection, check, failures,
         const seen = (await api.query(`SELECT rule_set_revision,rule_set_content_hash_version FROM ${VIEW}`)).rows[0];
         verdict(seen.rule_set_revision === '2' && seen.rule_set_content_hash_version === 2, 'view follows the newest revision and its hash version', JSON.stringify(seen));
       } finally { await api.query('ROLLBACK'); }
-      // This database runs every file, so the allowed set here is the final one (020: 1,2,3). The 016 set (1,2) is judged in erd119_upgrade right after 016.
-      await no('content_hash_version outside the final set rejected (4)', '23514', /ops_rule_set_revisions_content_hash_version_check/, () => saveRow(c, 2, '4'));
+      // This database runs every file, so the allowed set here is the final one (040: 1..5). The 016 set (1,2) is judged in erd119_upgrade right after 016.
+      await no('content_hash_version outside the final set rejected (6)', '23514', /ops_rule_set_revisions_content_hash_version_check/, () => saveRow(c, 2, '6'));
       await no('content_hash_version NULL rejected', '23502', /content_hash_version/, () => saveRow(c, 2, 'NULL'));
       for (const [label, sql] of [['UPDATE r0 version', `UPDATE ${RULE} SET content_hash_version=2 WHERE revision=0`], ['UPDATE r1 version', `UPDATE ${RULE} SET content_hash_version=1 WHERE revision=1`],
         ['DELETE r1', `DELETE FROM ${RULE} WHERE revision=1`], ['TRUNCATE', `TRUNCATE ${RULE}`]])

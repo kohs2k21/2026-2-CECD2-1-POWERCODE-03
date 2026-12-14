@@ -414,7 +414,7 @@ try {
   const ruleRevision = saved.body.revision;
   const stored = (await adminCall('/api/rule-set')).body;
   assert.deepEqual([stored.contentHashVersion, stored.trendRules.map((rule) => [rule.id, rule.threshold, rule.referenceId, rule.lookbackMinutes]), stored.counts.trendRuleEnabled],
-    [4, [[ruleId, 4.2, referenceId, 15]], 1]);
+    [5, [[ruleId, 4.2, referenceId, 15]], 1]);
   const ruleCode = `SOFT_${ruleId.slice('soft:'.length).toUpperCase().replace(/-/g, '_')}`;
   const ruleEvidence = { ...evidence(40), rule: { kind: 'robust_z', maxAbsZ: 6.5, threshold: 4.2, exceeded: [{ feature: 'arrivals_w', z: 6.5 }] } };
   const { rows: [ruleEpisode] } = await pool.query(`INSERT INTO run_trend_episodes(source_id,adapter_type,process_id,method_id,model_version_id,rule_set_revision,reference_id,severity,

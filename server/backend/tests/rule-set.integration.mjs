@@ -85,7 +85,10 @@ try {
   const hardOn = (off = [], severity = STATUS_DEFAULT) => HARD.map((id) => ({ id, enabled: !off.includes(id) && !LATER.includes(id), ...severityOf(id, severity) }));
   const asRequest = ({ id, name, field, operator, threshold, severity, enabled }) => ({ id, name, field, operator, threshold, severity, enabled });
   const asRelation = ({ id, kind, scope, from, to, match, severity, enabled }) => ({ id, kind, scope, from, to, match, severity, enabled });
-  const asProtocol = ({ id, interfaceId, paths, severity, enabled }) => ({ id, interfaceId, paths: paths.map(({ channels }) => ({ channels })), severity, enabled });
+  // 프로토콜 항목 본문: 이전 형식(paths) 또는 새 형식(stages·compositions·confirmedAnomalies, rule-set.md v5).
+  const asProtocol = ({ id, interfaceId, paths, stages, compositions, confirmedAnomalies, severity, enabled }) => (paths
+    ? { id, interfaceId, paths: paths.map(({ channels }) => ({ channels })), severity, enabled }
+    : { id, interfaceId, stages, compositions, confirmedAnomalies, severity, enabled });
   const newRule = (overrides = {}) => ({ id: null, clientRef: 'new-1', name: '처리 시간 5초 초과', field: 'elapsed_ms', operator: 'gt', threshold: 5000, severity: 'warning', enabled: true, ...overrides });
   // v3 본문은 relationRules·protocolRules가 필수다. 이 시험의 v2 흐름은 둘 다 빈 배열로 보낸다(빠진 본문 400은 3)에서 따로 확인).
   const v3 = (body) => (body && typeof body === 'object' && 'hardRules' in body ? { relationRules: [], protocolRules: [], ...body } : body);
@@ -183,8 +186,8 @@ try {
   assert.deepEqual([added.type, added.clientRef], ['soft_added', 'new-1']);
   const r1 = await read();
   assert.equal(r1.contentHash, first.body.contentHash);
-  assert.equal(r1.contentHashVersion, 4, 'new saves are v4');
-  assert.equal((await pool.query('SELECT content_hash_version AS v FROM ops_rule_set_revisions WHERE revision=$1', [B + 1])).rows[0].v, 4);
+  assert.equal(r1.contentHashVersion, 5, 'new saves are v5 (rule-set.md v5)');
+  assert.equal((await pool.query('SELECT content_hash_version AS v FROM ops_rule_set_revisions WHERE revision=$1', [B + 1])).rows[0].v, 5);
   assert.equal(r1.savedBy.displayName, environment.SEED_ADMIN_EMAIL, 'admin sees the account email');
   assert.notEqual((await read(user)).savedBy.displayName, environment.SEED_ADMIN_EMAIL, 'email is not exposed to a regular user');
   assert.deepEqual([r1.softRules[0].unit, r1.softRules[0].createdAtRevision, r1.softRules[0].updatedAtRevision], ['ms', B + 1, B + 1]);
@@ -226,7 +229,7 @@ try {
   // 7) 이력·커서·스냅샷.
   const history = (await call('/api/rule-set/history?limit=2', { token: user })).body;
   assert.deepEqual(history.items.map((item) => item.revision), [B + 4, B + 3]);
-  assert.equal(history.items[0].contentHashVersion, 4);
+  assert.equal(history.items[0].contentHashVersion, 5);
   assert.equal(history.pagination.hasMore, true);
   assert.deepEqual((await call(`/api/rule-set/history?limit=10&cursor=${history.pagination.nextCursor}`, { token: admin })).body.items.map((item) => item.revision).slice(0, 3), [B + 2, B + 1, B]);
   const item1 = (await call(`/api/rule-set/history/${B + 1}`, { token: admin })).body;
@@ -283,7 +286,7 @@ try {
   assert.deepEqual(severitySave.body.changes, [{ type: 'hard_updated', id: HARD[0], displayName: '상태가 S가 아님', diff: { severity: [STATUS_DEFAULT, editedStatus] } }]);
   assert.equal(severitySave.body.summary.hardUpdated, 1);
   const r12 = await read();
-  assert.deepEqual([r12.revision, r12.contentHashVersion, r12.hardRules[0].severity], [B + 12, 4, editedStatus]);
+  assert.deepEqual([r12.revision, r12.contentHashVersion, r12.hardRules[0].severity], [B + 12, 5, editedStatus]);
   assert.deepEqual((await put({ expectedRevision: B + 12, hardRules: hardOn([], editedStatus), softRules: [] })).body.code, 'rule_set_unchanged');
   for (const [body, code] of [
     [{ hardRules: HARD.map((id) => ({ id, enabled: !LATER.includes(id) })) }, 'hard_rule_severity_invalid:hard:process-status'],
@@ -325,13 +328,13 @@ try {
   const protoId = v3Save.changes.at(-1).id;
   assert.match(protoId, /^hard:proto-[0-9a-f]{8}$/);
   const withV3 = await read();
-  assert.deepEqual([withV3.contentHashVersion, withV3.counts.relationTotal, withV3.counts.protocolEnabled], [4, 2, 1]);
+  assert.deepEqual([withV3.contentHashVersion, withV3.counts.relationTotal, withV3.counts.protocolEnabled], [5, 2, 1]);
   assert.deepEqual(withV3.protocolRules[0].paths.map((path) => path.channels), [['A%3A'], ['A:'], ['CH_A', '채널B']], 'stored by pathKey code point order');
   assert.deepEqual(withV3.protocolRules[0].paths[2].source, { kind: 'draft', jobId: 'job-qa' });
   assert.deepEqual(withV3.relationRules.find((rule) => rule.kind === 'precedes').source.counts.applicable, 40);
   const v3Row = (await pool.query('SELECT content_hash AS hash,content_hash_version AS v,snapshot FROM ops_rule_set_revisions WHERE revision=$1', [withV3.revision])).rows[0];
-  assert.deepEqual([v3Row.v, v3Row.hash], [4, withV3.contentHash]);
-  assert.equal(contentHash(v3Row.snapshot, 4), v3Row.hash, 'the stored hash is the v4 hash of the stored snapshot (what Detector would recompute)');
+  assert.deepEqual([v3Row.v, v3Row.hash], [5, withV3.contentHash]);
+  assert.equal(contentHash(v3Row.snapshot, 5), v3Row.hash, 'the stored hash is the v5 hash of the stored snapshot (what Detector would recompute)');
   const previewV3 = await call('/api/rule-set/preview', { method: 'POST', token: admin, body: v3({ expectedRevision: withV3.revision, hardRules: withV3.hardRules.map(({ id, enabled, severity }) => ({ id, enabled, severity })),
     softRules: withV3.softRules.map(asRequest), relationRules: withV3.relationRules.map(asRelation), protocolRules: [{ ...asProtocol(withV3.protocolRules[0]), paths: [{ channels: ['CH_A', '채널B'] }, { channels: ['CH_A', 'CH_C'] }] }] }) });
   assert.deepEqual([previewV3.status, previewV3.body.valid, previewV3.body.changes], [200, true,
@@ -356,7 +359,7 @@ try {
   const cleared = await save({ relationRules: [], protocolRules: [], confirmHardRuleDisable: true, hardRules: withV3.hardRules.map(({ id, enabled, severity }) => ({ id, enabled: id === HARD[5] ? false : enabled, severity })) });
   assert.deepEqual(cleared.changes.map((change) => change.type), ['hard_disabled', 'relation_removed', 'relation_removed', 'protocol_removed']);
   const v3Source = (await call(`/api/rule-set/history/${withV3.revision}`, { token: admin })).body;
-  assert.deepEqual([v3Source.contentHashVersion, v3Source.snapshot.protocolRules[0].id], [4, protoId]);
+  assert.deepEqual([v3Source.contentHashVersion, v3Source.snapshot.protocolRules[0].id], [5, protoId]);
   const restoreV3 = await put({ expectedRevision: cleared.revision, restoreFromRevision: withV3.revision, hardRules: v3Source.snapshot.hardRules.map(({ id, enabled, severity }) => ({ id, enabled, severity })),
     softRules: v3Source.snapshot.softRules.map(asRequest), relationRules: v3Source.snapshot.relationRules.map(asRelation), protocolRules: v3Source.snapshot.protocolRules.map(asProtocol) });
   assert.equal(restoreV3.status, 200, JSON.stringify(restoreV3.body));
@@ -375,11 +378,93 @@ try {
   assert.deepEqual((await put(sameAsV2)).body.code, 'rule_set_unchanged', 'v2 row compared with the v3 interpretation');
   const promoted = await put({ ...sameAsV2, softRules: [{ ...asRequest(fromV2.softRules[0]), name: '이름만 바꿈' }] });
   assert.equal(promoted.status, 200, JSON.stringify(promoted.body));
-  assert.equal((await read()).contentHashVersion, 4, 'every save after API v4 is v4');
+  assert.equal((await read()).contentHashVersion, 5, 'every save after API v5 is v5');
   assert.notEqual(promoted.body.contentHash, contentHash(v2Row, 2), 'same content, different version: different hash');
   assert.equal((await call(`/api/rule-set/history/${fromV2.revision}`, { token: admin })).body.contentHashVersion, 2, 'the v2 row stays as stored');
   const afterV3 = await save({ hardRules: hardOn(), softRules: [], confirmHardRuleDisable: true });
   assert.equal(afterV3.revision, promoted.body.revision + 1);
+
+  // 8d) v5(12/14, rule-set.md v5): 단계 구성 새 형식 항목·protocolOptions. GET /api/rule-set은 protocolOptions를 늘 싣고, 이력 스냅샷은 저장된 그대로(v1~v4 행은 키 없음).
+  //     저장 정렬·변경 요약, 생략 = 유지, 무변경 409(순서만 다름), 422 표 일부, 형식 바꾸기(같은 id), 되돌리기(스냅샷 값), 저장 hash = 행 내용으로 다시 계산한 v5 hash.
+  const DEFAULT_OPTIONS = { auxiliarySuffixes: ['_DEV', '_GW', '_STUB'] };
+  const beforeV5 = await read();
+  assert.deepEqual(beforeV5.protocolOptions, DEFAULT_OPTIONS, 'GET carries the sorted default when the stored row has none or the default');
+  assert.deepEqual((await read(user)).protocolOptions, DEFAULT_OPTIONS, 'readers see protocolOptions too');
+  const v2History = (await call(`/api/rule-set/history/${fromV2.revision}`, { token: admin })).body;
+  assert.equal('protocolOptions' in v2History.snapshot, false, 'history snapshot of a v2 row stays as stored (no filled protocolOptions)');
+  const stageDef = (processId, dependsOn, adapterType, channelId) => ({ processId, dependsOn, adapterType, channelId });
+  const stageEntry = { id: null, clientRef: 'stage-1', interfaceId: 'IF_STAGE', severity: 'warning', enabled: true, source: { kind: 'draft', jobId: 'job-qa' },
+    stages: [stageDef('IF_STAGE_PR002', 'IF_STAGE_PR001', 'DB.WRITER', 'CH_B'), stageDef('IF_STAGE_PR001', null, 'DB.READER', 'CH_A')],
+    compositions: [['IF_STAGE_PR002', 'IF_STAGE_PR001']], confirmedAnomalies: ['K_B', 'K_A'] };
+  const pathEntry = { id: null, clientRef: 'path-1', interfaceId: 'IF_PATH', severity: 'info', enabled: true, paths: [{ channels: ['CH_B'] }, { channels: ['CH_A'] }] };
+  const v5Save = await save({ protocolRules: [stageEntry, pathEntry], protocolOptions: { auxiliarySuffixes: ['_STUB', '_TEST'] } });
+  const stageId = v5Save.changes.find((change) => change.clientRef === 'stage-1').id;
+  const pathId = v5Save.changes.find((change) => change.clientRef === 'path-1').id;
+  // 항목 변경은 id 순(발급 id가 무작위라 두 추가의 순서는 정하지 않는다), protocolOptions 변경은 프로토콜 변경 뒤.
+  assert.deepEqual([...v5Save.changes.slice(0, 2)].sort((a, b) => (a.clientRef < b.clientRef ? 1 : -1)).concat(v5Save.changes.slice(2)), [
+    { type: 'protocol_added', id: stageId, clientRef: 'stage-1', interfaceId: 'IF_STAGE', stages: 2, compositions: 1, confirmedAnomalies: 2 },
+    { type: 'protocol_added', id: pathId, clientRef: 'path-1', interfaceId: 'IF_PATH', paths: 2 },
+    { type: 'protocol_options_updated', diff: { auxiliarySuffixes: { from: DEFAULT_OPTIONS.auxiliarySuffixes, to: ['_STUB', '_TEST'] } } },
+  ]);
+  assert.deepEqual([v5Save.summary.protocolAdded, v5Save.summary.protocolOptionsUpdated], [2, 1]);
+  const withV5 = await read();
+  const stageStored = withV5.protocolRules.find((rule) => rule.id === stageId);
+  assert.deepEqual([withV5.contentHashVersion, withV5.protocolOptions, withV5.counts.protocolEnabled, withV5.counts.protocolTotal], [5, { auxiliarySuffixes: ['_STUB', '_TEST'] }, 2, 2]);
+  assert.deepEqual([stageStored.stages.map((stage) => stage.processId), stageStored.compositions, stageStored.confirmedAnomalies, stageStored.source, 'paths' in stageStored],
+    [['IF_STAGE_PR001', 'IF_STAGE_PR002'], [['IF_STAGE_PR001', 'IF_STAGE_PR002']], ['K_A', 'K_B'], { kind: 'draft', jobId: 'job-qa' }, false], 'stored in the v5.2 order');
+  const v5Row = (await pool.query('SELECT content_hash AS hash,content_hash_version AS v,snapshot FROM ops_rule_set_revisions WHERE revision=$1', [withV5.revision])).rows[0];
+  assert.deepEqual([v5Row.v, v5Row.hash, v5Row.snapshot.protocolOptions], [5, withV5.contentHash, { auxiliarySuffixes: ['_STUB', '_TEST'] }]);
+  assert.equal(contentHash(v5Row.snapshot, 5), v5Row.hash, 'the stored hash is the v5 hash of the stored snapshot (what Detector would recompute)');
+  const v5History = (await call(`/api/rule-set/history/${withV5.revision}`, { token: admin })).body;
+  assert.deepEqual([v5History.contentHashVersion, v5History.snapshot.protocolOptions], [5, { auxiliarySuffixes: ['_STUB', '_TEST'] }]);
+  // 생략 = 지금 값 유지. 새 형식끼리 차이는 7개 배열 + 위험도.
+  const v5Body = (protocolRules, extra = {}) => ({ expectedRevision: withV5.revision, hardRules: withV5.hardRules.map(({ id, enabled, severity }) => ({ id, enabled, severity })),
+    softRules: withV5.softRules.map(asRequest), relationRules: withV5.relationRules.map(asRelation), protocolRules, ...extra });
+  const others = withV5.protocolRules.filter((rule) => rule.id !== stageId).map(asProtocol);
+  const updatedStage = { ...asProtocol(stageStored), severity: 'critical', confirmedAnomalies: ['K_A'],
+    stages: [...stageStored.stages, stageDef('IF_STAGE_PR003', 'IF_STAGE_PR002', 'FILE.WRITER', 'CH_C')], compositions: [...stageStored.compositions, ['IF_STAGE_PR003', 'IF_STAGE_PR001', 'IF_STAGE_PR002']] };
+  const v5Preview = await call('/api/rule-set/preview', { method: 'POST', token: admin, body: v5Body([updatedStage, ...others]) });
+  assert.deepEqual([v5Preview.status, v5Preview.body.valid, v5Preview.body.changes], [200, true, [{ type: 'protocol_updated', id: stageId, interfaceId: 'IF_STAGE', diff: {
+    stagesAdded: ['IF_STAGE_PR003'], stagesRemoved: [], stagesChanged: [], compositionsAdded: [['IF_STAGE_PR001', 'IF_STAGE_PR002', 'IF_STAGE_PR003']],
+    compositionsRemoved: [], confirmedAdded: [], confirmedRemoved: ['K_B'], severity: ['warning', 'critical'] } }]], 'omitted protocolOptions: no options change');
+  // 순서만 다른 같은 내용(항목 안 배열·끝말)은 무변경.
+  const reordered = await put(v5Body([{ ...asProtocol(stageStored), stages: [...stageStored.stages].reverse(), confirmedAnomalies: [...stageStored.confirmedAnomalies].reverse() }, ...others],
+    { protocolOptions: { auxiliarySuffixes: ['_TEST', '_STUB'] } }));
+  assert.deepEqual([reordered.status, reordered.body.code], [409, 'rule_set_unchanged']);
+  for (const [protocolRules, extra, code] of [
+    [[{ ...asProtocol(stageStored), paths: [{ channels: ['CH'] }] }, ...others], {}, `protocol_rule_format_invalid:${stageId}`],
+    [[{ ...asProtocol(stageStored), stages: [stageDef('IF_STAGE_PR001', ' NONE ', 'DB.READER', 'CH_A')], compositions: [['IF_STAGE_PR001']] }, ...others], {}, `protocol_stage_invalid:${stageId}`],
+    [[{ ...asProtocol(stageStored), compositions: [['IF_STAGE_PR001', 'IF_STAGE_PR009']] }, ...others], {}, `protocol_composition_invalid:${stageId}`],
+    [[{ ...asProtocol(stageStored), confirmedAnomalies: ['K', 'K'] }, ...others], {}, `protocol_confirmed_invalid:${stageId}`],
+    [[asProtocol(stageStored), ...others], { protocolOptions: { auxiliarySuffixes: ['x'.repeat(33)] } }, 'protocol_options_invalid'],
+  ]) {
+    const failed = await put(v5Body(protocolRules, extra));
+    assert.deepEqual([failed.status, failed.body.code], [422, code]);
+  }
+  assert.equal((await put(v5Body([{ ...asProtocol(stageStored), unknownKey: 1 }, ...others]))).body.code, 'invalid_rule_set_request', 'item keys outside both shapes are 400');
+  // 형식 바꾸기: 이전 형식 항목을 같은 id의 새 형식으로(관측 구성으로 바꾸기). 경로는 없어진다.
+  const pathStored = withV5.protocolRules.find((rule) => rule.id === pathId);
+  const converted = await save({ protocolRules: [asProtocol(stageStored), { id: pathId, interfaceId: 'IF_PATH', severity: 'info', enabled: true,
+    stages: [stageDef('IF_PATH_PR001', null, 'HTTP', 'CH_A')], compositions: [['IF_PATH_PR001']], confirmedAnomalies: [] }] });
+  assert.deepEqual(converted.changes, [{ type: 'protocol_updated', id: pathId, interfaceId: 'IF_PATH', diff: { formatChanged: ['paths', 'stages'],
+    pathsAdded: [], pathsRemoved: pathStored.paths.map((item) => item.channels), stagesAdded: ['IF_PATH_PR001'], stagesRemoved: [], stagesChanged: [],
+    compositionsAdded: [['IF_PATH_PR001']], compositionsRemoved: [], confirmedAdded: [], confirmedRemoved: [] } }]);
+  assert.deepEqual((await read()).protocolOptions, { auxiliarySuffixes: ['_STUB', '_TEST'] }, 'omitted protocolOptions keeps the current value');
+  // 되돌리기: v1~v4 스냅샷(키 없음)이면 기본값, 본문 protocolOptions는 채움값과 같아야 한다.
+  const beforeRestore = await read();
+  const v2RestoreBody = (extra = {}) => ({ expectedRevision: beforeRestore.revision, restoreFromRevision: fromV2.revision, confirmHardRuleDisable: true,
+    hardRules: v2History.snapshot.hardRules.map(({ id, enabled, severity }) => ({ id, enabled, severity })),
+    softRules: v2History.snapshot.softRules.map(asRequest), relationRules: [], protocolRules: [], ...extra });
+  const optionsMismatch = await put(v2RestoreBody({ protocolOptions: { auxiliarySuffixes: ['_STUB', '_TEST'] } }));
+  assert.deepEqual([optionsMismatch.status, optionsMismatch.body.code], [422, 'restore_payload_mismatch']);
+  const restoredV2 = await put(v2RestoreBody());
+  assert.equal(restoredV2.status, 200, JSON.stringify(restoredV2.body));
+  assert.deepEqual(restoredV2.body.changes.filter((change) => change.type === 'protocol_options_updated'),
+    [{ type: 'protocol_options_updated', diff: { auxiliarySuffixes: { from: ['_STUB', '_TEST'], to: DEFAULT_OPTIONS.auxiliarySuffixes } } }]);
+  assert.deepEqual((await read()).protocolOptions, DEFAULT_OPTIONS);
+  const afterV5 = await save({ hardRules: hardOn(), softRules: [], relationRules: [], protocolRules: [], confirmHardRuleDisable: true });
+  assert.deepEqual((await read()).protocolRules, [], 'later sections start without protocol items');
+  assert.equal(afterV5.revision, restoredV2.body.revision + 1);
 
   // 9) detection_methods_empty: 활성 모델은 활성 모델 집합(v04 판정이 쓰는 집합)으로 센다. v1·v2 단일 구성은 세지 않는다.
   const sourceId = await seedRuleSetSource(pool);

@@ -29,7 +29,7 @@ const V4_A_CANONICAL = '{"hardRules":[{"enabled":true,"id":"hard:unregistered-in
 const V4_A_HASH = '9c5d76b767fbaa7a274ff5599bec3465095e7b47b822d9e38efbbcdea181b4f7';
 
 test('v4 canonical object and hash match the contract vector (v4-a)', () => {
-  assert.equal(CONTENT_HASH_VERSION, 4);
+  assert.equal(CONTENT_HASH_VERSION, 5, 'new saves are v5 (rule-set.md v5); v4 rows are still read and compared at version 4');
   assert.equal(canonicalJson(canonicalObject(V4_A, 4)), V4_A_CANONICAL);
   assert.equal(contentHash(V4_A, 4), V4_A_HASH);
   const base = { ...V4_A, trendRules: undefined };

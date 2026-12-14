@@ -16,7 +16,8 @@ export const decisionSignalUnknownSql = (d: string) =>
   `(${d}.status<>'unavailable' AND ${d}.evidence->'anomalous'='true'::jsonb) IS NOT TRUE`
   + ` AND (${d}.status='complete' AND ${d}.evidence->'anomalous'='false'::jsonb) IS NOT TRUE`;
 /**
- * 프로토콜 검토가 있는 판정(038 부분 색인 술어). 알림 목록의 protocolReview 판별(notificationReadModel protocolReviewListedSql)의
- * 첫 조건과 같은 식이라, 그 판별을 쓰는 조회는 이 색인에 든 판정만 읽는다.
+ * 프로토콜 검토가 있는 판정(038 부분 색인 술어). 알림 목록의 protocolReview 판별(notificationReadModel protocolReviewAlertSql — v1·v2,
+ * 설명 접수용 protocolReviewListedSql — v1만)의 첫 조건과 같은 식이라, 그 판별을 쓰는 조회는 이 색인에 든 판정만 읽는다.
+ * v2 review(12/14)는 정상 판정에 붙으므로 이상 신호 색인이 아니라 이 색인으로 찾는다(protocol-settings-ui.md 5.1절).
  */
 export const decisionProtocolReviewSql = (d: string) => `jsonb_typeof(${d}.evidence->'protocolReview')='object'`;

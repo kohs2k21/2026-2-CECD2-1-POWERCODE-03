@@ -9,11 +9,15 @@ import { previewRuleSet, saveRuleSet, type RuleSetRequest, type RuleSetSaved, ty
  * 룰 설정 화면 밖(프로토콜 설정·규칙 추천 승인)의 룰 세트 저장 흐름. 룰 설정과 같은 규칙(rule-set.md 저장 절):
  * 서버 미리보기(변경 요약·경고) → 확인창(꺼지는 이상 규칙 확인 체크) → PUT → 다시 읽기. 검증 실패·충돌은 코드 그대로 안내하고 운영 룰은 그대로.
  */
-export const useRuleSetSave = ({ state, reload, onSaved }: {
+export const useRuleSetSave = ({ state, reload, onSaved, onCancel, onConflict }: {
   state: RuleSetState | undefined;
   /** 다시 읽기. 실패하면 undefined. */
   reload: () => Promise<RuleSetState | undefined>;
   onSaved?: (saved: RuleSetSaved) => void;
+  /** 확인창을 저장하지 않고 닫았을 때. */
+  onCancel?: () => void;
+  /** 409 충돌로 다시 읽은 뒤(알림 [이상으로 확정]은 새 상태로 다시 묻는다, protocol-settings-ui.md 5.1절). */
+  onConflict?: (fresh: RuleSetState | undefined) => void;
 }) => {
   const [banner, setBanner] = useState<Banner | null>(null);
   const [pending, setPending] = useState<PendingSave | null>(null);
@@ -25,6 +29,7 @@ export const useRuleSetSave = ({ state, reload, onSaved }: {
       const reported = (error.payload as { currentRevision?: unknown } | undefined)?.currentRevision;
       const fresh = await reload();
       setBanner({ kind: "conflict", code: error.code, revision: typeof reported === "number" ? reported : (fresh?.revision ?? revision) });
+      onConflict?.(fresh);
       return;
     }
     setBanner({ kind: "failed", code: errorCode(error), revision, editsKept });
@@ -73,6 +78,6 @@ export const useRuleSetSave = ({ state, reload, onSaved }: {
     busy,
     clearBanner: () => setBanner(null),
     banner: banner && <RuleBanner banner={banner} onReload={() => { setBanner(null); void reload(); }} />,
-    dialog: pending && <RuleSaveDialog pending={pending} onCancel={() => setPending(null)} />,
+    dialog: pending && <RuleSaveDialog pending={pending} onCancel={() => { setPending(null); onCancel?.(); }} />,
   };
 };

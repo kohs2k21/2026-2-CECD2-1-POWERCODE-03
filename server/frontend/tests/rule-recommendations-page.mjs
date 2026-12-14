@@ -6,7 +6,7 @@ import { act, create } from "react-test-renderer";
 // 규칙 추천 화면 한 곳(contracts/rule-candidates-ui.md 8절, 사용자 11/15) 시험(로컬 가짜 fetch만, 합성 값):
 // 머리(설명·후보 작업 요청)·탭(건수·주소 tab)·룰 설정 카드 "추천 n건 보기" 건수·뒤로가기,
 // 이상 징후 탭: 처리 시간 후보 행(새 규칙·승인됨·행 승인 → 확인창 → 저장) + 기존 이상 징후 규칙 행(수식 추천) + AI 규칙 추천(룰 설정에서 옮김, 적용은 룰 설정 입력칸만),
-// 실행 흐름 규칙 탭: 경로(관측 경로 초안 요약 → 프로토콜 상세) + 단계 조건(관계 후보 표·행 승인·승인됨·상세 조회 실패).
+// 실행 흐름 규칙 탭: 경로(관측 구성 초안 요약 → 프로토콜 상세, 이전 형식 항목 표시) + 단계 조건(관계 후보 표·행 승인·승인됨·상세 조회 실패).
 register("./svg-loader.mjs", import.meta.url);
 register("data:text/javascript," + encodeURIComponent('export const load = (url, context, next) => url.endsWith(".css") ? { format: "module", source: "", shortCircuit: true } : next(url, context);'));
 globalThis.React = React;
@@ -83,13 +83,21 @@ const relationDetail = { ...head, isLatest: true, approval, type: "relation",
   relation: { ...relation(0, "precedes", "P1", "P2"), violationReasons: {}, undeterminedReasons: {}, violationsByTransactionStatus: {} },
   counterexamples: [], pairedPrecedes: null, ruleDraft: relationDraft };
 const draftJob = { ...job };
-const summary = (interfaceId, extra = {}) => ({ interfaceId, status: "draft", transactions: 157, pathTransactions: 157, branchingTransactions: 6, distinctPaths: 3,
-  excludedReasons: {}, endpoints: { compared: 157, mismatch: 6, notCompared: 0 }, omittedPaths: { paths: 0, transactions: 0 }, listedPaths: 3, ...extra });
+const summary = (interfaceId, extra = {}) => ({ interfaceId, status: "draft", transactions: 160, completeTransactions: 157, excludedReasons: {},
+  auxiliary: { transactions: 0, processIds: [], omittedProcessIds: 0 }, omittedStages: 0, distinctCompositions: 3, omittedCompositions: { compositions: 0, transactions: 0 },
+  listedStages: 3, listedCompositions: 3, ...extra });
 const drafts = { state: "available", latestJob: draftJob, job: draftJob, snapshotId: "snap-1", sourceId: "s-1", period: { from: "2026-10-01T00:00:00Z", until: "2026-11-01T00:00:00Z" },
-  split: "train", parameters: { minTransactions: 30, rarePercent: 1, maxPathSteps: 64, maxRoutes: 64, maxProcessRows: 200, maxOutputPaths: 64, reasonOrder: ["channel_absent"] },
-  excludedReasons: {}, transactionIdMissingRows: 0, endpointMismatch: 6,
-  interfaces: [summary("IF_SYN_ORDER"), summary("IF_SYN_PAY", { distinctPaths: 2, pathTransactions: 47 }), summary("IF_SYN_THIN", { status: "insufficient_evidence", distinctPaths: 1, pathTransactions: 4 })] };
+  version: 1, split: "train",
+  parameters: { auxiliarySuffixes: ["_DEV", "_GW", "_STUB"], minTransactions: 30, rarePercent: 1, maxStages: 64, maxProcessRows: 200, maxOutputStages: 256, maxVariants: 16,
+    maxAuxiliaryProcessIds: 64, maxOutputCompositions: 64, reasonOrder: ["stages_incomplete"] },
+  excludedReasons: {}, transactionIdMissingRows: 0,
+  interfaces: [summary("IF_SYN_ORDER"), summary("IF_SYN_PAY", { distinctCompositions: 2, completeTransactions: 47 }), summary("IF_SYN_THIN", { status: "insufficient_evidence", distinctCompositions: 1, completeTransactions: 4 }),
+    summary("IF_SYN_CARD", { distinctCompositions: 1, completeTransactions: 90 })] };
 const protocolEntry = { id: "hard:proto-0000000a", interfaceId: "IF_SYN_PAY", paths: [{ channels: ["CH_GW", "CH_PAY"], source: null }], severity: "critical", enabled: true, source: null, createdAtRevision: 3, updatedAtRevision: 3 };
+/** 새 형식(단계 구성) 항목(rule-set.md v5.2). */
+const stageProtocolEntry = { id: "hard:proto-0000000b", interfaceId: "IF_SYN_CARD", stages: [{ processId: "IF_SYN_CARD_PR001", dependsOn: null, adapterType: "HTTP", channelId: "CH_A" },
+  { processId: "IF_SYN_CARD_PR002", dependsOn: "IF_SYN_CARD_PR001", adapterType: "HTTP", channelId: "CH_B" }], compositions: [["IF_SYN_CARD_PR001", "IF_SYN_CARD_PR002"]],
+  confirmedAnomalies: [], severity: "critical", enabled: false, source: null, createdAtRevision: 3, updatedAtRevision: 3 };
 
 /** 건수 요약(rule-candidates-ui.md 2-1절): 서버가 현재 룰 세트에 아직 없는 것만 센 값. 화면은 그대로 보인다. */
 const summaryBody = (counts = { anomaly: 2, relation: 2, protocol: 2 }, extra = {}) => ({ latestJob: job, job, ruleSetRevision: 12, counts, ...extra });
@@ -197,7 +205,7 @@ const tabLinks = (app) => app.renderer.root.findAll((node) => node.type === "nav
   assert.deepEqual([back.props.href, back.props["aria-label"]], ["/detection/rules#rules-soft", "뒤로 · 룰 설정"]);
   // 탭 이동은 주소 tab(쿼리 보존). 실행 흐름 규칙 탭 → 경로·단계 조건 구역.
   await act(async () => app.router.navigate(`${HUB}?tab=flow`));
-  await wait(() => byData(app, "data-path-row").length === 3 && byData(app, "data-candidate-row").length === 3, "flow tab sections");
+  await wait(() => byData(app, "data-path-row").length === 4 && byData(app, "data-candidate-row").length === 3, "flow tab sections");
   assert.ok(app.shown().includes("경로(정상 프로토콜)") && app.shown().includes("단계 조건(관계 규칙)"));
   assert.ok(app.renderer.root.findAll((node) => node.props?.id === "recommend-paths").length > 0 && app.renderer.root.findAll((node) => node.props?.id === "recommend-relations").length > 0, "section anchors");
   await app.cleanup();
@@ -687,26 +695,27 @@ const tabLinks = (app) => app.renderer.root.findAll((node) => node.type === "nav
 
 // 6) 실행 흐름 규칙 탭: 경로(관측 경로 초안 요약 + 등록 여부 → 프로토콜 상세), 단계 조건 행 [승인] → 저장, 이미 같은 조건이면 승인됨, 상세 조회 실패 코드
 {
-  let current = state(30, { protocolRules: [protocolEntry] });
+  let current = state(30, { protocolRules: [protocolEntry, stageProtocolEntry] });
   routes = baseRoutes({
     "GET /api/rule-set": () => json(current),
     [`GET /api/rule-set/candidates/${JOB}.r0`]: () => json(relationDetail),
     [`GET /api/rule-set/candidates/${JOB}.r1`]: () => json({ code: "rule_candidate_not_found" }, 404),
     "POST /api/rule-set/preview": () => json({ valid: true, summary: {}, hardDisabledAfterSave: [], changes: [{ type: "relation_added", id: null, clientRef: "candidate", kind: "precedes", interfaceId: "IF-A", from: "P1", to: "P2" }], warnings: [] }),
     "PUT /api/rule-set": () => {
-      current = state(31, { protocolRules: [protocolEntry], relationRules: [{ ...relationDraft, id: "hard:rel-0000000c", severity: "critical", createdAtRevision: 31, updatedAtRevision: 31 }] });
+      current = state(31, { protocolRules: [protocolEntry, stageProtocolEntry], relationRules: [{ ...relationDraft, id: "hard:rel-0000000c", severity: "critical", createdAtRevision: 31, updatedAtRevision: 31 }] });
       return json({ revision: 31, contentHash: "d".repeat(64), appliedAt: "x", changes: [] });
     },
   });
   const app = await mount(`${HUB}?tab=flow`);
-  await wait(() => byData(app, "data-path-row").length === 3 && byData(app, "data-candidate-row").length === 3, "flow sections");
+  await wait(() => byData(app, "data-path-row").length === 4 && byData(app, "data-candidate-row").length === 3, "flow sections");
   const pathRows = byData(app, "data-path-row").map((row) => row.findAllByType("td").map((td) => text(td.children)));
   assert.deepEqual(pathRows, [
-    ["IF_SYN_ORDER", "—", "미등록", "경로 3개 · 거래 157건"],
-    ["IF_SYN_PAY", "1개", "켜짐", "경로 2개 · 거래 47건"],
-    ["IF_SYN_THIN", "—", "미등록", "경로 1개 · 거래 4건 · 근거 부족"],
-  ]);
-  assert.ok(app.shown().includes("관측 경로 초안 · 후보 작업 완료"));
+    ["IF_SYN_ORDER", "—", "—", "미등록", "완결 거래 157건 · 조합 3개"],
+    ["IF_SYN_PAY", "이전 형식(채널 경로)", "켜짐", "완결 거래 47건 · 조합 2개"],
+    ["IF_SYN_THIN", "—", "—", "미등록", "완결 거래 4건 · 조합 1개 · 근거 부족"],
+    ["IF_SYN_CARD", "2개", "1개", "꺼짐", "완결 거래 90건 · 조합 1개"],
+  ], "stage and composition counts; old-format item marked");
+  assert.ok(app.shown().includes("관측 구성 초안 · 후보 작업 완료"));
   const pathLink = rowOf(app, "data-path-row", "IF_SYN_ORDER").findAll((node) => typeof node.type !== "string" && node.props.to === "/detection/rules/protocols/IF_SYN_ORDER")[0];
   assert.deepEqual(pathLink.props.state, { returnTo: `${HUB}?tab=flow` }, "protocol detail returns to this tab");
   const search = app.renderer.root.findAll((node) => node.type === "input" && node.props["aria-label"] === "인터페이스 검색")[0];
@@ -817,7 +826,7 @@ const tabLinks = (app) => app.renderer.root.findAll((node) => node.type === "nav
   const backHref = (app) => app.renderer.root.findAll((node) => node.type === "a" && String(node.props["aria-label"] ?? "").startsWith("뒤로"))[0]?.props.href;
   const entry = `${HUB}?tab=flow#recommend-relations`;
   const app = await mount({ pathname: HUB, search: "?tab=flow", hash: "#recommend-relations", state: { returnTo: "/detection/rules#rules-relation" } });
-  await wait(() => byData(app, "data-candidate-row").length === 3 && byData(app, "data-path-row").length === 3, "flow tab from the relation card");
+  await wait(() => byData(app, "data-candidate-row").length === 3 && byData(app, "data-path-row").length === 4, "flow tab from the relation card");
   const pathLink = rowOf(app, "data-path-row", "IF_SYN_ORDER").findAll((node) => typeof node.type !== "string" && node.props.to === "/detection/rules/protocols/IF_SYN_ORDER")[0];
   assert.deepEqual(pathLink.props.state, { returnTo: entry }, "protocol detail returns to this section");
   // 탭 이동(링크 클릭) 전후 상단 뒤로가기 = 들어온 카드.

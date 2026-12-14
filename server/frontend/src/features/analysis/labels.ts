@@ -262,6 +262,8 @@ export const statusCodeLabels: Record<string, string> = { S: "성공", F: "실�
 export const protocolHitLabels: Record<string, string> = {
   PROTO_PATH_UNMATCHED: "처음 보는 경로",
   PROTO_INTERFACE_UNREGISTERED: hardRuleNames["hard:unregistered-interface"],
+  // 새 형식(protocol-rules.md 16절): 관리자가 이상으로 확정한 구성과 같은 구성(4.1절 상태 이름 "이상으로 확정됨"과 같은 말).
+  PROTO_STAGES_CONFIRMED_ANOMALY: "이상으로 확정한 구성",
 };
 /** 프로토콜 알림 제목 앞부분(protocol-settings-ui.md 4절). */
 const PROTOCOL_CHECK = "정상 프로토콜 확인";
@@ -274,6 +276,7 @@ const hardResultCodes: Record<string, string> = {
   // — `정상 프로토콜 · …`만 쓰면 이상 원인이 "정상"으로 읽힐 수 있다.
   PROTO_PATH_UNMATCHED: `${PROTOCOL_CHECK} · ${protocolHitLabels.PROTO_PATH_UNMATCHED}`,
   PROTO_INTERFACE_UNREGISTERED: `${PROTOCOL_CHECK} · ${protocolHitLabels.PROTO_INTERFACE_UNREGISTERED}`,
+  PROTO_STAGES_CONFIRMED_ANOMALY: `${PROTOCOL_CHECK} · ${protocolHitLabels.PROTO_STAGES_CONFIRMED_ANOMALY}`,
 };
 /**
  * 결과 코드 표시(detection-decision.md 4.3): `PROCESS_STATUS_H` → `상태 H 부분성공`, `HARD_*` → 규칙 이름,

@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import { CountBadge } from "./CountBadge";
 import { badgeText, bellLabel } from "./notificationLabels";
 import { KeepConfirmDialog, NotificationPanels } from "./NotificationPanels";
+import { ConfirmAnomalyDialog, type ConfirmTarget } from "@/features/detection/rules/protocols/ConfirmAnomalyDialog";
 import type { ProtocolNotification } from "./notificationsApi";
 import { useUnreadCount } from "./useNotifications";
 import { NotificationLiveContext } from "./NotificationLiveContext";
@@ -30,6 +31,8 @@ const NotificationsBellContent = ({ triggerClassName }: { triggerClassName?: str
   const [open, setOpen] = useState(false);
   // [이상 유지] 확인창은 작은 창 밖에 둔다(확인창을 누르면 작은 창이 닫히므로 그 안에 두면 확인창도 사라진다).
   const [keeping, setKeeping] = useState<ProtocolNotification | null>(null);
+  // [이상으로 확정] 확인창도 같은 이유로 작은 창 밖에 둔다.
+  const [confirming, setConfirming] = useState<ConfirmTarget | null>(null);
   const location = useLocation();
   const unread = useUnreadCount();
   useEffect(() => setOpen(false), [location.key]);
@@ -69,11 +72,15 @@ const NotificationsBellContent = ({ triggerClassName }: { triggerClassName?: str
       <PopoverContent align="end" className="grid w-96 max-w-[calc(100vw-2rem)] gap-3" aria-label="알림">
         <h2 className="text-section-title">알림</h2>
         <div className="max-h-[60vh] overflow-y-auto pr-1">
-          {open && <NotificationPanels onNavigate={close} onKeepRequest={(item) => { setKeeping(item); close(); }} />}
+          {open && (
+            <NotificationPanels onNavigate={close} onKeepRequest={(item) => { setKeeping(item); close(); }}
+              onConfirmRequest={(target) => { setConfirming(target); close(); }} />
+          )}
         </div>
       </PopoverContent>
     </Popover>
     {keeping && <KeepConfirmDialog item={keeping} onClose={() => setKeeping(null)} />}
+    {confirming && <ConfirmAnomalyDialog target={confirming} onClose={() => setConfirming(null)} />}
     </>
   );
 };

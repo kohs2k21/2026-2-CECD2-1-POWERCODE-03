@@ -18,24 +18,34 @@ import { n, rateText } from "./candidateLabels";
  * - 간선: precedes만(from 선행 → to 후행). 이름 = 선행 충족률(evidence.satisfactionRate, Trainer 건수 기준 from processId × to 단계).
  *   hands_off·branches_to는 같은 두 단계 사이라 선을 겹쳐 그리지 않는다(인계는 아래 후보 표에 따로 있음)
  * - id는 쪼개 읽지 않고 from·to로만 잇는다
+ * 프로토콜 설정 단계 그래프(protocol-settings-ui.md 3.1절)도 같은 보기를 쓴다(`StepGraphView` — 단계 = 노드, 앞 단계 → 단계 = 간선,
+ * 등록되지 않은 앞 단계는 점선 노드·점선 간선).
  */
 const NODE_H = 56;
 const fitOptions: FitViewOptions = { padding: { x: "48px", y: "40px" }, minZoom: 0.1, maxZoom: 1 };
 
-type StepData = { processId: string; adapterType: string | null; transactions: number | null };
+/** 그래프 노드 하나. channelId가 있으면 어댑터 옆에 보이고, missing이면 점선 칸(등록되지 않은 앞 단계). */
+export type GraphStep = { id: string; processId: string; adapterType: string | null; channelId?: string | null; transactions?: number | null; missing?: boolean };
+/** 그래프 간선 하나(from → to). broken이면 점선(앞 단계가 등록되지 않음). */
+export type GraphLink = { id: string; from: string; to: string; label?: string | null; broken?: boolean };
+
+type StepData = { processId: string; adapterType: string | null; channelId: string | null; transactions: number | null; missing: boolean };
 type StepNode = Node<StepData, "step">;
 const StepCard = ({ data }: NodeProps<StepNode>) => (
   <>
     <Handle type="target" position={Position.Left} isConnectable={false} className="!size-1.5 !border-0 !bg-transparent" />
     <div
       data-pattern-step={data.processId}
+      data-missing-step={data.missing ? "" : undefined}
       title={data.processId}
       style={{ width: FLOW_NODE_W }}
-      className={cn(flowNodeClass({ tone: null, focus: false, selected: false }), "grid gap-0.5 px-2 py-1 text-card-foreground hover:bg-card")}
+      className={cn(flowNodeClass({ tone: null, focus: false, selected: false }), "grid gap-0.5 px-2 py-1 text-card-foreground hover:bg-card",
+        data.missing && "border border-dashed border-subtle shadow-none")}
     >
-      <span className="line-clamp-2 min-w-0 font-medium wrap-anywhere">{data.processId}</span>
+      <span className="line-clamp-2 min-w-0 font-medium wrap-anywhere whitespace-pre-wrap">{data.processId}</span>
       <span className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
-        <span>{data.adapterType ?? "어댑터 없음"}</span>
+        {data.missing ? <span>등록되지 않은 단계</span> : <span className="whitespace-pre">{data.adapterType ?? "어댑터 없음"}</span>}
+        {data.channelId !== null && <span className="whitespace-pre">{data.channelId}</span>}
         {data.transactions !== null && <span>거래 {n(data.transactions)}</span>}
       </span>
     </div>
@@ -67,46 +77,56 @@ const RateStepEdge = ({ sourceX, sourceY, targetX, targetY, sourcePosition, targ
 const nodeTypes = { step: StepCard };
 const edgeTypes = { rate: RateStepEdge };
 
-export const buildPatternGraph = (nodes: PatternNode[], edges: PatternEdge[]) => {
-  const ids = new Set(nodes.map((node) => node.id));
-  const precedes = edges.filter((edge) => edge.kind === "precedes" && ids.has(edge.from) && ids.has(edge.to));
+/** 노드·간선 배치(dagre 왼쪽 → 오른쪽). 양 끝 노드가 없는 간선은 버린다. */
+export const buildStepGraph = (steps: GraphStep[], links: GraphLink[]) => {
+  const ids = new Set(steps.map((step) => step.id));
+  const kept = links.filter((link) => ids.has(link.from) && ids.has(link.to));
   const layout = new dagre.graphlib.Graph();
   layout.setGraph({ rankdir: "LR", nodesep: 28, ranksep: 110, marginx: 0, marginy: 0 });
   layout.setDefaultEdgeLabel(() => ({}));
-  for (const node of nodes) layout.setNode(node.id, { width: FLOW_NODE_W, height: NODE_H });
-  for (const edge of precedes) layout.setEdge(edge.from, edge.to);
-  if (nodes.length) dagre.layout(layout);
+  for (const step of steps) layout.setNode(step.id, { width: FLOW_NODE_W, height: NODE_H });
+  for (const link of kept) layout.setEdge(link.from, link.to);
+  if (steps.length) dagre.layout(layout);
   const stroke = "var(--hairline-strong)";
   return {
-    nodes: nodes.map((node): StepNode => {
-      const point = layout.node(node.id);
+    nodes: steps.map((step): StepNode => {
+      const point = layout.node(step.id);
       return {
-        id: node.id, type: "step", draggable: false, selectable: false,
+        id: step.id, type: "step", draggable: false, selectable: false,
         position: { x: point.x - FLOW_NODE_W / 2, y: point.y - NODE_H / 2 },
-        data: { processId: node.attrs.processId ?? node.id, adapterType: node.attrs.adapterType, transactions: node.attrs.transactions },
+        data: { processId: step.processId, adapterType: step.adapterType, channelId: step.channelId ?? null, transactions: step.transactions ?? null, missing: step.missing === true },
       };
     }),
-    edges: precedes.map((edge): RateEdge => ({
-      id: edge.id, source: edge.from, target: edge.to, type: "rate", selectable: false, focusable: false,
-      data: { label: rateText(edge.evidence.satisfactionRate) },
+    edges: kept.map((link): RateEdge => ({
+      id: link.id, source: link.from, target: link.to, type: "rate", selectable: false, focusable: false,
+      data: { label: link.label ?? "" },
       markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 16, height: 16 },
-      style: { stroke, strokeWidth: 1.5 },
+      style: { stroke, strokeWidth: 1.5, ...(link.broken ? { strokeDasharray: "4 3" } : {}) },
     })),
   };
 };
 
-const PatternGraphView = ({ nodes, edges, label }: { nodes: PatternNode[]; edges: PatternEdge[]; label: string }) => {
-  const built = useMemo(() => buildPatternGraph(nodes, edges), [nodes, edges]);
+export const buildPatternGraph = (nodes: PatternNode[], edges: PatternEdge[]) =>
+  buildStepGraph(
+    nodes.map((node) => ({ id: node.id, processId: node.attrs.processId ?? node.id, adapterType: node.attrs.adapterType, transactions: node.attrs.transactions })),
+    edges.filter((edge) => edge.kind === "precedes").map((edge) => ({ id: edge.id, from: edge.from, to: edge.to, label: rateText(edge.evidence.satisfactionRate) })),
+  );
+
+/** 배치한 그래프 보기. legend = 오른쪽 위 범례(없으면 숨김), counts = 오른쪽 아래 건수. */
+export const StepGraphView = ({ steps, links, label, legend, counts }: { steps: GraphStep[]; links: GraphLink[]; label: string; legend?: string | null; counts: (built: ReturnType<typeof buildStepGraph>) => string }) => {
+  const built = useMemo(() => buildStepGraph(steps, links), [steps, links]);
   return (
     <FlowViewBox
       label={label}
       overlay={
         <>
-          <p data-pattern-legend="" className="pointer-events-none absolute top-2 right-2 z-10 rounded bg-muted/90 px-1 text-xs text-muted-foreground">
-            화살표 숫자 · 선행 충족률
-          </p>
+          {legend && (
+            <p data-pattern-legend="" className="pointer-events-none absolute top-2 right-2 z-10 rounded bg-muted/90 px-1 text-xs text-muted-foreground">
+              {legend}
+            </p>
+          )}
           <p data-pattern-counts="" className="pointer-events-none absolute right-2 bottom-2 z-10 rounded bg-muted/90 px-1 text-xs text-muted-foreground">
-            단계 {n(built.nodes.length)} · 선행 관계 {n(built.edges.length)}
+            {counts(built)}
           </p>
         </>
       }
@@ -139,6 +159,15 @@ const PatternGraphView = ({ nodes, edges, label }: { nodes: PatternNode[]; edges
         <Controls showInteractive={false} fitViewOptions={fitOptions} />
       </ReactFlow>
     </FlowViewBox>
+  );
+};
+
+const PatternGraphView = ({ nodes, edges, label }: { nodes: PatternNode[]; edges: PatternEdge[]; label: string }) => {
+  const steps = useMemo(() => nodes.map((node) => ({ id: node.id, processId: node.attrs.processId ?? node.id, adapterType: node.attrs.adapterType, transactions: node.attrs.transactions })), [nodes]);
+  const links = useMemo(() => edges.filter((edge) => edge.kind === "precedes").map((edge) => ({ id: edge.id, from: edge.from, to: edge.to, label: rateText(edge.evidence.satisfactionRate) })), [edges]);
+  return (
+    <StepGraphView steps={steps} links={links} label={label} legend="화살표 숫자 · 선행 충족률"
+      counts={(built) => `단계 ${n(built.nodes.length)} · 선행 관계 ${n(built.edges.length)}`} />
   );
 };
 

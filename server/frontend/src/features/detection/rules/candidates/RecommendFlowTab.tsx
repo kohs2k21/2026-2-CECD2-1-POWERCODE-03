@@ -11,8 +11,8 @@ import { paths } from "@/app/routes";
 import { FlowViewBox } from "@/features/analysis/components/ProcessFlowCard";
 import { DASH, stampText } from "@/features/operations/format";
 import { PROTOCOL_ITEM_TERM, errorCode } from "../ruleDraft";
-import type { RuleSetState } from "../ruleSetApi";
-import { count, draftUnavailableText } from "../protocols/protocolLabels";
+import { isStageRule, type RuleSetState } from "../ruleSetApi";
+import { OLD_FORMAT, count, draftUnavailableText } from "../protocols/protocolLabels";
 import type { useProtocolDrafts } from "../protocols/useProtocolDrafts";
 import { useRowApproval, type RowApproval } from "./approvalFlow";
 import type { Approval, CandidateList, RelationCandidate } from "./candidateApi";
@@ -27,8 +27,8 @@ type Drafts = ReturnType<typeof useProtocolDrafts>;
 type Result = NonNullable<CandidateList["result"]>;
 
 /**
- * 경로(정상 프로토콜): 관측 경로 초안의 인터페이스 요약(protocol-settings-ui.md 2절 GET /api/rule-set/protocol-drafts) + 등록 여부.
- * 행 → 그 인터페이스 프로토콜 상세(초안 경로 선택·승인 저장·LLM 경로 설명은 상세의 기존 흐름 그대로).
+ * 경로(정상 프로토콜): 관측 구성 초안의 인터페이스 요약(protocol-settings-ui.md 2절 GET /api/rule-set/protocol-drafts) + 등록 여부.
+ * 행 → 그 인터페이스 프로토콜 상세(초안 단계·조합 선택·승인 저장은 상세의 흐름 그대로). 이전 형식 항목은 단계·조합 수 대신 "이전 형식(채널 경로)".
  */
 const PathsCard = ({ drafts, state, detailState }: { drafts: Drafts; state: RuleSetState | undefined; detailState: CandidateView["detailState"] }) => {
   const navigate = useNavigate();
@@ -45,10 +45,10 @@ const PathsCard = ({ drafts, state, detailState }: { drafts: Drafts; state: Rule
       aria-label={PATH_SECTION}
       description={
         <span className="flex flex-wrap gap-x-4 gap-y-1">
-          {drafts.isPending && <span>관측 경로 초안 조회 중…</span>}
-          {drafts.isError && <span data-drafts-error>관측 경로 초안 조회 실패 · {errorCode(drafts.error)}</span>}
+          {drafts.isPending && <span>관측 구성 초안 조회 중…</span>}
+          {drafts.isError && <span data-drafts-error>관측 구성 초안 조회 실패 · {errorCode(drafts.error)}</span>}
           {drafts.data?.state === "protocol_drafts_unavailable" && <span data-drafts-unavailable>{draftUnavailableText(drafts.data)}</span>}
-          {available && <span data-drafts-head>관측 경로 초안 · 후보 작업 완료 {stampText(available.job.finishedAt)} · 기준 기간 {stampText(available.period.from)} ~ {stampText(available.period.until)}</span>}
+          {available && <span data-drafts-head>관측 구성 초안 · 후보 작업 완료 {stampText(available.job.finishedAt)} · 기준 기간 {stampText(available.period.from)} ~ {stampText(available.period.until)}</span>}
         </span>
       }
     >
@@ -62,7 +62,7 @@ const PathsCard = ({ drafts, state, detailState }: { drafts: Drafts; state: Rule
       ) : (
         <Table aria-label={PATH_SECTION}>
           <TableHeader>
-            <TableRow>{["인터페이스", "허용 경로", "상태", "학습 기간 관측"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow>
+            <TableRow>{["인터페이스", "단계 수", "조합 수", "상태", "학습 기간 관측"].map((title) => <TableHead key={title}>{title}</TableHead>)}</TableRow>
           </TableHeader>
           <TableBody>
             {shown.map((row) => {
@@ -73,13 +73,20 @@ const PathsCard = ({ drafts, state, detailState }: { drafts: Drafts; state: Rule
                   <TableCell className="font-mono text-sm whitespace-pre">
                     <Link to={to} state={detailState} className="text-link hover:underline" onClick={(event) => event.stopPropagation()}>{row.interfaceId}</Link>
                   </TableCell>
-                  <TableCell>{entry ? `${count(entry.paths.length)}개` : DASH}</TableCell>
+                  {entry && !isStageRule(entry)
+                    ? <TableCell colSpan={2}><Badge variant="outline" data-old-format="">{OLD_FORMAT}</Badge></TableCell>
+                    : (
+                      <>
+                        <TableCell>{entry ? `${count(entry.stages.length)}개` : DASH}</TableCell>
+                        <TableCell>{entry ? `${count(entry.compositions.length)}개` : DASH}</TableCell>
+                      </>
+                    )}
                   <TableCell>
                     {!state ? DASH : entry
                       ? <Badge variant={entry.enabled ? "success" : "outline"}>{entry.enabled ? "켜짐" : "꺼짐"}</Badge>
                       : <Badge variant="warning" data-unregistered>미등록</Badge>}
                   </TableCell>
-                  <TableCell>{`경로 ${count(row.distinctPaths)}개 · 거래 ${count(row.pathTransactions)}건${row.status === "insufficient_evidence" ? " · 근거 부족" : ""}`}</TableCell>
+                  <TableCell>{`완결 거래 ${count(row.completeTransactions)}건 · 조합 ${count(row.distinctCompositions)}개${row.status === "insufficient_evidence" ? " · 근거 부족" : ""}`}</TableCell>
                 </TableRow>
               );
             })}

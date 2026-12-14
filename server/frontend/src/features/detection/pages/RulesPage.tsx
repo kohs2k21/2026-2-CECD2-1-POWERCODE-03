@@ -274,7 +274,7 @@ const RulesEditor = ({ state, reload, onSavedStale }: {
         id={detectionSections.rulesProtocols.id}
         title={PROTOCOL_TERM}
         aria-label={PROTOCOL_TERM}
-        description={`인터페이스별 허용 경로 · ${PROTOCOL_ITEM_TERM} ${state.protocolRules?.length ?? 0}개(켜짐 ${state.protocolRules?.filter((rule) => rule.enabled).length ?? 0}개)`}
+        description={`인터페이스별 단계 구성 · ${PROTOCOL_ITEM_TERM} ${state.protocolRules?.length ?? 0}개(켜짐 ${state.protocolRules?.filter((rule) => rule.enabled).length ?? 0}개)`}
         action={
           <>
             <RecommendLink count={counts.protocol} tab="flow" section={recommendSections.paths} returnTo={back(detectionSections.rulesProtocols)} />

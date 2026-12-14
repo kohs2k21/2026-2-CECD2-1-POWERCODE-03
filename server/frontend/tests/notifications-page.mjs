@@ -481,6 +481,112 @@ for (const truncatedBy of ["events", "days", null]) {
   await app.cleanup();
 }
 
+// 2-5b) 단계 구성 알림 v2(protocol-settings-ui.md 4.1·5.1절, notifications.md v2, 합성 값): 등급 "확인 필요"/"참고", 바뀐 단계 비교, 처리 상태 배지,
+//       관리자 [정상 프로토콜에 추가](상세로 이동 + 미리 반영할 구성 전달)·[이상으로 확정](확인창 문장 = 재판정 없음 → 저장 본문), 이전 형식 항목이면 확정 버튼 숨김.
+{
+  const Q = (c) => `protocol:${c.repeat(64)}`;
+  const D1 = "66666666-6666-4666-8666-666666666666";
+  const P = (n) => `IF_SYN_CARD_PR00${n}`;
+  const stage = (n, over = {}) => ({ processId: P(n), dependsOn: n === 1 ? null : P(n - 1), adapterType: "HTTP", channelId: `CH_${"ABC"[n - 1]}`, status: "known", ...over });
+  // reviewVersion은 protocol 객체 안(API 구현과 같은 자리).
+  const v2 = (key, over = {}, item = {}) => ({ key, type: "protocol", seq: "126", reason: "first_seen", notifiedAt: "2026-12-14T01:01:00.000000Z", unread: true,
+    protocol: { reviewVersion: 2, kind: "stage_changed", level: "review", interfaceId: "IF_SYN_CARD", protocolRuleId: "hard:proto-0000000c", ruleSetRevision: 40,
+      compositionKey: `${P(1)}::HTTP:CH_A|${P(2)}:${P(1)}:DB.WRITER:CH_B`,
+      stages: [stage(1), stage(2, { adapterType: "DB.WRITER", status: "changed", registered: { dependsOn: P(1), adapterType: "HTTP", channelId: "CH_B" } })],
+      auxiliary: ["IF_SYN_CARD_STUB"], processCount: 2, stagesReason: null, decisionId: D1, decisions: 4, resolution: null, processId: P(1), transactionId: "TX-SYN-1", ...over }, ...item });
+  const items = [
+    v2(Q("1")),
+    v2(Q("2"), { kind: "combination_new", level: "info", compositionKey: `${P(1)}::HTTP:CH_A`, stages: [stage(1)], processCount: 1, decisions: 2 }),
+    v2(Q("3"), { kind: "interface_new", interfaceId: "IF_SYN_NEW", protocolRuleId: null, compositionKey: null, stages: [], processCount: null, stagesReason: null, decisions: 1 }),
+    v2(Q("4"), { kind: "interface_new", interfaceId: "IF_SYN_OLD", protocolRuleId: null, compositionKey: "IF_SYN_OLD_PR001::HTTP:CH_A",
+      stages: [{ processId: "IF_SYN_OLD_PR001", dependsOn: null, adapterType: "HTTP", channelId: "CH_A", status: "new" }], processCount: 1 }),
+    v2(Q("5"), { resolution: "added" }, { unread: false }),
+    v2(Q("6"), { resolution: "confirmed" }, { unread: false }),
+    { key: Q("7"), type: "protocol", seq: "120", reason: "first_seen", notifiedAt: "2026-12-13T01:01:00.000000Z", unread: true,
+      protocol: { reviewVersion: 1, kind: "path_unmatched", interfaceId: "IF_SYN_OLD", pathKey: "CH_A", channels: ["CH_A"], routesReason: null, protocolRuleId: "hard:proto-0000000d",
+        decisionId: U2, decisions: 1, resolution: null, keptAt: null, processId: "P01", transactionId: "TX-9" } },
+  ];
+  // 파서·문구
+  const parsed = api.parseNotificationItem(items[0]);
+  assert.equal(parsed.reviewVersion, 2);
+  assert.deepEqual(labels.notificationText(parsed), { headline: "정상 프로토콜 확인 · 단계 구성 변경 확인 필요", subject: "인터페이스 IF_SYN_CARD · 바뀐 단계 1 · 새 단계 0 · 판정 4건" });
+  assert.equal(labels.notificationText(api.parseNotificationItem(items[1])).headline, "정상 프로토콜 확인 · 처음 보는 조합(참고)");
+  assert.deepEqual(labels.notificationText(api.parseNotificationItem(items[2])), { headline: "정상 프로토콜 확인 · 등록되지 않은 인터페이스 확인 필요", subject: "비교할 단계가 없음(모두 보조 단계) · 판정 1건" });
+  assert.equal(labels.notificationText(api.parseNotificationItem(v2(Q("8"), { stages: [], compositionKey: null, stagesReason: "stages_incomplete" }))).subject, "구성을 만들 수 없음 · 단계 행 빠짐 · 판정 4건");
+  assert.equal(api.parseNotificationItem(v2(Q("9"), { level: "info" })), null, "level must match the kind");
+  assert.equal(api.parseNotificationItem(v2(Q("9"), { decisions: 0 })), null);
+  assert.equal(api.parseNotificationItem({ ...items[0], protocol: { ...items[0].protocol, reviewVersion: 3 } }), null, "unknown version is dropped");
+  assert.equal(api.parseNotificationItem({ ...items[0], reviewVersion: 2, protocol: { ...items[0].protocol, reviewVersion: undefined } }), null,
+    "version is read inside protocol (a v2 body without it is not a valid v1 item either)");
+  assert.equal(api.parseNotificationItem(items[6]).reviewVersion, 1, "v1 item stays v1");
+  // 화면(관리자): 현재 룰 세트 — IF_SYN_CARD 새 형식, IF_SYN_OLD 이전 형식
+  const hard = [{ id: "hard:unregistered-interface", methodVersion: "unregistered-interface-v1", displayName: "등록되지 않은 인터페이스", conditionText: "x", severity: "critical", enabled: true, editable: ["enabled", "severity"] }];
+  const cardEntry = { id: "hard:proto-0000000c", interfaceId: "IF_SYN_CARD", stages: [{ processId: P(1), dependsOn: null, adapterType: "HTTP", channelId: "CH_A" }, { processId: P(2), dependsOn: P(1), adapterType: "HTTP", channelId: "CH_B" }],
+    compositions: [[P(1), P(2)]], confirmedAnomalies: [], severity: "critical", enabled: true, source: null, createdAtRevision: 3, updatedAtRevision: 3 };
+  const oldEntry = { id: "hard:proto-0000000d", interfaceId: "IF_SYN_OLD", paths: [{ channels: ["CH_A", "CH_B"], source: null }], severity: "critical", enabled: true, source: null, createdAtRevision: 3, updatedAtRevision: 3 };
+  const ruleSet = (revision) => ({ contractVersion: "rule-set-v1", revision, contentHash: "a".repeat(64), contentHashVersion: 5, savedAt: "2026-12-14T00:00:00Z", savedBy: { actorId: "1", displayName: "admin@example.test" },
+    restoredFromRevision: null, catalogVersion: "method-catalog-v2", protocolOptions: { auxiliarySuffixes: ["_DEV", "_GW", "_STUB"] },
+    counts: { hardEnabled: 1, hardTotal: 1, softEnabled: 0, softTotal: 0, relationEnabled: 0, relationTotal: 0, protocolEnabled: 2, protocolTotal: 2 },
+    hardRules: hard, softRules: [], relationRules: [], protocolRules: [cardEntry, oldEntry] });
+  routes = {
+    "GET /api/notifications/unread-count": () => [200, unreadBody(5, {}, { decision: 0, incident: 0, protocol: 5, job: 0 })],
+    "GET /api/notifications": () => [200, listBody(items)],
+    "GET /api/rule-set": () => [200, ruleSet(40)],
+    "POST /api/rule-set/preview": () => [200, { valid: true, summary: {}, hardDisabledAfterSave: [], warnings: [],
+      changes: [{ type: "protocol_updated", id: "hard:proto-0000000c", interfaceId: "IF_SYN_CARD", diff: { stagesAdded: [], stagesRemoved: [], stagesChanged: [], compositionsAdded: [], compositionsRemoved: [],
+        confirmedAdded: [items[0].protocol.compositionKey], confirmedRemoved: [] } }] }],
+    "PUT /api/rule-set": () => [200, { revision: 41, contentHash: "b".repeat(64), appliedAt: "x", changes: [] }],
+  };
+  const { useLocation } = await import("react-router-dom");
+  const { RuleSaveDialog } = await import("../src/features/detection/rules/RuleDialogs.tsx");
+  let location;
+  const Where = () => { location = useLocation(); return null; };
+  const panel = () => React.createElement(React.Fragment, null, React.createElement(Where), React.createElement(NotificationPanels));
+  const asUser = await mount(panel(), "user");
+  await wait(() => asUser.shown().includes("단계 구성 변경 확인 필요"), "v2 items rendered for users");
+  assert.equal(buttons(asUser, "이상으로 확정").length + buttons(asUser, "정상 프로토콜에 추가").length, 0, "actions are admin only");
+  await asUser.cleanup();
+  const app = await mount(panel(), "admin");
+  await wait(() => buttons(app, "이상으로 확정").length === 2, "confirm buttons once the rule set is read");
+  const levels = app.renderer.root.findAll((n) => typeof n.type === "string" && n.props["data-review-level"] !== undefined);
+  assert.deepEqual(levels.map((n) => [n.props["data-review-level"], text(n.children)]),
+    [["review", "확인 필요"], ["info", "참고"], ["review", "확인 필요"], ["review", "확인 필요"], ["review", "확인 필요"], ["review", "확인 필요"]]);
+  const diff = app.renderer.root.findAll((n) => typeof n.type === "string" && n.props["data-stage-status"] !== undefined).map((n) => text(n.children));
+  assert.ok(diff.includes(`${P(2)} 바뀜 · 어댑터 HTTP → DB.WRITER`), diff.join(" / "));
+  assert.ok(diff.includes("IF_SYN_OLD_PR001 새 단계 · 앞 단계 시작 · 어댑터 HTTP · 채널 CH_A"));
+  const resolutions = app.renderer.root.findAll((n) => typeof n.type === "string" && n.props["data-protocol-resolution"] !== undefined).map((n) => text(n.children));
+  assert.deepEqual(resolutions, ["정상 프로토콜에 추가됨", "이상으로 확정됨"]);
+  // 버튼: 처리 전 v2 4개 + v1 1개 = [정상 프로토콜에 추가] 5개, [이상으로 확정]은 구성 키 있고 이전 형식이 아닌 2개(IF_SYN_CARD 둘), v1 [이상 유지] 그대로
+  assert.equal(buttons(app, "정상 프로토콜에 추가").length, 5);
+  assert.equal(buttons(app, "이상 유지").length, 1);
+  // [정상 프로토콜에 추가] → 상세(미리 반영할 구성)
+  await click(buttons(app, "정상 프로토콜에 추가")[0]);
+  await wait(() => location.pathname === "/detection/rules/protocols/IF_SYN_CARD", "add opens the detail");
+  assert.deepEqual(location.state, { returnTo: "/detection/rules/protocols",
+    alertStages: { decisionId: D1, compositionKey: items[0].protocol.compositionKey, stages: items[0].protocol.stages, processCount: 2 } });
+  await click(buttons(app, "정상 프로토콜에 추가")[2]);
+  await wait(() => location.pathname === "/detection/rules/protocols/IF_SYN_NEW", "stages [] alert opens the detail only");
+  assert.deepEqual(location.state, { returnTo: "/detection/rules/protocols" });
+  // [이상으로 확정] → 확인창(재판정 없음 문장) → 저장 본문
+  await click(buttons(app, "이상으로 확정")[0]);
+  await wait(() => app.renderer.root.findAllByType(RuleSaveDialog).length === 1, "confirm dialog");
+  const dialog = app.renderer.root.findByType(RuleSaveDialog);
+  assert.equal(dialog.props.pending.title, "이상으로 확정");
+  assert.equal(dialog.props.pending.lead, "IF_SYN_CARD의 이 구성을 이상으로 확정합니다. 저장한 뒤 시작하는 판정부터 같은 구성을 이상으로 판정합니다. 이미 정상으로 기록된 같은 구성의 판정은 다시 판정하지 않습니다.");
+  assert.equal(requests.filter((r) => r.method === "PUT" && r.path === "/api/rule-set").length, 0, "no save before confirming");
+  const preview = requests.filter((r) => r.path === "/api/rule-set/preview").at(-1).body;
+  assert.deepEqual(preview.protocolRules.find((rule) => rule.interfaceId === "IF_SYN_CARD").confirmedAnomalies, [items[0].protocol.compositionKey]);
+  assert.deepEqual(preview.protocolRules.find((rule) => rule.interfaceId === "IF_SYN_OLD").paths, [{ channels: ["CH_A", "CH_B"] }], "other items as they are");
+  await act(async () => dialog.props.pending.run(false));
+  await wait(() => requests.some((r) => r.method === "PUT" && r.path === "/api/rule-set"), "save request");
+  const saved = requests.filter((r) => r.method === "PUT" && r.path === "/api/rule-set").at(-1).body;
+  assert.deepEqual([saved.expectedRevision, saved.protocolRules[0].confirmedAnomalies], [40, [items[0].protocol.compositionKey]]);
+  await app.cleanup();
+  // 행이 빠진 거래의 구성: 확인창에 경고를 더하고, 항목이 없으면 확정 전용 항목을 만든다는 문장도
+  const { confirmAnomalyMessage } = await import("../src/features/detection/rules/protocols/protocolReview.ts");
+  assert.ok(confirmAnomalyMessage("IF_SYN_NEW", true, true).endsWith("이 인터페이스에 이상으로 확정한 구성만 있는 항목을 만듭니다. 이 구성은 단계 행이 빠진 거래에서 나왔습니다. 확정하면 그 뒤 같은 모양으로 단계 행이 빠진 거래도 이상으로 판정합니다."));
+}
+
 // 2-6) 작업 알림 패널(관리자, 합성 값): 카드 문구·탐지 설정 표시·위험도 없음·작업 상세 링크, 항목 읽음은 work: 키, 모두 읽음은 jobsThrough 포함.
 {
   let unreadCount = 2;
@@ -531,4 +637,4 @@ for (const truncatedBy of ["events", "days", null]) {
   await app.cleanup();
 }
 
-console.log("notifications page QA passed: alerts page (address view, default-size buttons, return state), parsers and wording, bell badge (count, 99+, unknown), analysis menu badge (decisions + incidents, 99+, hidden at 0/error), panel views/read/read-all/more/links/errors/range notice, notification settings save and failure, window days input (bounds, save, refresh), protocol alerts (wording, admin actions, add → detail, keep), job notifications (wording, detection menu badge, job detail link, read-all jobsThrough, refresh on job finish, admin toggle)");
+console.log("notifications page QA passed: alerts page (address view, default-size buttons, return state), parsers and wording, bell badge (count, 99+, unknown), analysis menu badge (decisions + incidents, 99+, hidden at 0/error), panel views/read/read-all/more/links/errors/range notice, notification settings save and failure, window days input (bounds, save, refresh), protocol alerts (wording, admin actions, add → detail, keep), stage-composition alerts v2 (level, stage diff, resolution, add → detail with stages, confirm dialog without re-decision → save body), job notifications (wording, detection menu badge, job detail link, read-all jobsThrough, refresh on job finish, admin toggle)");

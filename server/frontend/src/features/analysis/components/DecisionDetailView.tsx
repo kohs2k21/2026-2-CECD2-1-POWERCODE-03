@@ -12,6 +12,8 @@ import type { DetectionReturnState } from "@/features/detection/DetectionLayout"
 import { detectionSections, sectionPath } from "@/features/detection/detectionToc";
 import { ProtocolExplanationCard } from "@/features/detection/rules/protocols/ProtocolExplanationCard";
 import { EXPLAIN_ALERT_BUTTON, alertRequest, hasProtocolReview } from "@/features/detection/rules/protocols/protocolExplanation";
+import { ProtocolStageReviewCard } from "@/features/detection/rules/protocols/ProtocolStageReviewCard";
+import { readProtocolReviewV2 } from "@/features/detection/rules/protocols/protocolReview";
 import { useAuthSession } from "@/services/auth/AuthSessionProvider";
 import { analysisErrorTitle, type DecisionDetail, type DecisionFlow, type EvidenceSummary, type InterimHistory } from "../data/analysisApi";
 import { evidenceGroupOf, evidenceGroups, readEvidence, readEvidenceV4, type EvidenceV3, type EvidenceV4 } from "../data/evidence";
@@ -420,6 +422,11 @@ export const DecisionDetailView = ({
             )}
           </SectionCard>
           <SummaryCard detail={detail} isAdmin={isAdmin} />
+          {(() => {
+            // 프로토콜 구성 확인(analysis-ui.md 12/14): 최종 판정의 protocolReview version 2(알림 목록과 같은 판별) — 판정 요약 아래, user·admin 모두.
+            const review = detail.kind === "final" ? readProtocolReviewV2(detail.evidence?.protocolReview) : null;
+            return review ? <ProtocolStageReviewCard key={`stage-review-${detail.id}`} review={review} decisionId={detail.decisionId} isAdmin={isAdmin} /> : null;
+          })()}
           {(detail.kind === "final" || readEvidenceV4(detail.evidence)) && <EvidenceCard detail={detail} />}
         </>
       )}

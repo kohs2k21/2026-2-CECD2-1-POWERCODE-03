@@ -1,6 +1,7 @@
 import { criteriaText } from "@/features/analysis/incidents/incidentLabels";
 import type { DecisionBasis, DecisionNotification, IncidentNotification, JobNotification, NotificationItem, NotificationView, ProtocolNotification, RiskFloor } from "./notificationsApi";
 import { targetText, trendText } from "@/features/trend/trendLabels";
+import { reviewHeadlines, reviewResolutionLabels, reviewSubject } from "@/features/detection/rules/protocols/protocolReview";
 
 /** 알림 패널·알림 설정 문구(와이어프레임 #93 bell·notifSettings, 화면 흐름 결정 2.2). */
 export const viewLabels: Record<NotificationView, string> = { unread: "읽지 않음", all: "전체" };
@@ -41,7 +42,7 @@ const protocolHeadline = ({ protocol }: ProtocolNotification) =>
 const protocolSubject = ({ protocol }: ProtocolNotification) =>
   [`인터페이스 ${protocol.interfaceId}`, protocol.channels ? `경로 ${protocol.channels.join(" → ")}` : "경로를 만들 수 없음",
     `판정 ${protocol.decisions.toLocaleString("ko-KR")}건`].join(" · ");
-export const protocolResolutionLabels: Record<"kept" | "added", string> = { kept: "이상 유지됨", added: "정상 프로토콜에 추가됨" };
+export const protocolResolutionLabels: Record<"kept" | "added" | "confirmed", string> = { kept: "이상 유지됨", ...reviewResolutionLabels };
 
 /** 설정 › 알림 대상의 작업 알림 켜기(와이어프레임 notifJobs에서 모델 교체 뺌 — 작업 행이 없어 알림 없음, 관리자만). */
 export const includeJobsLabel = "작업 알림(학습·비교 평가)";
@@ -66,7 +67,10 @@ export const notificationText = (item: NotificationItem) =>
   item.type === "decision" ? { headline: decisionHeadline(item), subject: decisionSubject(item) }
     : item.type === "incident" ? { headline: incidentHeadline(item), subject: incidentSubject(item) }
       : item.type === "job" ? { headline: jobHeadline(item), subject: "" }
-        : { headline: protocolHeadline(item), subject: protocolSubject(item) };
+        : item.reviewVersion === 2
+          // 단계 구성 확인(protocol-settings-ui.md 4.1절 알림 제목·본문)
+          ? { headline: reviewHeadlines[item.protocol.kind], subject: reviewSubject(item.protocol, item.protocol.decisions) }
+          : { headline: protocolHeadline(item), subject: protocolSubject(item) };
 export const notificationRisk = (item: NotificationItem) =>
   item.type === "decision" ? item.decision : item.type === "incident" ? item.incident : { riskStatus: "unrated" as const, riskLevel: null, hasUnratedEvidence: false };
 /** 철회 알림은 위험도 대신 철회만 보인다. 프로토콜·작업 알림은 위험도 없음. */

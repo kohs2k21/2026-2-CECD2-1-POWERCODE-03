@@ -1,5 +1,6 @@
 import { statusCodeLabels } from "@/features/analysis/labels";
 import { HttpError } from "@/services/api/client";
+import { isStageRule } from "./ruleSetApi";
 import type {
   HardRule,
   HardRuleSeverity,
@@ -123,8 +124,20 @@ export const softRequest = ({ id, name, field, operator, threshold, severity, en
   ({ id, name, field, operator, threshold, severity, enabled, scope: scope ?? null });
 export const relationRequest = ({ id, kind, scope, from, to, match, severity, enabled }: RelationRule): RelationRuleRequest =>
   ({ id, kind, scope, from, to, match, severity, enabled });
-export const protocolRequest = ({ id, interfaceId, paths, severity, enabled }: ProtocolRule): ProtocolRuleRequest =>
-  ({ id, interfaceId, paths: paths.map(({ channels }) => ({ channels: [...channels] })), severity, enabled });
+/** 프로토콜 항목 요청: 이전 형식은 경로(경로 source는 서버가 저장값 유지), 새 형식은 단계·조합·확정 이상(rule-set.md v5.3). */
+export const protocolRequest = (rule: ProtocolRule): ProtocolRuleRequest => {
+  const { id, interfaceId, severity, enabled } = rule;
+  if (isStageRule(rule)) {
+    return {
+      id, interfaceId,
+      stages: rule.stages.map(({ processId, dependsOn, adapterType, channelId }) => ({ processId, dependsOn, adapterType, channelId })),
+      compositions: rule.compositions.map((composition) => [...composition]),
+      confirmedAnomalies: [...rule.confirmedAnomalies],
+      severity, enabled,
+    };
+  }
+  return { id, interfaceId, paths: rule.paths.map(({ channels }) => ({ channels: [...channels] })), severity, enabled };
+};
 export const trendRequest = ({ id, kind, name, threshold, severity, enabled, referenceId }: TrendRule): TrendRuleRequest =>
   ({ id, kind, name, threshold, severity, enabled, referenceId });
 
@@ -248,7 +261,7 @@ const KIND: Record<RuleSetChangeType, [string, string]> = {
   relation_added: [RELATION_TERM, "추가"], relation_removed: [RELATION_TERM, "삭제"], relation_updated: [RELATION_TERM, "수정"],
   relation_enabled: [RELATION_TERM, "켜기"], relation_disabled: [RELATION_TERM, "끄기"],
   protocol_added: [PROTOCOL_ITEM_TERM, "추가"], protocol_removed: [PROTOCOL_ITEM_TERM, "삭제"], protocol_updated: [PROTOCOL_ITEM_TERM, "수정"],
-  protocol_enabled: [PROTOCOL_ITEM_TERM, "켜기"], protocol_disabled: [PROTOCOL_ITEM_TERM, "끄기"],
+  protocol_enabled: [PROTOCOL_ITEM_TERM, "켜기"], protocol_disabled: [PROTOCOL_ITEM_TERM, "끄기"], protocol_options_updated: [PROTOCOL_TERM, "수정"],
   trend_rule_added: [TREND_TERM, "추가"], trend_rule_removed: [TREND_TERM, "삭제"], trend_rule_updated: [TREND_TERM, "수정"],
   trend_rule_enabled: [TREND_TERM, "켜기"], trend_rule_disabled: [TREND_TERM, "끄기"],
 };
@@ -273,13 +286,34 @@ const severityDiff = (before: unknown, after: unknown) => {
   return codes.join(", ");
 };
 const pathsText = (paths: unknown) => (Array.isArray(paths) ? paths.map((channels) => channelChainText(channels as string[])).join(" / ") : "");
+/** 프로토콜 보조 단계 이름 끝(protocolOptions) 변경 이름. */
+export const SUFFIXES_TERM = "보조 단계 이름 끝";
+const listText = (values: unknown) => (Array.isArray(values) ? values.map(String).join(", ") : "");
+/** 조합 표시: processId를 +로 잇고 조합끼리는 /로 나눈다(원래 값 그대로). */
+const compositionsText = (values: unknown) => (Array.isArray(values) ? values.map((ids) => (Array.isArray(ids) ? ids.join(" + ") : String(ids))).join(" / ") : "");
+const formatName = (format: unknown) => (format === "paths" ? "이전 형식(채널 경로)" : format === "stages" ? "새 형식" : String(format));
+const has = (value: unknown) => Array.isArray(value) && value.length > 0;
 const diffText = (change: RuleSetChange) => {
+  if (change.type === "protocol_options_updated") {
+    const diff = change.diff as { auxiliarySuffixes?: { from?: unknown; to?: unknown } } | undefined;
+    const [from, to] = [listText(diff?.auxiliarySuffixes?.from), listText(diff?.auxiliarySuffixes?.to)];
+    return `${from || "없음"} → ${to || "없음"}`;
+  }
   if (change.type === "protocol_updated") {
-    const diff = change.diff as { pathsAdded?: string[][]; pathsRemoved?: string[][]; severity?: [Severity, Severity] } | undefined;
+    const diff = (change.diff ?? {}) as Record<string, unknown> & { severity?: [Severity, Severity]; formatChanged?: [string, string] };
     return [
-      diff?.pathsAdded?.length ? `허용 경로 추가 ${pathsText(diff.pathsAdded)}` : null,
-      diff?.pathsRemoved?.length ? `허용 경로 삭제 ${pathsText(diff.pathsRemoved)}` : null,
-      diff?.severity ? `위험도 ${severityLabels[diff.severity[0]]} → ${severityLabels[diff.severity[1]]}` : null,
+      diff.formatChanged ? `형식 ${formatName(diff.formatChanged[0])} → ${formatName(diff.formatChanged[1])}` : null,
+      has(diff.pathsAdded) ? `허용 경로 추가 ${pathsText(diff.pathsAdded)}` : null,
+      has(diff.pathsRemoved) ? `허용 경로 삭제 ${pathsText(diff.pathsRemoved)}` : null,
+      has(diff.stagesAdded) ? `단계 추가 ${listText(diff.stagesAdded)}` : null,
+      has(diff.stagesChanged) ? `단계 정의 바뀜 ${listText(diff.stagesChanged)}` : null,
+      has(diff.stagesRemoved) ? `단계 삭제 ${listText(diff.stagesRemoved)}` : null,
+      has(diff.compositionsAdded) ? `조합 추가 ${compositionsText(diff.compositionsAdded)}` : null,
+      has(diff.compositionsRemoved) ? `조합 삭제 ${compositionsText(diff.compositionsRemoved)}` : null,
+      // 구성 키는 길어 개수만 쓴다(확정 이상 목록은 상세 화면에서 단계 표로 본다).
+      has(diff.confirmedAdded) ? `이상으로 확정한 구성 추가 ${(diff.confirmedAdded as unknown[]).length}개` : null,
+      has(diff.confirmedRemoved) ? `이상으로 확정한 구성 삭제 ${(diff.confirmedRemoved as unknown[]).length}개` : null,
+      diff.severity ? `위험도 ${severityLabels[diff.severity[0]]} → ${severityLabels[diff.severity[1]]}` : null,
     ].filter(Boolean).join(", ");
   }
   return Object.entries(change.diff ?? {}).map(([key, value]) => {
@@ -291,13 +325,19 @@ const changeName = (change: RuleSetChange) => {
   if (change.type.startsWith("relation_") && change.from !== undefined) {
     return `${change.kind ? relationKindLabels[change.kind] : ""} ${relationPathText({ kind: change.kind, from: change.from, to: change.to })}`.trim();
   }
+  if (change.type === "protocol_options_updated") return SUFFIXES_TERM;
   if (change.type.startsWith("protocol_") && change.interfaceId) return change.interfaceId;
   return change.displayName ?? change.name ?? change.id ?? change.clientRef ?? "";
 };
+/** 새 형식 항목 추가(rule-set.md v5.3 `protocol_added` 단계·조합·확정 이상 수). 이전 형식은 지금처럼 덧붙이지 않는다. */
+const addedText = (change: RuleSetChange) =>
+  change.type === "protocol_added" && typeof change.stages === "number"
+    ? ` · 단계 ${change.stages}개 · 조합 ${change.compositions ?? 0}개${change.confirmedAnomalies ? ` · 이상으로 확정한 구성 ${change.confirmedAnomalies}개` : ""}`
+    : "";
 
 export const changeLine = (change: RuleSetChange) => {
   const [category, kind] = KIND[change.type];
-  return `${category} ${kind} · ${changeName(change)}${change.diff ? ` · ${diffText(change)}` : ""}`;
+  return `${category} ${kind} · ${changeName(change)}${addedText(change)}${change.diff ? ` · ${diffText(change)}` : ""}`;
 };
 /** 변경 기록 요약(와이어프레임 changeSummary). r0은 최초 적용, 되돌리기는 출처를 앞에 쓴다. */
 export const historySummary = (item: HistoryItem) => {

@@ -1203,6 +1203,84 @@ const listCalls = () => requested.filter((r) => r.path === "/api/analysis/decisi
   }
 }
 
+// 13b) 프로토콜 구성 확인 칸(analysis-ui.md 12/14, protocolReview version 2 — 합성 값): user·admin 모두 칸(제목·등급·단계 비교 표·보조 단계·PROCESS_COUNT),
+//      관리자만 [정상 프로토콜에 추가](상세로 이동, 돌아가기 = 이 판정)·[이상으로 확정](알림과 같은 확인창). 현재 룰 세트에 이미 있으면 상태 배지.
+//      stages []·stagesReason null이면 표 대신 "비교할 단계가 없음(모두 보조 단계)". v2 칸에는 LLM 설명 칸이 없다.
+{
+  const P = (n) => `IF_SYN_CARD_PR00${n}`;
+  const v2 = { version: 2, kind: "stage_changed", level: "review", interfaceId: "IF_SYN_CARD", protocolRuleId: "hard:proto-0000000c", ruleSetRevision: 40,
+    compositionKey: `${P(1)}::HTTP:CH_A|${P(2)}:${P(1)}:DB.WRITER:CH_B|${P(3)}:${P(2)}:HTTP:CH_C`,
+    stages: [{ processId: P(1), dependsOn: null, adapterType: "HTTP", channelId: "CH_A", status: "known" },
+      { processId: P(2), dependsOn: P(1), adapterType: "DB.WRITER", channelId: "CH_B", status: "changed", registered: { dependsOn: P(1), adapterType: "HTTP", channelId: "CH_B" } },
+      { processId: P(3), dependsOn: P(2), adapterType: "HTTP", channelId: "CH_C", status: "new" }],
+    auxiliary: ["IF_SYN_CARD_STUB"], processCount: 3, stagesReason: null };
+  const cardEntry = (stages, compositions, confirmedAnomalies = []) => ({ id: "hard:proto-0000000c", interfaceId: "IF_SYN_CARD", stages, compositions, confirmedAnomalies,
+    severity: "critical", enabled: true, source: null, createdAtRevision: 3, updatedAtRevision: 3 });
+  const registered = [{ processId: P(1), dependsOn: null, adapterType: "HTTP", channelId: "CH_A" }, { processId: P(2), dependsOn: P(1), adapterType: "HTTP", channelId: "CH_B" }];
+  const ruleSet = (entry) => ({ contractVersion: "rule-set-v1", revision: 40, contentHash: "a".repeat(64), contentHashVersion: 5, savedAt: "2026-12-14T00:00:00Z",
+    savedBy: { actorId: "1", displayName: "admin@example.test" }, restoredFromRevision: null, catalogVersion: "method-catalog-v2", protocolOptions: { auxiliarySuffixes: ["_DEV", "_GW", "_STUB"] },
+    counts: { hardEnabled: 0, hardTotal: 0, softEnabled: 0, softTotal: 0, relationEnabled: 0, relationTotal: 0, protocolEnabled: 1, protocolTotal: 1 },
+    hardRules: [], softRules: [], relationRules: [], protocolRules: [entry] });
+  const stageDetail = (id, protocolReview) => ({ ...item(id, { grade: "normal", evidence: { ...item(id).evidence, anomalous: false, protocolReview } }), configuration: null, job: null });
+  let current = ruleSet(cardEntry(registered, [[P(1), P(2)]]));
+  const stageRoutes = (id, detail) => ({
+    "GET /api/analysis/decisions": () => json(listBody([item(id)])),
+    [`GET /api/analysis/decisions/${id}`]: () => json(detail),
+    [`GET /api/analysis/decisions/${id}/interims`]: () => json({ id, jobId: null, items: [] }),
+    [`GET /api/analysis/decisions/${id}/feedback`]: () => json({ items: [] }),
+    "GET /api/rule-set": () => json(current),
+    "POST /api/rule-set/preview": () => json({ valid: true, summary: {}, hardDisabledAfterSave: [], warnings: [], changes: [] }),
+  });
+  const reviewCard = (app) => app.renderer.root.findAll((node) => node.type === "div" && node.props["data-slot"] === "section-card" && node.props["aria-label"] === "구성 변경 확인 필요")[0];
+  const exact = (app, label) => app.renderer.root.findAll((node) => node.type === "button" && text(node.children) === label);
+
+  routes = stageRoutes("d-s1", stageDetail("d-s1", v2));
+  const user = await mount("/analysis/d/d-s1", "user");
+  await wait(() => Boolean(reviewCard(user)), "review box for users");
+  const box = text(reviewCard(user).children);
+  assert.ok(box.includes("확인 필요") && box.includes("인터페이스 IF_SYN_CARD"), box);
+  const rows = user.renderer.root.findAll((node) => node.type === "tr" && node.props["data-review-stage"] !== undefined).map((row) => row.findAllByType("td").map((td) => text(td.children)));
+  assert.deepEqual(rows, [
+    [P(1), "시작", "HTTP", "CH_A", "같음", "같음"],
+    [P(2), P(1), "DB.WRITER", "CH_B", `앞 단계 ${P(1)} · 어댑터 HTTP · 채널 CH_B`, "바뀜"],
+    [P(3), P(2), "HTTP", "CH_C", "없음", "새 단계"],
+  ]);
+  assert.ok(box.includes("보조 단계(비교에서 뺌) · IF_SYN_CARD_STUB") && box.includes("PROCESS_COUNT · 3"), box);
+  assert.equal(exact(user, "정상 프로토콜에 추가").length + exact(user, "이상으로 확정").length, 0, "commands are admin only");
+  assert.ok(!user.renderer.root.findAll((node) => node.props?.["aria-label"] === "LLM 설명").length, "no LLM box for v2");
+  await user.cleanup();
+
+  const admin = await mount("/analysis/d/d-s1", "admin");
+  await wait(() => exact(admin, "이상으로 확정").length === 1, "admin commands once the rule set is read");
+  await act(async () => exact(admin, "이상으로 확정")[0].props.onClick());
+  const { RuleSaveDialog } = await import("../src/features/detection/rules/RuleDialogs.tsx");
+  await wait(() => admin.renderer.root.findAllByType(RuleSaveDialog).length === 1, "same confirm dialog as the alert");
+  assert.equal(admin.renderer.root.findByType(RuleSaveDialog).props.pending.lead,
+    "IF_SYN_CARD의 이 구성을 이상으로 확정합니다. 저장한 뒤 시작하는 판정부터 같은 구성을 이상으로 판정합니다. 이미 정상으로 기록된 같은 구성의 판정은 다시 판정하지 않습니다.");
+  await act(async () => admin.renderer.root.findByType(RuleSaveDialog).props.onCancel());
+  await act(async () => exact(admin, "정상 프로토콜에 추가")[0].props.onClick());
+  await wait(() => admin.router.state.location.pathname === "/detection/rules/protocols/IF_SYN_CARD", "add opens the protocol detail");
+  assert.deepEqual(admin.router.state.location.state, { returnTo: "/analysis/d/d-s1",
+    alertStages: { decisionId: "d-s1", compositionKey: v2.compositionKey, stages: v2.stages, processCount: 3 } });
+  await admin.cleanup();
+
+  // 이미 반영된 구성(모든 단계 정의 같음 + 조합 있음) → 상태 배지, 명령 없음
+  current = ruleSet(cardEntry([...registered.slice(0, 1), { ...registered[1], adapterType: "DB.WRITER" }, { processId: P(3), dependsOn: P(2), adapterType: "HTTP", channelId: "CH_C" }],
+    [[P(1), P(2), P(3)]]));
+  const added = await mount("/analysis/d/d-s1", "admin");
+  await wait(() => text(added.renderer.toJSON()).includes("정상 프로토콜에 추가됨"), "resolution badge");
+  assert.equal(exact(added, "이상으로 확정").length, 0);
+  await added.cleanup();
+
+  // 비교할 단계가 0개: 표 대신 문장
+  routes = stageRoutes("d-s2", stageDetail("d-s2", { ...v2, kind: "interface_new", interfaceId: "IF_SYN_NEW", protocolRuleId: null, compositionKey: null, stages: [], processCount: null }));
+  const none = await mount("/analysis/d/d-s2", "user");
+  await wait(() => none.shown().includes("등록되지 않은 인터페이스 확인 필요"), "interface_new box");
+  assert.ok(none.shown().includes("비교할 단계가 없음(모두 보조 단계)") && none.shown().includes("PROCESS_COUNT · 없음"));
+  assert.equal(none.renderer.root.findAll((node) => node.type === "tr" && node.props["data-review-stage"] !== undefined).length, 0);
+  await none.cleanup();
+}
+
 // 5g) AI 판정 근거 요약 카드(서버 evidenceSummary): 판정 상세 본문 첫 블록(Process Flow 위), 블록 순서(한 줄 요약 → 문단 → 표 → 확인할 것 → 고정 안내),
 // 문자열 그대로(문단 = 문장을 공백 한 칸으로 이음), 행이 없는 표는 없음, ML 표가 빈 이유 한 줄, 묶음 구성원 들여쓰기·참가자 사이에만 구분선.
 // 응답은 공용 시험 벡터의 기대값 그대로다. 옛 설명 패널(요청 버튼·결과)은 없다.
@@ -1649,4 +1727,4 @@ assert.equal(requested.some((r) => r.path.startsWith("/api/anomaly/events/")), f
 assert.ok(requested.every((r) => r.path.startsWith("/api/")), "only same-origin API paths");
 console.log("analysis page QA passed: default risk view, result/risk/workflow sidebar and view switch, admin-only outcome sub items under 완료 and basis select (URL + API), unread dot, risk cell, row links, search URL, SSE cursor with interim events "
   + "and single refetch, error/empty states, detail/timeline/evidence, process flow tree, read mark, workflow transitions and 409, admin 로그 분류하기 dialog (save then change, save failure keeps state, change failure keeps dialog, no double save, no close while pending), records in the timeline, list cause line, "
-  + "v4 method tables, evidence summary card first (blocks, tables, group rows, names kept whole), automatic polish request once (pending polling, polished paragraph swap, silent failure, no request for normal/demo/interim/not requestable), protocol alert explanation (admin + protocolReview only, alert target, result/failure), 404, job→decision redirect, legacy address");
+  + "v4 method tables, evidence summary card first (blocks, tables, group rows, names kept whole), automatic polish request once (pending polling, polished paragraph swap, silent failure, no request for normal/demo/interim/not requestable), protocol alert explanation (admin + protocolReview only, alert target, result/failure), protocol stage review box v2 (table, admin commands, resolution, no stages), 404, job→decision redirect, legacy address");

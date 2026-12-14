@@ -1,4 +1,5 @@
 import { httpClient } from "@/services/api/client";
+import { readProtocolReviewV2, type ProtocolReviewV2 } from "@/features/detection/rules/protocols/protocolReview";
 
 /**
  * 사용자별 설정·알림 API(contracts/notifications.md) 요청·응답. 명시한 필드만 복사하고 형식이 틀린 항목은 버린다(필수 머리 값이 틀리면 오류).
@@ -55,6 +56,8 @@ export type IncidentNotification = Base & {
 export type ProtocolNotification = Base & {
   type: "protocol";
   reason: "first_seen";
+  /** 1 = 이전 형식(채널 경로) 알림(응답에서는 protocol.reviewVersion). 예전 서버는 키가 없다(= 1). */
+  reviewVersion: 1;
   protocol: {
     kind: "path_unmatched" | "interface_unregistered";
     interfaceId: string;
@@ -68,6 +71,24 @@ export type ProtocolNotification = Base & {
     /** kept = [이상 유지], added = 현재 룰 세트에 있음(옛 알림 "추가됨"), null = 처리 전. */
     resolution: "kept" | "added" | null;
     keptAt: string | null;
+    processId: string | null;
+    transactionId: string | null;
+  };
+};
+/**
+ * 단계 구성 확인 알림(protocol-settings-ui.md 5.1절, notifications.md protocol 항목 v2): (인터페이스, 구성 키)마다 1개. 정상 판정에 붙은 확인 요청이다.
+ * `resolution`은 서버가 읽을 때 현재 룰 세트와 대조한 값(added = 정상 프로토콜에 추가됨, confirmed = 이상으로 확정됨, null = 처리 전).
+ */
+export type ProtocolStageNotification = Base & {
+  type: "protocol";
+  reason: "first_seen";
+  reviewVersion: 2;
+  protocol: Omit<ProtocolReviewV2, "ruleSetRevision"> & {
+    ruleSetRevision: number | null;
+    /** 가장 최근 판정(판정 상세 주소). */
+    decisionId: string;
+    decisions: number;
+    resolution: "added" | "confirmed" | null;
     processId: string | null;
     transactionId: string | null;
   };
@@ -96,7 +117,8 @@ export type TrendNotification = Base & {
   reason: "opened";
   trend: { episodeId: string; sourceId: string; adapterType: string; processId: string; openedAt: string; status: "open" | "closed"; anomalousTicks: number };
 };
-export type NotificationItem = DecisionNotification | IncidentNotification | ProtocolNotification | JobNotification | TrendNotification;
+export type NotificationItem = DecisionNotification | IncidentNotification | ProtocolNotification | ProtocolStageNotification | JobNotification | TrendNotification;
+export type AnyProtocolNotification = ProtocolNotification | ProtocolStageNotification;
 export type NotificationList = {
   latestSeq: string;
   /** 작업 알림 대상 중 가장 늦은 종료 시각(모두 읽음 jobsThrough로 보냄). 작업 알림이 없거나 꺼졌으면 null. */
@@ -177,14 +199,25 @@ export const parseNotificationItem = (value: unknown): NotificationItem | null =
     return { ...base, type: "incident", reason, incident: { ...risk, id: i.id, openedAt: str(i.openedAt), memberDecisions: i.memberDecisions as number,
       criteria: { kind: str(criteria.kind), value: str(criteria.value), longValue: criteria.longValue === true } } };
   }
-  if (value.type === "protocol" && obj(value.protocol) && /^protocol:[0-9a-f]{64}$/.test(value.key) && value.reason === "first_seen") {
+  // 알림 모양 판별 값 reviewVersion은 protocol 객체 안에 있다(API 구현 — notificationReadModel protocolOf). 키가 없는 예전 응답은 1.
+  const reviewVersion = obj(value.protocol) ? value.protocol.reviewVersion : undefined;
+  if (value.type === "protocol" && obj(value.protocol) && /^protocol:[0-9a-f]{64}$/.test(value.key) && value.reason === "first_seen" && reviewVersion === 2) {
+    // v2(5.1절): 근거 판별과 같은 규칙(version 키 대신 reviewVersion) + 묶음 필드.
+    const p = value.protocol;
+    const review = readProtocolReviewV2({ ...p, version: 2 });
+    if (!review || typeof p.decisionId !== "string" || !p.decisionId || !Number.isInteger(p.decisions) || (p.decisions as number) < 1) return null;
+    return { ...base, type: "protocol", reason: "first_seen", reviewVersion: 2, protocol: { ...review, decisionId: p.decisionId, decisions: p.decisions as number,
+      resolution: oneOf(p.resolution, ["added", "confirmed"] as const), processId: str(p.processId), transactionId: str(p.transactionId) } };
+  }
+  if (value.type === "protocol" && obj(value.protocol) && /^protocol:[0-9a-f]{64}$/.test(value.key) && value.reason === "first_seen"
+    && (reviewVersion === undefined || reviewVersion === 1)) {
     const p = value.protocol;
     const kind = oneOf(p.kind, ["path_unmatched", "interface_unregistered"] as const);
     const channels = Array.isArray(p.channels) && p.channels.length > 0 && p.channels.every((item) => typeof item === "string") ? (p.channels as string[]) : null;
     const pathKey = str(p.pathKey);
     if (!kind || typeof p.interfaceId !== "string" || !p.interfaceId || typeof p.decisionId !== "string" || !p.decisionId
       || (pathKey === null) !== (channels === null) || !Number.isInteger(p.decisions) || (p.decisions as number) < 1) return null;
-    return { ...base, type: "protocol", reason: "first_seen", protocol: { kind, interfaceId: p.interfaceId, pathKey, channels, routesReason: str(p.routesReason),
+    return { ...base, type: "protocol", reason: "first_seen", reviewVersion: 1, protocol: { kind, interfaceId: p.interfaceId, pathKey, channels, routesReason: str(p.routesReason),
       protocolRuleId: str(p.protocolRuleId), decisionId: p.decisionId, decisions: p.decisions as number,
       resolution: oneOf(p.resolution, ["kept", "added"] as const), keptAt: str(p.keptAt), processId: str(p.processId), transactionId: str(p.transactionId) } };
   }

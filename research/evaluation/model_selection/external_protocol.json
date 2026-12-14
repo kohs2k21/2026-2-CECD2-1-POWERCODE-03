@@ -1,0 +1,148 @@
+{
+  "version": "model-selection-external-v2",
+  "note": "External data settings (plan 4). Kept apart from protocol.json so the hashed part of protocol.json does not change. A dataset's run setting hashes the shared sections (version, training, thresholds, scoring) and its own datasets.<name> block only (common.external_sha); the descriptive tables (note, structureMap, typeMap, metricSubstitutes) are not hashed. No customer values here; public-data facts only.",
+  "training": {
+    "scopes": {
+      "normal_only": "MAIN (plan 4): the model fits the training units labelled normal (not excluded); row centering medians come from those rows; main threshold = normalRate1pct. Same conditions as the main evaluation (fit on normal data, threshold on non-injected units)",
+      "unlabeled_all": "SENSITIVITY: every training unit, labels NOT used (attack rows stay in, as an unsupervised model would see them); main threshold = rate1pct"
+    },
+    "labelUse": "labels only pick the normal units of normal_only; they never choose settings or models (the setting of a model is chosen on synthetic tuning events in the main evaluation)",
+    "trainCap": "the model's own trainCap (models.py), seeded sample like the main evaluation"
+  },
+  "thresholds": {
+    "segment": "tune (thresholds come from the tuning segment only; evaluation is scored with them)",
+    "labelBlind": {
+      "rate1pct": "alert share of every non-excluded tuning unit <= alertRate (labels not used) - main threshold of unlabeled_all",
+      "budget24": "grouped alerts of every non-excluded tuning unit <= budgetPerDay per day with the same 1% share cap and grouping as the main evaluation (labels not used; datasets with time only)"
+    },
+    "labelAware": {
+      "normalRate1pct": "alertRate of the tuning units labelled normal (like the main evaluation's non-injected units) - main threshold of normal_only",
+      "normalBudget24": "grouped alerts of the tuning units labelled normal (datasets with time only)"
+    },
+    "alertRate": 0.01,
+    "budgetPerDay": 24,
+    "groupingGapMinutes": 10
+  },
+  "scoring": {
+    "unitLabel": "1 = in-scope anomaly (see typeMap), 0 = normal; out-of-scope and unmapped labels are excluded (protocol scoring.exclusion.outOfScopeLabels)",
+    "metrics": "PR-AUC over non-excluded units (the RQ4 point), unit recall / precision / F1 at each threshold, alert share of normal units, evaluation grouped normal-unit alerts per day (time only), event recall and median delay (time only), unit recall per attack label",
+    "events": "per key, the minutes holding at least one in-scope attack row, grouped like the server (gap <= eventGapMinutes) into [start_bin, end_bin]; caught when an alert of that key has tick in [start + 1, end + W] (same as the main evaluation)"
+  },
+  "metricSubstitutes": {
+    "groupedAlertsPerDay_flowbench": "no time column in the Hugging Face copy: the 1% alert-rate thresholds are used instead of the 24/day grouped budget, and no events / delays exist",
+    "eventRecall_flowbench": "unit (job) recall instead",
+    "nonInjectedAlerts": "alerts on units labelled normal (no injection here)",
+    "elapsedP95_iot_sfc": "window elapsed p95 is estimated from the uniform row sample (arrivals, completions and failures are exact counts of every row)"
+  },
+  "structureMap": [
+    {"esb": "PROCESS row (row unit)", "flowbench": "one job of a workflow run", "iot_sfc": "one conn row (sampled)", "use": "row frame unit"},
+    {"esb": "elapsed_ms (END - START)", "flowbench": "runtime", "iot_sfc": "duration (s -> ms)", "use": "row input; RQ3 delay statistic; row_rule baseline value"},
+    {"esb": "other row inputs (counts, error ratio, predecessor gap)", "flowbench": "queue_delay, wms_delay, post_script_delay, stage_in_delay, stage_out_delay", "iot_sfc": "orig_bytes, resp_bytes, orig_pkts, resp_pkts", "use": "row input only (no pair in RQ3)"},
+    {"esb": "adapter_type (row centering group)", "flowbench": "workflow (one model per workflow)", "iot_sfc": "proto", "use": "row centering group, row_rule group"},
+    {"esb": "key (adapter_type, process_id)", "flowbench": "no mapping (no job type / time in the Hugging Face copy)", "iot_sfc": "(proto, service)", "use": "window key"},
+    {"esb": "1-minute bin arrivals (START minute)", "flowbench": "no mapping", "iot_sfc": "conn rows by ts minute", "use": "window arrivals; RQ3 count statistic (arrivals_5)"},
+    {"esb": "completions / elapsed at END minute", "flowbench": "no mapping", "iot_sfc": "ts + duration minute (no duration -> ts minute, no elapsed)", "use": "window completions, elapsed"},
+    {"esb": "STATUS = F (failure)", "flowbench": "no mapping", "iot_sfc": "conn_state in failureConnStates", "use": "window fail rate"},
+    {"esb": "STATUS other than S (real-failure exclusion)", "flowbench": "no mapping", "iot_sfc": "out-of-scope / unmapped attack labels", "use": "exclusion mask"}
+  ],
+  "typeMap": {
+    "sudden_spike_count": {"flowbench": "no mapping", "iot_sfc": "flood / DDoS / DoS labels (labelClasses designType sudden_spike_count); RQ4: window frame only, the row frame cannot see a count-only spike", "rq3": "judged by IoT-SFC (not run this time: cannot judge); the customer burst day is a reference source only (cause unconfirmed; its keys were chosen for a burst multiple >= 2, so it always looks like a spike)"},
+    "sudden_spike_count_elapsed": {"flowbench": "no mapping", "iot_sfc": "same rows as sudden_spike_count (the external data does not tell the count-only and count+elapsed variants apart); RQ4 (row, iot_sfc) uses this cell only and is a reference, not a main value (flood rows get shorter connections, the opposite direction)", "rq3": "pooled with sudden_spike_count"},
+    "feature_mismatch": {"flowbench": "label 1 = resource-limit injection (cpu / hdd limits slow some jobs)", "iot_sfc": "no mapping", "rcaeval_re2": "Online Boutique spans of the root-cause service and their callers after the injection (cpu, mem, disk, delay, loss, socket faults); main value over all six, delay / socket / mem / loss (clear shift in the probe) as a sensitivity", "rq3": "judged (FlowBench runtime); RCAEval RE2 span elapsed is a reference source"},
+    "gradual_drift": {"flowbench": "no mapping (decided): label 1 shows only the state after a slowdown, not the gradual rise", "iot_sfc": "no mapping", "rq3": "cannot judge (no external counterpart)"},
+    "zero_drop": {"flowbench": "no mapping", "iot_sfc": "no mapping", "rq3": "cannot judge (no external counterpart)"},
+    "slowloris": {"iot_sfc": "in scope for detection (a DoS attack) but no design type: holds connections open; resembles connection exhaustion, not a spike - left out of RQ3"},
+    "outOfScope": {"iot_sfc": "scan, brute force, spoofing, sniffing, malformed packets, camera attacks: excluded from scoring and threshold search, counted"}
+  },
+  "datasets": {
+    "flowbench": {
+      "source": "Hugging Face dataset cshjin/poseidon (FlowBench / PoSeiDon), parquet configs without the _v2 suffix",
+      "licenseAsFound": "dataset card on Hugging Face says MIT; the plan recorded CC BY 4.0 for the GitHub data - both permissive, keep both notes",
+      "format": "column text = 'wms delay is <v> queue delay is <v> runtime is <v> post script delay is <v> stage in delay is <v> stage out delay is <v> ', column label = 0/1",
+      "workflows": ["1000genome", "casa_nowcast_full", "casa_wind_full", "eht_difmap", "eht_imaging", "eht_smili", "montage",
+                    "predict_future_sales", "pycbc_inference", "pycbc_search", "somospie", "variant_calling"],
+      "splits": {"train": "train", "tune": "validation", "eval": "test"},
+      "columns": ["runtime", "queue_delay", "wms_delay", "post_script_delay", "stage_in_delay", "stage_out_delay"],
+      "elapsedColumn": "runtime",
+      "labels": {"0": {"class": "normal"}, "1": {"class": "in_scope", "designType": "feature_mismatch", "name": "resource_limit"}},
+      "frames": ["row"],
+      "missingValues": "NaN -> the training median of the column (then centered by the training median like input A)",
+      "limits": "no run id, job type or time column: the run-level split of plan 4 is not possible (the published train / validation / test split is used), there is no window frame, no events, no grouped daily budget, and the anomaly kind (cpu or hdd limit) is not given"
+    },
+    "iot_sfc": {
+      "source": "Mendeley Data 10.17632/j9xffc2psb.6, file iot_dataset_complete.zip (read inside the zip, never extracted)",
+      "license": "CC BY 4.0",
+      "runThisTime": false,
+      "verification": "NOT RUN in this evaluation (the file was not received): the code is kept but was checked on an invented zip only, never on the real zip - column and label names unconfirmed. `run_eval --bundle external` runs it only with --datasets iot_sfc",
+      "zipEntryPattern": "\\.csv$",
+      "columns": {"ts": "ts", "duration": "duration", "proto": "proto", "service": "service", "connState": "conn_state",
+                  "numeric": ["duration", "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts"]},
+      "rowFilter": null,
+      "tsTimezone": "UTC",
+      "labelColumnCandidates": ["attack_type", "Attack_type", "attack", "attack_name", "attack_category", "category", "label", "Label", "class"],
+      "labelClasses": [
+        {"pattern": "(?i)^\\s*(normal|benign|background|legitimate|none|0)\\s*$", "class": "normal", "designType": null},
+        {"pattern": "(?i)slow.?loris", "class": "in_scope", "designType": null, "name": "slowloris"},
+        {"pattern": "(?i)(flood|ddos|(^|[^a-z])dos([^a-z]|$))", "class": "in_scope", "designType": "sudden_spike_count"},
+        {"pattern": "(?i)(scan|brute|spoof|sniff|malform|camera|arp|mitm|recon|password)", "class": "out_of_scope", "designType": null}
+      ],
+      "unmappedLabel": "any other label: excluded from scoring like out-of-scope, counted per label in the reduce manifest so the table can be extended",
+      "failureConnStates": ["S0", "REJ"],
+      "sample": {"rate": 0.05, "seed": 20261210, "note": "uniform row sample of every label class (labels not used to choose rows); row-frame units and window elapsed come from it"},
+      "chunkRows": 1000000,
+      "maxDerivedMB": 900,
+      "estimateRows": 200000,
+      "split": {"mode": "day_fractions", "fractions": {"train": 0.5, "tune": 0.2, "eval": 0.3},
+                "note": "distinct active days (Asia/Seoul calendar days of the UTC minute bins, as in the main evaluation) in time order; an explicit split file (--iot-splits, outside Git) overrides"},
+      "lookbackMinutes": 30,
+      "eventGapMinutes": 10,
+      "windowLabel": "a (key, tick) is in-scope when its window [t-W, t) holds >= 1 in-scope attack row of that key (arrival minute); otherwise excluded when it holds an out-of-scope or unmapped attack row; otherwise normal",
+      "rowLabel": "a sampled row is in-scope when its label class is in_scope, excluded when out_of_scope or unmapped",
+      "targetKeys": "the main evaluation's rule (reference median and expectedCountW >= 5, rows in the segment) decides the window units AND the scored rows of tuning and evaluation",
+      "frames": ["row", "window"],
+      "windowReference": "window: the server key reference (median / MAD / expected count) and the sequence scaling come from every training-day row in both scopes (the server has no labels)",
+      "windowLabelCaution": "a window unit is in-scope while [t-W, t) holds an attack row, so unit recall also counts the W minutes after an attack ends; compare event recall with the main evaluation, not unit recall",
+      "teamResult": "another team's experiment on this data is not directly comparable: it scored every attack (here flood / DoS only) with other inputs"
+    },
+    "rcaeval_re2": {
+      "source": "Hugging Face dataset phamquiluan/RCAEval (parquet copy of the Zenodo release 10.5281/zenodo.14590730), RE2 suite, Online Boutique cases (folders re2ob_*) only",
+      "license": "Hugging Face card and GitHub repository phamquiluan/RCAEval: MIT (Copyright (c) 2024 Luan Pham); Zenodo release: CC BY 4.0. Not redistributed here, results only",
+      "citation": "Pham, Zhang, Ha, Salim, Zhang, 'RCAEval: A Benchmark for Root Cause Analysis of Microservice Systems with Telemetry Data', WWW 2025 Companion, pp. 777-780",
+      "fetch": {"endpoint": "https://huggingface.co", "repo": "phamquiluan/RCAEval", "revision": "main",
+                "topFiles": ["cases.parquet", "README.md"], "maxBytes": 1000000000,
+                "note": "only the index, the card and per Online Boutique case traces.parquet + inject_time.txt (about 0.88 GB); the commit actually read is written to _fetch_manifest.json"},
+      "indexFile": "cases.parquet",
+      "indexDataset": "RE2-OB",
+      "casePrefix": "re2ob_",
+      "tracesFile": "traces.parquet",
+      "injectFile": "inject_time.txt",
+      "units": {"startTime": "unix microseconds (UTC)", "duration": "microseconds -> elapsed_ms = duration / 1000", "injectTime": "unix seconds"},
+      "faults": ["cpu", "mem", "disk", "delay", "loss", "socket"],
+      "split": {"train": 1, "tune": 2, "eval": 3},
+      "splitRule": "by repetition of the same (root-cause service, fault); a (service, fault) without exactly repetitions 1, 2, 3 is left out; a case with time_end - inject_time < minMinutesAfterInject minutes in the index is left out (expected: checkoutservice cpu_2 and mem_2); left-out cases are counted in every result",
+      "minMinutesAfterInject": 10,
+      "group": "fault kind (the five root-cause services of a fault pooled), like a FlowBench workflow",
+      "key": "(serviceName, operationName)",
+      "adapter": "serviceName",
+      "features": ["elapsed_ms", "error_ratio", "elapsed_key_centered", "predecessor_gap_ms", "no_predecessor"],
+      "featureRules": {
+        "elapsed_ms": "duration / 1000 minus the training median of its service",
+        "error_ratio": "1 when statusCode is set and not 0, else 0 (empty = 0), minus the training median of its service",
+        "elapsed_key_centered": "elapsed minus the training median of its key (unseen key -> service median)",
+        "predecessor_gap_ms": "previous sibling span (same trace, same parent, ordered by start then span id) end -> this span's start in ms; none -> 0",
+        "no_predecessor": "1 when there is no previous sibling (first child or root span), else 0"
+      },
+      "leftOutColumns": "row input A count columns (total, success, error, retry): no pair, one span = one call (always 1 / 1 / 0 / 0)",
+      "centering": "medians from the training repetition only: normal spans (normal_only) or every span (unlabeled_all)",
+      "labels": {
+        "inScope": "feature_mismatch: spans starting at or after the injection that belong to the root-cause service or are the direct parent (caller) of a root-cause span",
+        "normal": "spans ending at or before the injection",
+        "excluded": "every other span after the injection (indirect effects, neither normal nor anomaly) and spans crossing the injection time"
+      },
+      "sample": {"seed": 20261210, "trainRows": 300000, "tuneRows": 100000, "evalNormalRows": 100000, "evalAnomalyRows": 50000,
+                 "note": "seeded uniform samples per fault kind: normal_only train / tune among normal spans, unlabeled_all train / tune among every span (labels not read), eval = normal spans + in-scope spans (both scopes the same); sample positions are mapped back to row numbers"},
+      "frames": ["row"],
+      "limits": "row frame only (a case lasts about 24 minutes: no 30-minute window); feature mismatch only (no spike, zero drop or gradual drift counterpart: load is fixed, near-zero minutes are trace collection gaps); no time-based budget or events (24-minute cases); the Train Ticket cases are not used (key sets differ per case, many parents missing)"
+    }
+  }
+}

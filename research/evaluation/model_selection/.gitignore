@@ -1,0 +1,15 @@
+runs/
+cache/
+*.parquet
+*.joblib
+*.npy
+splits*.json
+!protocol.json
+# external data and samples (never in Git): score arrays, IoT-SFC reduced folders, customer burst samples
+*.npz
+reduce_manifest.json
+iot_reduced/
+iot_sfc_reduced/
+external_data/
+customer_burst*
+burst*.json

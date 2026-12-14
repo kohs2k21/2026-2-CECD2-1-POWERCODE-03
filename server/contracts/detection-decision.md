@@ -161,6 +161,7 @@
   - `hard:transaction-failed`: `transaction-failed-v1`, "거래 실패" / "거래 STATUS = F, 응답 코드가 0000·S·없음이 아님", severity `{"byCode": {}, "default": "warning"}`(키는 거래 행 응답 코드, T의 `riskLevel` = `byCode[응답 코드]`, 없으면 `default`), 결과 코드 `HARD_TRANSACTION_FAILED`
   - `hard:unregistered-interface`: `unregistered-interface-v1`, "등록되지 않은 인터페이스" / "프로토콜 설정에 없는 인터페이스의 거래(켜진 프로토콜 항목이 1개 이상일 때만)", severity `"critical"`, 결과 코드 `PROTO_INTERFACE_UNREGISTERED`(위 `HARD_<KEY>` 규칙의 예외 — 프로토콜 코드 계열, protocol-rules.md 5.2)
   - 두 규칙은 스냅샷에 없으면 꺼짐, v1·v2 행에 있으면 시도 실패 `relation_rules_require_v3`(relation-rules.md 8절)
+  - 룰 세트 v5(12/14, rule-set.md v5 절)의 `hard:unregistered-interface`: 처음 보는 인터페이스를 T가 아니라 N + 확인 필요(`evidence.protocolReview` v2 `interface_new`)로 낸다 — [총괄 결정 12/14, 사용자 확인 대기], protocol-rules.md 15절. 룰 세트 v5 판정의 이 방법 결과는 `methodVersion` `unregistered-interface-v2`(보류 포함), v1~v4 판정은 `unregistered-interface-v1` 그대로. 내장 목록의 `methodVersion`은 `unregistered-interface-v1`로 둔다(저장된 하드룰 항목 대조 `hard_rule_version_unknown`과 API 저장 위험도 읽기가 목록 값에 기대므로). v5에서 이 방법은 T를 내지 않아 `severity`는 판정에 쓰이지 않는다
 
 ### 4.4 룰 세트 v3 하드룰 — 관계 규칙·프로토콜 규칙 [제안 — 정본 relation-rules.md·protocol-rules.md]
 
@@ -169,7 +170,9 @@
 | `hard:rel-<8 hex>`(kind `precedes`) | `relation-precedes-v1` | `REL_PRECEDES` | 규칙 `severity` | relation-rules.md 3.1 |
 | `hard:rel-<8 hex>`(kind `message_handoff`) | `relation-message_handoff-v1` | `REL_MESSAGE_HANDOFF` | 규칙 `severity` | relation-rules.md 3.1 |
 | `hard:rel-<8 hex>`(kind `required_step`) | `relation-required_step-v1` | `REL_REQUIRED_STEP` | 규칙 `severity` | relation-rules.md 3.1 |
-| `hard:proto-<8 hex>` | `protocol-path-v1` | `PROTO_PATH_UNMATCHED` | 항목 `severity` | protocol-rules.md 5.2 |
+| `hard:proto-<8 hex>`(이전 형식 항목 `paths`) | `protocol-path-v1` | `PROTO_PATH_UNMATCHED` | 항목 `severity` | protocol-rules.md 5.2 |
+| `hard:proto-<8 hex>`(새 형식 항목 `stages`, 룰 세트 v5, 12/14) | `protocol-stages-v1` | `PROTO_STAGES_CONFIRMED_ANOMALY`(관리자가 [이상으로 확정]한 구성만 T. 처음 보는 구성은 N + `protocolReview` v2) | 항목 `severity` | protocol-rules.md 14·16절 |
+| `hard:unregistered-interface`(룰 세트 v5, 12/14) | `unregistered-interface-v2` | 없음(T를 내지 않음 — N + `protocolReview` v2 `interface_new`, 입력 상한·없음 값·인터페이스 모름은 보류) | — | protocol-rules.md 15절 [총괄 결정 12/14, 사용자 확인 대기] |
 
 - `allowed_branch` kind는 정보 표시만(방법이 아니라 relationNotes). 판정 kind 셋과 프로토콜 항목은 하드 대분류에 들고 T면 등급 '이상'(8절)
 - 거래 행이 와야 판정할 수 있는 결과(수집 미완료 보류·적용 안 함·`deferred_to_transaction`)는 방법 결과가 아니라 evidence `relationNotes`에 두고 n에 넣지 않는다(relation-rules.md 3.3·5절). 그 밖의 보류(데이터 문제·입력 상한)는 방법 결과 `not_ready` + 기존 cause(11.6) + `evidence: [{reason}]`
@@ -579,7 +582,7 @@
 | `outcomes` | `{classificationVersion}`. 방법별 원인은 `methodResults[].cause`에 둠(중복 저장 안 함) | 계측 포함 [확정 10/21 Q8], 배치 [제안 D6] |
 | `relationInputs` | 룰 세트 v3. 관계 입력을 읽은 판정만(관계 규칙·`hard:transaction-failed`가 선택됐거나 프로토콜 기능이 켜짐). `{readAt, transaction, processes:[{observationId, revisionNo}], messages:[…], truncated, messagesTruncated}`, `transaction` = null 또는 `{executions, ambiguous, arrivalConfirmed, observationId, revisionNo}`. 관측 참조만, 원천 값 없음 | [제안] relation-rules.md 3.2 |
 | `relationNotes` | 룰 세트 v3. `relationInputs`가 있는 판정에 항상(없으면 `[]`). 항목 `{ruleId, kind, result, reason, waitingFor}` — 수집 미완료 보류(`held`)·적용 안 함(`not_applicable`)·정보 기록(`deferred_to_transaction`·`observed`·`not_in_pattern`). 방법 결과가 아니라 종합·n에 영향 없음. 순서 내장 → 관계 → 프로토콜 | [확정 11/12 사용자 — 수집 미완료 보류만 예외로 이 키], 모양 [제안] relation-rules.md 5절 |
-| `protocolReview` | 룰 세트 v3. 그 판정의 프로토콜 방법(`hard:proto-*`·`hard:unregistered-interface`)이 최종 결과 T일 때만. 알림 근거(채널 경로·pathKey·끝점 등) | [제안] protocol-rules.md 5.3 |
+| `protocolReview` | 룰 세트 v3. `version` 1: 그 판정의 프로토콜 방법(이전 형식 `hard:proto-*`·v1~v4 `hard:unregistered-interface`)이 최종 결과 T일 때만. 알림 근거(채널 경로·pathKey·끝점 등). `version` 2(룰 세트 v5, 12/14): 새 형식 `hard:proto-*` 또는 v5 `hard:unregistered-interface`가 확인 필요·참고 review를 내고 최종 결과가 `succeeded`·`anomalous: false`일 때만(정상 판정에 붙는 알림 근거 — 종류 `stage_changed`·`combination_new`·`interface_new`, 구성 키·단계·보조 단계·`PROCESS_COUNT`). 한 판정에 많아야 하나 | [제안] protocol-rules.md 5.3(v1)·17절(v2) |
 | `relationRecheck` | 재판정 판정만. `{recheckedDecisionId, transactionObservationId}`(다시 판정한 첫 판정, 도착을 확정한 거래 행). 재판정 판정은 다시 재판정 대상이 되지 않음(1회) | [제안] relation-rules.md 6.4·6.5 |
 | v3 투영 `rules[]`·`ruleSeverities`(11.3) | `hard:rel-*`·`hard:proto-*`·`hard:unregistered-interface`는 넣지 않음(v3 판독기가 모르는 방법, 근거는 `methodResults`). `hard:transaction-failed`는 내장 규칙으로 들어감 | [제안] relation-rules.md 9절·protocol-rules.md 5.2 |
 
@@ -619,6 +622,7 @@
 
 - `failureCode` 허용 목록: `invalid_rule_definition`, `invalid_threshold`, `invalid_score`, `artifact_invalid`, `exception`(그 외) [제안 D6]
 - 룰 세트 v3 방법 결과 보류는 **새 cause를 만들지 않고** 위 닫힌 집합 + `evidence: [{"reason": "<세부 사유>"}]`로 남긴다: `input_missing`(`transaction_id_missing`·`depend_process_id_missing`·`message_id_missing`·`transaction_status_missing`·`interface_absent` 등), `input_invalid`(`transaction_row_ambiguous`·`precedes_ambiguous`·`message_link_ambiguous`·`chain_broken` 등), `capacity`(`graph_truncated` 등). 사유 목록 정본은 relation-rules.md 5절 표·protocol-rules.md 3.4
+- 룰 세트 v5(12/14, rule-set.md v5 절·protocol-rules.md 12절): 프로토콜 새 형식 보류 사유 — `input_missing`(`stage_value_absent`·`process_count_absent`·`stages_incomplete`), `input_invalid`(`stage_ambiguous`·`process_count_mismatch`), `capacity`(`stages_too_many`). 새 cause는 없다. 시도 실패 코드 추가: v1~v4 행의 새 형식 항목·`protocolOptions` 키 `protocol_stages_require_v5`, `protocolOptions` 판독 실패 `invalid_rule_set_snapshot:protocolOptions`(새 형식 항목 판독 실패는 기존 `invalid_protocol_rule:<id>`)
 - 룰 세트 v4(12/13, rule-set.md v4 절): 창 변화 규칙 `trendRules[]`는 PROCESS 행 판정 방법이 아니다(방법 결과·n·k·등급에 들지 않음, 판정은 trend-decision.md 17절). 행 판정 경로의 시도 실패는 v1~v3 행에 `trendRules` 키가 있을 때 `trend_rules_require_v4` 하나뿐이고, 창 규칙 항목 판독 실패는 행 판정을 멈추지 않는다
 - 시도 실패 코드(판정 행 없음, `run_jobs` 실패 문자열) — 룰 세트 v3 추가분 [제안 — 정본 protocol-rules.md 10절 1단계·relation-rules.md 3.4·6.5]: 저장 검증을 거치지 않은 스냅샷 `relation_rule_kind_unknown:<id>`·`invalid_relation_rule:<id>`·`invalid_protocol_rule:<id>`·`invalid_soft_rule_scope:<id>`·`hard_rule_version_unknown:<id>`·`invalid_hard_rule_severity:<id>`·`invalid_rule_set_snapshot:<relationRules|protocolRules>`, v1·v2 행의 v3 전용 요소 `relation_rules_require_v3`·`protocol_rules_require_v3`, 저장소·그래프 불변 조건 위반 `relation_focus_unavailable`·`relation_graph_inconsistent`·`relation_transaction_columns_mismatch`, 재판정 참조 이상 `relation_recheck_reference_invalid`. 방어용(정상 경로에 없음) `rule_set_v3_unsupported:<id>`(판정 계획에 실행기 없는 하드룰)·`relation_inputs_required`·`transaction_failed_without_transaction_row`. 기존 `hard_rule_unknown:<id>`·`duplicate_method_id`·`rule_set_hash_mismatch`·`hard_rule_selection_mismatch`는 v3 행에도 그대로
 - 지표 정의(방법·대분류·종합 공통, 최종 판정 행 기준): 시도 A = 활성, 결정 D = `anomalous`가 boolean, 이상 H = `true`, 미판정 U = `null`. 판정 미생성은 `run_jobs` failed로 따로 센다 [제안 D6]
@@ -869,6 +873,7 @@
 
 ## 이력
 
+- 2026-12-14: 프로토콜 단계 구성(룰 세트 v5, protocol-rules.md 0·11~21절) 반영 — 4.3 `hard:unregistered-interface` v5 갈래(`unregistered-interface-v2`, 처음 보는 인터페이스 = N + 확인 필요, [총괄 결정 12/14, 사용자 확인 대기]), 4.4 새 형식 행(`protocol-stages-v1`·`PROTO_STAGES_CONFIRMED_ANOMALY`), 11.4 `protocolReview` v2(정상 판정에 붙는 알림 근거), 11.6 새 보류 사유·시도 실패 코드 `protocol_stages_require_v5`·`invalid_rule_set_snapshot:protocolOptions`. 판정 등급·조합 규칙·evidence `schemaVersion` 4는 그대로
 - 2026-11-30: C31 행·6절 두 틀·7.4 저장 검사의 [구현 전] 표기를 뗌 — API 활성 집합 저장(`activeModelSet.ts`)이 틀당 1개·`frame_mismatch`·`active_frame_occupied`·`active_frame_empty`를, "탐지 방법 0개"(활성 집합 변경·룰 세트 저장, `ruleSetStore.ts` `activeModelCount`)가 행 틀 모델 수를 쓴다(#257). 시계열 판정 계약 [trend-decision.md](trend-decision.md) 연결(C31 행·6절 시계열 틀 불일치 기록 형식)
 - 2026-11-28(Detector 구현): 3.1 틀·6절 두 틀(고정·행 경로)·결과 코드·12절 `decision_code`·`anomaly_score`의 [구현 전] 표기를 뗌 — 운영 상태 고정이 스냅샷 `frame`(없으면 `row`)으로 행·시계열 틀을 나누고 행 틀 불일치는 `frame_mismatch` 시도 실패, 행 경로(실행 검사·모델 읽기·행 과제·비교 평가 종합·n_ml)는 행 틀 모델만, ML 결과 코드는 카탈로그 `resultCode`. C31 행·7.4 저장 검사(API 몫)는 [구현 전] 그대로
 - 2026-11-28: 사용자 11/28 결정(이상 ML 두 틀) 반영 — C31 추가, 3.1 시계열 id `ml:trend-<algo>`, 6절 n_ml = 행 틀 모델 수·결과 코드 규칙(`resultCode`, `ML_<KEY>`, 예외 `IF_ANOMALY`)으로 "둘째 모델 추가 전에 정한다" 메모 닫음, 7.4 방법 0개 = 행 판정 방법 0개, 12절 `decision_code`·`anomaly_score` 정합. 표기 [구현 전]. 시계열 판정 계약은 넣지 않음(후속)

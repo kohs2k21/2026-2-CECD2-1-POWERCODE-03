@@ -1,5 +1,5 @@
 Created: 2026-11-12T21:40:00+09:00
-Updated: 2026-11-15T19:20:00+09:00
+Updated: 2026-12-14T15:00:00+09:00
 Author: Claude Code(WebUI builder)
 Status: current — 실험 기능(층 B). Trainer `relation_candidates.py`(결과 계약 `relation-candidates-experimental-2`)·Detector `relation-rules.md`에 맞춤
 
@@ -57,7 +57,7 @@ Status: current — 실험 기능(층 B). Trainer `relation_candidates.py`(결�
 ### 2-1. `GET /api/rule-set/candidates/summary`(관리자) — "추천 n건" 건수 요약(사용자 11/15 결정 1)
 
 - 쿼리 없음(키가 있으면 400 `unknown_candidate_filter`). 권한은 목록과 같다(토큰 없음 401, user 403 `admin_required`)
-- 결과 작업 = 2절과 같은 가장 최근 성공 작업, `latestJob` = 상태 무관 가장 최근 작업. 결과 JSON 전체가 아니라 `candidates`·`thresholdCandidates`·`protocolPathDrafts`만 꺼내 읽는다(그래프·데이터 집계는 읽지 않음). 현재 룰 세트(최대 버전)와 비교해 **아직 없는 것만** 센다
+- 결과 작업 = 2절과 같은 가장 최근 성공 작업, `latestJob` = 상태 무관 가장 최근 작업. 결과 JSON 전체가 아니라 `candidates`·`thresholdCandidates`·`protocolStageDrafts`(12/14 전에는 `protocolPathDrafts`)만 꺼내 읽는다(그래프·데이터 집계는 읽지 않음). 현재 룰 세트(최대 버전)와 비교해 **아직 없는 것만** 센다
 - 응답:
 
 ```json
@@ -67,7 +67,7 @@ Status: current — 실험 기능(층 B). Trainer `relation_candidates.py`(결�
 
 - `counts.anomaly`: 처리 시간 후보 중 `status: candidate`이고 같은 `field` + scope 판정 키(7절 처리 시간 기준, 표시용 `interfaceId` 제외, 꺼진 규칙도 있음으로 봄)의 소프트룰이 없는 것
 - `counts.relation`: 관계 후보 중 `approvable`이고 같은 조건(7절 관계 기준 = 저장 검사 `relation_rule_condition_duplicate`와 같은 정규 조건)의 관계 규칙이 없는 것
-- `counts.protocol`: 관측 경로 초안 인터페이스 중 `status: draft`(근거 부족 제외)이고 아직 프로토콜 항목으로 등록되지 않은(꺼진 항목도 등록으로 봄) 것. 결과에 `protocolPathDrafts` 키가 없으면(옛 결과) 0
+- `counts.protocol`(12/14): 관측 구성 초안 `protocolStageDrafts`(trainer-service.md) 인터페이스 중 `status: draft`(근거 부족 제외)이고 아직 프로토콜 항목으로 등록되지 않은(꺼진 항목·이전 형식 항목도 등록으로 봄) 것. 결과에 `protocolStageDrafts` 키가 없으면(`protocolPathDrafts`만 있는 옛 결과 포함) 0 — 옛 키는 읽지 않는다
 - 결과 없음(작업 없음·성공 작업 없음): `job: null`, 건수 모두 0. 결과 해석은 2·4절과 같은 항목 검사·503 코드(`rule_candidate_contract_unsupported`·`rule_candidate_result_invalid`)와 초안 검사(`protocol_drafts_invalid`·`protocol_drafts_version_unsupported`) — 어느 하나라도 틀리면 건수 전체가 503(0으로 바꾸지 않음). 단 그래프·`data`·`parameters` 모양은 읽지 않으므로 보지 않는다(목록은 503일 수 있음)
 - `ruleSetRevision`: 비교한 룰 세트 버전(화면은 자기가 읽은 버전이 바뀌면 다시 읽는다)
 
@@ -100,7 +100,7 @@ Status: current — 실험 기능(층 B). Trainer `relation_candidates.py`(결�
 
 - 본문(JSON): `{snapshotId, excludeProcessIds?, handoffMismatchSuffixPatterns?}` — Trainer `parse_input` 키. 다른 키·형식 오류 400 `invalid_candidate_job_request`. 상한: 제외 단계 200개·각 200자, 패턴 10개·각 100자(Trainer와 같음), 중복 불가. 정규식 문법 검사는 Trainer(Python 문법)
 - 스냅샷: `data_snapshots` `status='ready'`·`schema_version='process-v1'`가 아니면 409 `snapshot_not_ready`. 원본 id는 스냅샷에서 읽어 입력 `sourceId`로 고정
-- 작업 입력 `input_spec` = `{kind:"recommend_relations", snapshotId, sourceId, excludeProcessIds?, handoffMismatchSuffixPatterns?}`
+- 작업 입력 `input_spec` = `{kind:"recommend_relations", snapshotId, sourceId, excludeProcessIds?, handoffMismatchSuffixPatterns?, protocolOptions}` — `protocolOptions`(12/14, API v5부터 항상)는 작업을 만들 때 현재 룰 세트(최대 버전)의 `protocolOptions` 값 `{auxiliarySuffixes}`(그 행에 없으면 기본값 정렬 `["_DEV","_GW","_STUB"]`, rule-set.md v5.2). 요청 본문 키가 아니다(본문에 있으면 지금처럼 400 `invalid_candidate_job_request`) — `sourceId`처럼 서버가 넣고 `request_hash`에 넣지 않는다. Trainer는 이 키를 API v5보다 먼저 받아야 한다(trainer-service.md)
 - 요청할 수 있는 저장 데이터셋 `GET /api/rule-set/candidates/snapshots`(관리자) — 화면 확인창의 선택지
   - 조건은 위 작업 요청과 같다: `data_snapshots` `status='ready'`·`schema_version='process-v1'`. 만든 시각 최신순(`created_at DESC, id DESC`) 200개. 쿼리 키가 있으면 400 `unknown_candidate_filter`, 저장소 오류 503 `rule_set_storage_unavailable`
   - 응답 `{items: [{id, sourceId, createdAt, readyAt, from, until}]}` — `from`·`until`은 스냅샷 `selection_spec`의 학습 기간(문자열 그대로, 없으면 null), 시각은 UTC 마이크로초 ISO. 한 고객 = 한 원본이라 `sourceId` 필터는 두지 않는다

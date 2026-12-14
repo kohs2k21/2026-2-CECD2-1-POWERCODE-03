@@ -1,5 +1,5 @@
 Created: 2026-10-17T01:49:42+09:00
-Updated: 2026-12-13T23:30:00+09:00
+Updated: 2026-12-14T15:00:00+09:00
 Author: Claude Code (Trainer 세션 builder)
 Status: current
 
@@ -100,13 +100,69 @@ Status: current
 
 - 접수: API `POST /api/rule-set/candidates/jobs`(관리자, [rule-candidates-ui.md](rule-candidates-ui.md) 6절)만 만든다. `run_jobs` v03 training 모양(`queue='training'`·user producer·`requester_role='admin'`·`llm_spec` NULL), 큐 payload `{schemaVersion: 1, jobId, enqueuedAt}`. DB는 migration 021(`job_kind` 값·`run_jobs_v03_contract` training 분기)
 - 꺼내기: `trainer/runner.py` training claim 목록(`job_kinds`)에 포함, 관리자 전용 목록(`_claim_job`)에도 포함 — `requester_role`이 admin이 아니면 시도를 만들지 않고 큐 메시지를 실패 처리(`job_role_not_authorized`, 큐 사유 `job_claim_failed`)
-- 입력 `input_spec`(`trainer/relation_candidates.py` `parse_input`): `snapshotId`(UUID, 필수), `sourceId`(UUID, 선택 — API는 스냅샷의 원천을 넣음), `excludeProcessIds`(문자열 목록, 중복 없음, 선택), `handoffMismatchSuffixPatterns`(Python 정규식 목록, 최대 10개·각 100자·중복 없음·컴파일 가능, 선택 — 생략 시 기본 `-0[0-9]\Z` 1개), `kind`. 그 밖의 키나 형식 위반은 `relation_input_invalid`
+- 입력 `input_spec`(`trainer/relation_candidates.py` `parse_input`): `snapshotId`(UUID, 필수), `sourceId`(UUID, 선택 — API는 스냅샷의 원천을 넣음), `excludeProcessIds`(문자열 목록, 중복 없음, 선택), `handoffMismatchSuffixPatterns`(Python 정규식 목록, 최대 10개·각 100자·중복 없음·컴파일 가능, 선택 — 생략 시 기본 `-0[0-9]\Z` 1개), `protocolOptions`(12/14, 선택 — 아래 `protocolStageDrafts` 절), `kind`. 그 밖의 키나 형식 위반은 `relation_input_invalid`
 - 스냅샷 조건: `data_snapshots.status = ready`이고 `schema_version = process-v1`이어야 한다(아니면 `relation_snapshot_not_ready`). 입력 `sourceId`가 스냅샷 원천과 다르면 `snapshot_conditions_mismatch`. 스냅샷 train 분할 PROCESS 멤버가 0건이면 `recommendation_input_empty`
 - 실행: 읽기 전용 REPEATABLE READ 트랜잭션 하나에서 서버 커서로 PROCESS·TRANSACTION·MESSAGE를 거래 키 순으로 2회 읽는다(실행마다 최신 리비전). 행이 거래 키 순서를 어기면 `relation_stream_order_violation`
 - 출력: 결과 JSON(`run_jobs.result_summary`, `relationContractVersion = relation-candidates-experimental-2`, `experimental: true`)만 남긴다. 새 표·후보 행·룰 세트 변경 없음 — 승인은 룰 세트 저장 경로(관리자)에서 따로 한다
 - 처리 시간 후보 `thresholdCandidates[]`: 같은 단계에 adapter별 묶음이 있으면 adapter 없는 묶음 `{processId}`는 `rejected`(`scope_overlaps_adapter_groups`) — Detector에서 그 adapter 행까지 덮으므로. 항목 모양은 [rule-candidates-ui.md](rule-candidates-ui.md) 4절
-- 결과 끝 키 `protocolPathDrafts`(실험): 인터페이스별 train 분할 관측 채널 경로 초안(경로마다 거래 수·비율·`rare`·`fromBranching`·예시 참조 ≤ 5, 인터페이스 경로 거래 30 미만 `insufficient_evidence`, 자동 채택 없음), 인터페이스별 출력 경로 ≤ 64(거래 수 내림차순, 나머지는 `omittedPaths {paths, transactions}` — 경로별 거래 수 합이라 갈래 거래는 중복될 수 있음, 비율·상태는 자르기 전 기준), 거래 단위 제외 사유별 건수(`excludedReasons`)·행 단위 `transactionIdMissingRows`·`endpoint_mismatch` 정보 건수. 경로 정의·사유·상한은 Detector `protocol-rules.md` 3·9절(`trainer/protocol_paths.py`)
+- 결과 끝 키 `protocolStageDrafts`(12/14, 아래 절)가 프로토콜 초안이다. **`protocolPathDrafts`는 더 만들지 않는다**(12/14 — 옛 작업 결과에만 남아 있고 API·화면은 옛 결과를 "다시 만들기 필요"로 안내, protocol-settings-ui.md 2절). 아래 한 항목은 옛 결과를 읽을 때의 정의다. 결과 머리 `relationContractVersion`(`relation-candidates-experimental-2`)은 바꾸지 않는다(후보 형식은 그대로)
+- (옛 결과) 끝 키 `protocolPathDrafts`(실험): 인터페이스별 train 분할 관측 채널 경로 초안(경로마다 거래 수·비율·`rare`·`fromBranching`·예시 참조 ≤ 5, 인터페이스 경로 거래 30 미만 `insufficient_evidence`, 자동 채택 없음), 인터페이스별 출력 경로 ≤ 64(거래 수 내림차순, 나머지는 `omittedPaths {paths, transactions}` — 경로별 거래 수 합이라 갈래 거래는 중복될 수 있음, 비율·상태는 자르기 전 기준), 거래 단위 제외 사유별 건수(`excludedReasons`)·행 단위 `transactionIdMissingRows`·`endpoint_mismatch` 정보 건수. 경로 정의·사유·상한은 Detector `protocol-rules.md` 3·9절(`trainer/protocol_paths.py`)
 - 거래 행 선택이 모호한(TRANSACTION 실행 재시도 번호 동률 등) 거래는 작업 오류가 아니라 후보별 `undetermined` 사유 `transaction_row_ambiguous`로 센다
+
+### 프로토콜 단계 구성 초안 `protocolStageDrafts` version 1 (12/14, 실험)
+
+- 정의: [protocol-rules.md](protocol-rules.md) 11절(입력·`PROCESS_COUNT`)·12절(구성 만들기)·13절(조합 정렬 키는 rule-set.md v5.4). Detector 판정과 같은 정의(공용 함수 권장)·같은 공용 벡터([protocol-stage-vectors.json](protocol-stage-vectors.json) — `reason`·`auxiliary`·`countedStages`·`compositionKey`·`processCountValue`·`draftReason`)로 시험한다. 자동 채택 없음(관리자가 고르고 룰 세트에 저장)
+- 작업 입력 `protocolOptions`: `{auxiliarySuffixes: [문자열…]}`. **API가 규칙 후보 작업을 만들 때 현재 룰 세트(최대 버전)의 `protocolOptions`를 그대로 넣는다**(행에 없으면 기본값을 정렬한 `["_DEV", "_GW", "_STUB"]`, rule-set.md v5.2). 요청 본문 키가 아니라 서버가 정하는 값이라 `request_hash`에 넣지 않는다(`sourceId`와 같음 — 같은 `Idempotency-Key` 재요청은 그 사이 끝말이 바뀌어도 같은 작업). Trainer 검사: rule-set.md v5.2 `protocolOptions` 규칙과 같음(객체 키가 정확히 `{auxiliarySuffixes}`, 문자열 0~16개, 각 1~32 코드 포인트·없음 값(`graph_value_absent`) 아님·storable·중복 없음, 순서는 보지 않음) — 어기면 `relation_input_invalid`. **키가 없으면 기본값 `["_STUB", "_DEV", "_GW"]`**(옛 작업·옛 API). 배포는 Trainer가 API v5보다 먼저(rule-set.md v5.5)
+- 집계 대상: `protocolPathDrafts`와 같다 — TRANSACTION 행이 있는 거래, 실행마다 최신 리비전, train 분할 PROCESS 행. `excludeProcessIds`는 적용하지 않는다(Detector는 모든 PROCESS 행으로 판정). 거래 행에서 `process_count`를 더 읽는다(`TransactionRow`, protocol-rules.md 11절 — 대표 행 모호면 모든 실행 값이 유효하고 같을 때만)
+- 거래 하나에 사유 하나, 아래 순서로 처음 걸리는 것(`parameters.reasonOrder`):
+  1. 사전 제외: `cross_split` → `anomaly_label` → `no_transaction_row`
+  2. 인터페이스 정하기(protocol-rules.md 3.1a): `transaction_row_ambiguous` → `interface_absent` — 인터페이스를 모르므로 최상위 `excludedReasons`에만 센다
+  3. 구성 만들기(protocol-rules.md 12절 순서): `graph_truncated` → `process_id_missing` → `precedes_ambiguous` → `depend_process_id_missing` → `stage_ambiguous` → `stage_value_absent` → `stages_too_many`
+  4. `PROCESS_COUNT` 대조: `process_count_absent`(유효한 값 없음) → `stages_incomplete`(셀 단계 수 < 값) → `process_count_mismatch`(셀 단계 수 > 값)
+  - `transaction_id_missing`은 행 단위라 이 순서에 들지 않는다(`transactionIdMissingRows`, 지금과 같음)
+- **완결 거래** = 위 사유가 하나도 없는 거래 = 구성 만들기 사유 없음 ∧ `PROCESS_COUNT` 유효 ∧ 셀 단계 수 = `PROCESS_COUNT`. 단계 정의·조합·보조 단계 집계는 완결 거래로만 한다. (Detector는 `PROCESS_COUNT`가 없어도 아는 조합이면 정상이지만, 초안은 행이 다 있다고 확인된 거래만 쓴다)
+- 결과 모양:
+
+```json
+{"version": 1, "experimental": true, "split": "train",
+ "parameters": {"auxiliarySuffixes": ["_DEV", "_GW", "_STUB"], "minTransactions": 30, "rarePercent": 1,
+                "maxStages": 64, "maxProcessRows": 200, "maxOutputStages": 256, "maxVariants": 16,
+                "maxAuxiliaryProcessIds": 64, "maxOutputCompositions": 64, "reasonOrder": ["cross_split", "…"]},
+ "interfaces": [
+   {"interfaceId": "IF_A", "status": "draft", "transactions": 120, "completeTransactions": 100,
+    "excludedReasons": {"stages_incomplete": 15, "process_count_absent": 5},
+    "auxiliary": {"transactions": 4, "processIds": ["IF_A_STUB"], "omittedProcessIds": 0},
+    "stages": [
+      {"processId": "IF_A_PR001", "dependsOn": null, "adapterType": "DB.READER", "channelId": "TSC", "transactions": 100},
+      {"processId": "IF_A_PR002", "dependsOn": "IF_A_PR001", "adapterType": "DB.UPDATER", "channelId": "SOL", "transactions": 100,
+       "variants": [{"dependsOn": "IF_A_PR001", "adapterType": "DB.UPDATER", "channelId": "SOL", "transactions": 70},
+                    {"dependsOn": "IF_A_PR001", "adapterType": "DB.WRITER", "channelId": "SOL", "transactions": 30}],
+       "omittedVariants": 0}],
+    "omittedStages": 0,
+    "compositions": [{"processIds": ["IF_A_PR001", "IF_A_PR002"], "transactions": 100, "ratio": 1.0, "rare": false}],
+    "distinctCompositions": 1,
+    "omittedCompositions": {"compositions": 0, "transactions": 0}}],
+ "excludedReasons": {"no_transaction_row": 3, "stages_incomplete": 15, "process_count_absent": 5},
+ "transactionIdMissingRows": 0}
+```
+
+| 키 | 값 |
+|---|---|
+| `parameters` | 위 키 전부(값은 이 절의 상수와 작업 입력 끝말 — 입력 값 그대로). 설명 문자열 키를 더 둘 수 있고 API는 위 키만 본다 |
+| `interfaces[]` | 인터페이스가 정해진 거래가 1건 이상인 인터페이스, `interfaceId` 코드 포인트 순 |
+| `status` | 완결 거래 < `minTransactions`(30, 관계 후보 `MIN_APPLICABLE`과 같은 값)이면 `insufficient_evidence`, 아니면 `draft`(표시용) |
+| `transactions` | 인터페이스가 정해진 거래 수 = 완결 거래 + 이 인터페이스 `excludedReasons` 합 |
+| `excludedReasons`(인터페이스) | 3·4번 사유별 거래 수. 건수가 있는 사유만, `reasonOrder` 순 |
+| `auxiliary` | 완결 거래 중 보조 후보를 뺀 거래 수 `transactions`, 뺀 `processId` 고유 목록 `processIds`(코드 포인트 순 앞 `maxAuxiliaryProcessIds`개), 나머지 수 `omittedProcessIds` |
+| `stages[]` | 완결 거래의 셀 단계 `processId`마다 하나. `transactions` = 그 `processId`를 셀 단계로 가진 완결 거래 수. 정의(`dependsOn`·`adapterType`·`channelId`, `dependsOn` 시작 = `null`) = 그 거래들에서 **가장 흔한 정의**, 거래 수가 같으면 **정의 키**의 코드 포인트 순 첫째. 정의 키 = `dependsOn`(시작은 `""`)·`adapterType`·`channelId`를 구성 키와 같은 방식(`%`→`%25`, `:`→`%3A`, `\|`→`%7C`)으로 바꿔 `:`로 이은 문자열. 정렬: `transactions` 내림차순, 같으면 `processId` 코드 포인트 순. 앞 `maxOutputStages`개, 나머지 수 `omittedStages` |
+| `stages[].variants` | 그 `processId`의 정의가 **둘 이상일 때만 있는 키**. 정의별 `{dependsOn, adapterType, channelId, transactions}`, 거래 수 내림차순·같으면 정의 키 코드 포인트 순, 앞 `maxVariants`개. 같이 `omittedVariants`(나머지 정의 수)를 둔다. 화면은 "정의가 바뀐 단계"로 보이고 관리자가 고른다 |
+| `compositions[]` | 완결 거래의 셀 단계 `processId` 집합별 `{processIds(코드 포인트 순), transactions, ratio, rare}`. `ratio` = 거래 수 / 완결 거래(소수 6자리 반올림), `rare` = 거래 수 × 100 < `rarePercent` × 완결 거래(정수 비교 — 정확히 1%는 드묾 아님). 정렬: 거래 수 내림차순, 같으면 조합 정렬 키(rule-set.md v5.4 — 원소를 `%`→`%25`, `:`→`%3A`로 바꿔 `:`로 이음) 코드 포인트 순. 앞 `maxOutputCompositions`개(룰 세트 항목당 조합 상한과 같음) |
+| `distinctCompositions`·`omittedCompositions` | 자르기 전 조합 수, 잘린 조합 수와 그 거래 수 합 `{compositions, transactions}`. `ratio`·`rare`·`status`는 자르기 전 기준 |
+| `excludedReasons`(최상위) | 1~4번 모든 사유의 거래 수(인터페이스 합 + 1·2번), `reasonOrder` 순 |
+| `transactionIdMissingRows` | 지금과 같음(행 단위) |
+
+- 원천 값: 단계 정의 값(`processId`·어댑터·채널·앞 단계)은 룰 세트에 저장할 값이라 원래 문자열 그대로 싣는다(잘라내지 않음). 예시 거래 참조는 두지 않는다
+- 크기: 인터페이스마다 단계 ≤ 256, 정의 ≤ 16, 조합 ≤ 64. API는 결과 JSON에서 이 키만 꺼내 읽는다(protocol-settings-ui.md 2절)
 - 오류: 위 코드는 모두 `ValueError` → 재시도 없이 작업 `failed`(`errorCode`). 그 밖의 예외는 기존 학습 작업과 같이 시도 한도(3회) 안에서 재시도
 
 ## 창 변화 규칙 기준 학습 작업 — `trend_rule_reference`(12/13)

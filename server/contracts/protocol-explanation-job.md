@@ -1,5 +1,5 @@
 Created: 2026-11-14T02:50:00+09:00
-Updated: 2026-11-14T13:30:00+09:00
+Updated: 2026-12-14T15:00:00+09:00
 Author: Claude Code (LLM 세션 builder)
 Status: draft
 
@@ -9,6 +9,7 @@ Status: draft
 - 근거: 시험 키트(`research/experiments/protocol-explain`, 기반 모델 Qwen3.6-27B NF4 어댑터 없음 + 프롬프트 v3 → 합성 7/8, 실데이터 7/8·7/8, 시험 사례 모두 60초 생성 상한 안, 지어낸 숫자·경로·표기 0건). 이 작업은 v3의 남은 실패(사유 이름표 뒤 "로 인해")와 약점(근거 부족 미언급)을 고친 **프롬프트 v4**로 시작했고, 운영 첫 결과의 문장 문제(기간 원시 시각, 지어낸 근거 부족, 경로 id 뒤 채널 반복)를 고친 **프롬프트 v5**를 쓴다(아래 프롬프트 절)
 - 합의(WebUI 총괄): 새 작업 종류 `explain_protocol`(기존 `explain` 입력 확장 아님) / 출력은 `{explanation, reviewPoints[≤3]}`이고 판정·숫자 필드 없음 / 대화형 상한(`LLM_EXPLANATION_WAIT_SECONDS` 10초·`LLM_EXPLANATION_SECONDS` 60초)과 GPU 차례는 `explain`과 같은 대화형 등급 / API 접수·검증과 화면은 WebUI·API 담당
 - 표기: **[확정]** 합의·코드 사실 / **[제안]** 이 초안이 정한 값 / **[승인 대상]** 공통 계약(migration·API 요청·큐 payload·결과 형식)이라 사용자 승인 뒤 확정 / **[확정 11/14 사용자]** 12절 결정·11절 화면 문구 / **[후보]** 7절 실패 문구·점검 사유 이름(화면에 쓰지 않음)
+- **12/14 프로토콜 단계 구성(룰 세트 v5, [protocol-rules.md](protocol-rules.md) 0절)과의 관계 — 새 형식은 지원하지 않음(후속)**: 이 작업은 이전 형식(채널 경로)만 다룬다. (1) `observed_paths`는 결과의 `protocolPathDrafts`를 읽는데 Trainer가 12/14부터 그 키를 만들지 않는다(trainer-service.md) → 새 후보 작업 뒤에는 접수 검증에서 지금 규칙대로 400으로 거절된다. (2) `alert`는 `protocolReview` **version 1**만 받는다 — v2(정상 판정에 붙는 구성 확인)는 접수 판별에 넣지 않는다(API는 알림 목록용 v1·v2 판별과 이 작업용 v1 판별을 따로 둔다, protocol-settings-ui.md 5.1절). (3) 새 형식 항목에는 `paths`가 없어 워커 사실 함수가 `protocol_explain_rule_paths_invalid`로 실패한다 — 화면은 새 형식 항목·v2 알림에서 [설명 보기]를 보이지 않는다(protocol-settings-ui.md 3.1절·analysis-ui.md). 새 형식 설명(단계 구성 사실·프롬프트)은 GPU 확인이 필요한 별도 작업으로 남긴다
 - 구현 위치(이 계약과 같은 PR): 워커 `server/worker/protocol_explanation_job.py`(작업), `protocol_explanation.py`(사실·이름표·프롬프트·점검 순수 함수, 키트와 공용), `generation_service.py`·`generation_client.py`(새 kind), `trainer/runner.py`(소비자 경로), migration `027_explain_protocol.sql`·역할 스크립트 1줄([확정 11/14 사용자], 9절). API 접수(`server/backend`)는 후속 변경에서 10절 표대로 구현했다(`routes/protocolExplanationContract.ts`·`routes/jobRoutes.ts`). 화면(`server/frontend`)은 11절대로 구현했다(`features/detection/rules/protocols/ProtocolExplanationCard.tsx`, 프로토콜 설정 상세·판정 상세)
 
 ## 1. 요청 — `POST /api/jobs kind=explain_protocol` [승인 대상]

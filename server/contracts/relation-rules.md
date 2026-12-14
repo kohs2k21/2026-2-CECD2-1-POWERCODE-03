@@ -1,5 +1,5 @@
 Created: 2026-11-12T16:31:29+09:00
-Updated: 2026-11-30T17:24:23+09:00
+Updated: 2026-12-14T15:00:00+09:00
 Author: Claude Code — Detector 세션(builder)
 Status: current — 실험 기능 설계(Detector 구현 세부는 3.4·6.5절, 9절은 설계 당시 변경 계획 기록)
 
@@ -53,7 +53,7 @@ Status: current — 실험 기능 설계(Detector 구현 세부는 3.4·6.5절, 
 - `evaluatedAt` 어휘 [제안, Trainer 합의]: `precedes`·`message_handoff` = `successor`(뒤 단계 도착 때 1차, 거래 행 도착 때 최종), `required_step` = `transaction`. kind에서 정해지는 값이라 스냅샷에 저장하지 않고 hash 입력도 아님(후보·화면 표시용)
 - Trainer 후보의 `evaluable:false`는 해제됐다(WebUI가 Trainer에 전달). 마지막 단계 후보도 `to: null`·"거래 완료 때 평가" 표시로 저장된다
 - 같은 규칙의 기준 [제안]: 조건(`kind`·hash에 들어가는 `scope`·`from`·`to`·`match`)이 같으면 같은 규칙 → 재승인은 기존 id 유지. 되돌리기는 스냅샷의 id를 그대로 재생성(소프트룰 되돌리기와 같은 방식, rule-set.md 저장 절)
-- 판정 PROCESS에 어떤 규칙을 고르나 [제안]: `precedes`·`message_handoff`·`allowed_branch`는 켜진 규칙 중 `to.processId` = 판정 PROCESS `process_id`(원래 값 정확 일치, `graph_value_absent`면 어떤 규칙도 적용 안 함) ∧ `scope.adapterType` 일치. `required_step`은 거래 단위(3.1). processId만으로 단계를 특정한다는 전제(실데이터 형식 `<인터페이스>_PRnnn`)는 확인 대기(10절)
+- 판정 PROCESS에 어떤 규칙을 고르나 [제안]: `precedes`·`message_handoff`·`allowed_branch`는 켜진 규칙 중 `to.processId` = 판정 PROCESS `process_id`(원래 값 정확 일치, `graph_value_absent`면 어떤 규칙도 적용 안 함) ∧ `scope.adapterType` 일치. `required_step`은 거래 단위(3.1). processId만으로 단계를 특정한다는 전제는 고객 제공 데이터 분석(12/13)에서 성립을 확인했다 — 거래와 이어지는 PROCESS 행의 99.999%가 `<인터페이스>_PR<번호>` 모양, `PROCESS_ID` 614개 중 607개는 (어댑터, 채널, 앞 단계)가 하나뿐(나머지 7개도 한 인터페이스 안에서만 바뀜), 인터페이스 사이에 공유된 `PROCESS_ID`는 1개(다른 인터페이스 거래에 1행). 다른 ESB 환경에서는 미확인(10절)
 - 선택되지 않은 규칙은 그 판정의 `methodResults`·n에 넣지 않는다(4절 soft scope와 같은 원칙). 선택된 정보 표시 규칙은 relationNotes에만 남는다
 
 ## 3. 평가 위치와 결과
@@ -316,7 +316,7 @@ Status: current — 실험 기능 설계(Detector 구현 세부는 3.4·6.5절, 
 | "연결 실패"에 드는 응답 코드 목록(`hard:transaction-failed` 기본 위험도, 7.2) | 응답코드 사전 후속 |
 | 거래 재시도 판단(재시도 번호 최대 실행 사용, 7.2)과 뒤에 온 재시도 행 미반영 한계 | [확인 필요](데이터 접근 세션) |
 | 거래 노드 대표 행 — 그래프 계약은 "TRANSACTION 1건(검증된 FK가 있으면 그 행)"(`process-graph.md`)만 정하고 재시도 중 어느 실행이 노드를 대표하는지 정하지 않음 → 화면의 거래 상태와 판정이 다른 행을 쓸 수 있음. Detector는 재시도 번호 최대 실행(7.2) | WebUI 확인(대표 행을 같은 기준으로 맞출지) |
-| processId만으로 단계 특정 가능 여부(interface 없이) | 데이터 접근 세션 확인 |
+| processId만으로 단계 특정 가능 여부(interface 없이) | 고객 제공 데이터 분석(12/13)에서 성립 확인(숫자는 2절 "판정 PROCESS에 어떤 규칙을 고르나" 항목). 다른 ESB 환경에서는 미확인 — 프로토콜 새 형식(protocol-rules.md 0·12절)도 같은 전제를 쓴다 |
 | 공용 벡터에 묶음·모호·`hands_off` 결과 예시 추가(`process-graph-id-vectors.json`) | WebUI 몫(합의됨). Detector Python 구현이 같은 파일로 확인 |
 | 화면에서 relationNotes "관계 확인 보류"를 종합 정상과 함께 보이게 할지(5절 위험), 재판정 알림 중복 표시(6.4), `hard:transaction-failed` 거래 수 집계(7.1) | WebUI 확인 |
 | 재판정 판정의 `input_as_of`·측정 행 처리(6.4) | Detector 구현은 측정 행 없음·`input_as_of` = manifest 값(6.5) [제안]. WebUI·API 확인 |

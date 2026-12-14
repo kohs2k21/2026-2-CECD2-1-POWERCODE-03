@@ -11,6 +11,9 @@ FlowBench (row frame only, no time column):
   (log1p of the count features and `elapsed_p95_w`, `trend_aggregation.LOG_FEATURES`) and its floors are in those
   transformed units (log1p 0.05 = about 5% relative); this row form applies NO log1p and uses an absolute 1 ms floor
   (`ROW_Z_FLOOR`). Its results describe the untransformed form only. A runtime-only variant is reported next to it.
+- robust z, log form (`robust_z_log`, added 12/14): the server transform applied to the six duration columns - seconds ->
+  milliseconds (the unit of `elapsed_p95_w`), log1p, floor 0.05 (`MAD_FLOOR["elapsed_p95_w"]`), then the same median /
+  MAD / clip / max |z|. A negative duration -> NaN (z = 0). `robust_z_log_s` = log1p of seconds (reference only).
   FlowBench has no time, so the window form cannot exist.
 - fixed p95 / p99 runtime rules (training normal runtime quantile of the workflow, linear (n-1)p like the server p95):
   they fire as they are (no budget). Under a budget their ranking equals `row_rule` (runtime / a per-workflow constant).
@@ -40,6 +43,12 @@ from . import common, flowbench
 MAD_SCALE = 1.4826
 Z_CLIP = 10.0
 ROW_Z_FLOOR = 1e-3  # seconds (1 ms); FlowBench columns are seconds
+# log form (added 12/14): the server `trend_aggregation.transform` puts log1p on the count features and on
+# `elapsed_p95_w` (milliseconds), with the floor 0.05 in log units (`MAD_FLOOR`). All six FlowBench columns are durations
+# in seconds: the log form converts them to milliseconds (the server unit), takes log1p and uses the elapsed floor 0.05.
+# A seconds variant (log1p of seconds, same floor) is kept as a reference only (the condition of the earlier ad-hoc check).
+LOG_UNIT_SCALE = 1000.0  # seconds -> milliseconds
+LOG_Z_FLOOR = 0.05  # = server MAD_FLOOR["elapsed_p95_w"] (log1p units)
 BUDGETS = (0.005, 0.01, 0.02, 0.05, 0.10)
 FIXED_QUANTILES = {"p95": 0.95, "p99": 0.99}
 FIXED_Z_CUTS = (3.0, 10.0)  # reference fixed cuts of robust z: |z| >= 3, and >= 10 = at the clip (saturated)
@@ -56,6 +65,7 @@ def robust_reference(values: np.ndarray, floor: float = ROW_Z_FLOOR) -> tuple[np
     """Per column median, MAD and the divisor max(1.4826 MAD, floor) of `values` (rows x columns, NaN ignored)."""
     median = np.nanmedian(values, axis=0)
     mad = np.nanmedian(np.abs(values - median), axis=0)
+    # an all-NaN column gets median 0 / MAD 0 here (then z = value / floor); the server instead sets median None -> z = 0
     median = np.nan_to_num(median, nan=0.0)
     mad = np.nan_to_num(mad, nan=0.0)
     return median, mad, np.maximum(MAD_SCALE * mad, floor)
@@ -67,6 +77,15 @@ def robust_z(values: np.ndarray, median: np.ndarray, divisor: np.ndarray, *, cli
     if clip is not None:
         z = np.clip(z, -clip, clip)
     return np.abs(z).max(axis=1)
+
+
+def log_values(values: np.ndarray, scale: float = LOG_UNIT_SCALE) -> tuple[np.ndarray, int]:
+    """log1p(scale * x) like the server transform; a negative duration is invalid there -> NaN (z = 0, like a None value).
+    Returns the transformed values and the number of negative values set to NaN."""
+    values = np.asarray(values, dtype="float64")
+    negative = values < 0
+    out = np.log1p(np.where(negative, np.nan, values) * scale)
+    return out, int(negative.sum())
 
 
 def at_budget(tune_normal: np.ndarray, rate: float) -> float:
@@ -161,6 +180,17 @@ def flowbench_compare(data: Path, runs: Path, *, scope: str = "normal_only", wor
         scores["robust_z_noclip"] = {s: robust_z(raw[s], median, divisor, clip=None) for s in raw}
         scores["robust_z_runtime"] = {s: robust_z(raw[s][:, [rt_index]], median[[rt_index]], divisor[[rt_index]])
                                       for s in raw}
+        # log form (server transform): log1p of milliseconds, floor 0.05; seconds variant as reference
+        negatives = {}
+        for tag, scale in (("log", LOG_UNIT_SCALE), ("log_s", 1.0)):
+            fit_log, negatives[f"fit_{tag}"] = log_values(fit_values, scale)
+            l_median, _, l_divisor = robust_reference(fit_log, floor=LOG_Z_FLOOR)
+            logged = {}
+            for s in raw:
+                logged[s], negatives[f"{s}_{tag}"] = log_values(raw[s], scale)
+            scores[f"robust_z_{tag}"] = {s: robust_z(logged[s], l_median, l_divisor) for s in raw}
+            scores[f"robust_z_{tag}_runtime"] = {s: robust_z(logged[s][:, [rt_index]], l_median[[rt_index]],
+                                                             l_divisor[[rt_index]]) for s in raw}
         runtime_fit = fit[elapsed].astype("float64").dropna().to_numpy()
         quant = {k: float(np.quantile(runtime_fit, q)) for k, q in FIXED_QUANTILES.items()}
         runtime = {s: np.nan_to_num(raw[s][:, rt_index], nan=-np.inf) for s in raw}
@@ -186,6 +216,7 @@ def flowbench_compare(data: Path, runs: Path, *, scope: str = "normal_only", wor
                 scores[f"{model}#{seed}"] = item
         traits[name] = workflow_traits(frames, columns, elapsed)
         traits[name]["zeroMadColumnsFit"] = [c for c, m in zip(columns, mad) if m == 0]
+        traits[name]["negativeValuesToNaN"] = negatives
         for model, part in scores.items():
             base = model.split("#")[0]
             seed_index = int(model.split("#")[1]) if "#" in model else None
@@ -194,7 +225,9 @@ def flowbench_compare(data: Path, runs: Path, *, scope: str = "normal_only", wor
                 rows.append({"workflow": name, "model": base, "seedIndex": seed_index, "prAuc": pr, **item})
         # fixed rules (no budget; tune_* columns = evaluation segment at the fixed cut, like the budget rows)
         fixed = [(f"fixed_{rule}", runtime, value, False) for rule, value in quant.items()]
-        fixed += [(f"fixed_{z}_ge{cut:g}", scores[z], cut, True) for z in ("robust_z", "robust_z_runtime")
+        fixed += [(f"fixed_{z}_ge{cut:g}", scores[z], cut, True)
+                  for z in ("robust_z", "robust_z_runtime", "robust_z_log", "robust_z_log_runtime", "robust_z_log_s",
+                            "robust_z_log_s_runtime")
                   for cut in FIXED_Z_CUTS]
         for rule, values, cut, inclusive in fixed:
             alert_eval = values["eval"] >= cut if inclusive else values["eval"] > cut
@@ -210,7 +243,8 @@ def flowbench_compare(data: Path, runs: Path, *, scope: str = "normal_only", wor
                         "zeroMad": traits[name]["zeroMadColumnsFit"]}))
     return {"scope": scope, "rows": rows, "traits": traits, "orderCheckMaxRelDiff": max(v for v in checks.values() if v is not None),
             "settings": {"budgets": list(BUDGETS), "picked": PICKED, "seeds": list(SEEDS), "rowZFloor": ROW_Z_FLOOR,
-                         "zClip": Z_CLIP, "fixedQuantiles": FIXED_QUANTILES,
+                         "zClip": Z_CLIP, "fixedQuantiles": FIXED_QUANTILES, "logUnitScale": LOG_UNIT_SCALE,
+                         "logZFloor": LOG_Z_FLOOR,
                          "fixedZCuts": list(FIXED_Z_CUTS)}}
 
 

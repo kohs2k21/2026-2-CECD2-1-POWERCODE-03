@@ -70,7 +70,8 @@ def test_flowbench_compare_reads_saved_scores_and_adds_rules(tmp_path, monkeypat
     _write_saved(runs, xp, data, lambda seg: seg.meta["elapsed_raw"].to_numpy(dtype="float64"))
     out = rc.flowbench_compare(data, runs, log=lambda *_: None)
     rows = pd.DataFrame(out["rows"])
-    assert {"iforest", "robust_z", "robust_z_runtime", "robust_z_noclip", "row_rule", "fixed_p95", "fixed_p99",
+    assert {"iforest", "robust_z", "robust_z_runtime", "robust_z_noclip", "robust_z_log", "robust_z_log_runtime",
+            "row_rule", "fixed_p95", "fixed_p99",
             "fixed_robust_z_ge3", "fixed_robust_z_ge10"} <= set(rows["model"])
     assert out["orderCheckMaxRelDiff"] == 0.0
     budget_rows = rows[rows["budget"].notna()]
@@ -89,3 +90,33 @@ def test_flowbench_compare_refuses_saved_scores_in_another_order(tmp_path, monke
     np.savez(folder / f"row__X__iforest__{setting}__s11.scores.npz", tune=tune, eval=ev)
     with pytest.raises(ValueError, match="unit_order_mismatch"):
         rc.flowbench_compare(data, runs, log=lambda *_: None)
+
+
+def test_log_form_matches_the_server_transform_and_floor():
+    """The log form = server `transform` (log1p, elapsed in ms) + `normalize` (median / MAD, floor 0.05, clip 10)."""
+    seconds = np.array([[0.5], [1.0], [1.0], [2.0], [4.0]])
+    logged, negatives = rc.log_values(seconds)
+    assert negatives == 0 and rc.LOG_Z_FLOOR == ta.MAD_FLOOR["elapsed_p95_w"]
+    assert logged[:, 0].tolist() == [ta.transform({**{n: None for n in ta.FEATURE_NAMES}, "elapsed_p95_w": v * 1000})[
+        "elapsed_p95_w"] for v in seconds[:, 0]]
+    median, mad, divisor = rc.robust_reference(logged, floor=rc.LOG_Z_FLOOR)
+    test = np.array([[8.0]])
+    test_log, _ = rc.log_values(test)
+    reference = {"median": [None, None, None, None, float(median[0]), None],
+                 "mad": [None, None, None, None, float(mad[0]), None]}
+    server_z = ta.normalize({**{n: None for n in ta.FEATURE_NAMES}, "elapsed_p95_w": float(test_log[0, 0])},
+                            reference)[4]
+    assert rc.robust_z(test_log, median, divisor)[0] == pytest.approx(abs(server_z))
+    # floor and clip actually bite: a constant column (MAD 0 -> divisor = floor 0.05) and a far value (clipped at 10)
+    flat, _ = rc.log_values(np.full((5, 1), 3.0))
+    f_median, f_mad, f_divisor = rc.robust_reference(flat, floor=rc.LOG_Z_FLOOR)
+    assert f_mad[0] == 0.0 and f_divisor[0] == rc.LOG_Z_FLOOR
+    near, _ = rc.log_values(np.array([[3.03], [3000.0]]))  # +1% -> z = log1p(3030)-log1p(3000) / 0.05 < 10; far -> clip
+    near_z = rc.robust_z(near, f_median, f_divisor)
+    f_ref = {"median": [None, None, None, None, float(f_median[0]), None], "mad": [None, None, None, None, 0.0, None]}
+    for row, value in enumerate(near[:, 0]):
+        server = ta.normalize({**{n: None for n in ta.FEATURE_NAMES}, "elapsed_p95_w": float(value)}, f_ref)[4]
+        assert near_z[row] == pytest.approx(abs(server))
+    assert 0 < near_z[0] < rc.Z_CLIP and near_z[1] == rc.Z_CLIP
+    neg, count = rc.log_values(np.array([[-1.0, 2.0]]))
+    assert count == 1 and np.isnan(neg[0, 0])  # a negative duration is treated as missing (z = 0)

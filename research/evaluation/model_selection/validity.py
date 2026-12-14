@@ -2,8 +2,10 @@
 G4 strength record and rule preview, G5 position against the normal, G6 customer case comparison, G7 type-specific
 checks, FM relation check of the Feature Mismatch main cell.
 
-- Measured on events injected into the TUNING segment's normal (one seed). The evaluation segment is re-checked for G2,
-  G3 and G7 only (`segment="eval"`); the other checks refuse it, so evaluation values never feed a setting
+- Measured on events injected into the TUNING segment's normal (one seed). The evaluation segment (`segment="eval"`)
+  is re-checked for G2, G3 and G7 (the cell status, `decide_eval_status`) and runs the sub-types' shape checks AB and
+  GR with the same numbers (`EVAL_SHAPE_CHECKS`, user 2026-12-14: they feed only the evaluation sub-type table, never a
+  cell status); the other checks (G4, G5, G6, FM) refuse it, so evaluation values never feed a setting
 - Pass numbers come from the protocol and are written into the result. Nothing here changes a generator setting or
   searches for settings: a person changes a setting and runs again with the next attempt number (at most two retries)
 - Inputs: a built injection cache (`injection.build`) of one (plan, seed, segment) and the clean base
@@ -28,6 +30,10 @@ from . import baselines, dataset, difficulty, events, injection
 STATUSES = ("pass", "pass_no_observation", "validity_failed", "reference_cell")
 EVAL_STATUSES = ("recheck_pass", "reference_cell")
 EVAL_CHECKS = ("G2", "G3", "G7")
+# shape checks that also run on the evaluation segment (user 2026-12-14): recorded in the cell's checks and read by the
+# evaluation sub-type table (`subtype_summary`); NOT in `decide_eval_status`, so the cell status and the conclusion
+# cells stay G2 / G3 / G7. Numbers and ranges are the tuning ones (GR ranges come from the training segment)
+EVAL_SHAPE_CHECKS = ("AB", "GR")
 SAMPLE_CAP = 200_000  # normal values per comparison (seeded sample): bounds memory and time, no effect on the rule
 SEED = 7
 
@@ -74,12 +80,13 @@ FM_WINDOW_TYPES = frozenset({"feature_mismatch_window", "feature_mismatch_window
 
 
 class EvaluationSegmentRefused(RuntimeError):
-    """A check other than G2 / G3 / G7 was asked on the evaluation segment."""
+    """A check other than G2 / G3 / G7 / AB / GR was asked on the evaluation segment (or any check on another one)."""
 
 
 def _refuse_eval(segment: str, check: str) -> None:
-    if segment != "tune":
-        raise EvaluationSegmentRefused(f"{check} is measured on the tuning segment only (asked: {segment})")
+    if segment == "tune" or (segment == "eval" and check in EVAL_SHAPE_CHECKS):
+        return
+    raise EvaluationSegmentRefused(f"{check} is measured on the tuning segment only (asked: {segment})")
 
 
 # ---------------------------------------------------------------- inputs
@@ -1480,9 +1487,28 @@ def decide_status(role: str | None, checks: Mapping, blocking: Sequence[str]) ->
     return ("pass" if observed else "pass_no_observation"), failed
 
 
+def eval_shape_checks(item: CellData, base: dataset.Base, rules: Mapping, segment: str, path_cell: bool) -> dict:
+    """The sub-types' shape checks on the evaluation segment (`EVAL_SHAPE_CHECKS`, user 2026-12-14), on the same cells
+    and with the same numbers as on the tuning segment: GR on 4-c cells (`check_range_path`) and on 4-a / 4-b cells
+    (`check_range`), AB on 2-a / 2-b (pass) and 3-b (record only). FM stays tuning-only (refused here), so a 4-a / 4-b
+    cell has no shape check on this segment. Never read by `decide_eval_status`."""
+    out = {}
+    sub = (item.entry or {}).get("subType")
+    if path_cell:
+        out["GR"] = check_range_path(item, base, rules["GR"], segment)
+    elif sub in RANGE_SUBTYPES and "GR" in rules:
+        out["GR"] = check_range(item, base, rules["GR"], segment)
+    if not path_cell and "AB" in rules and sub in rules["AB"]["subTypes"]:
+        out["AB"] = check_abrupt(item, base, rules["AB"], segment)
+    elif not path_cell and "AB" in rules and sub in rules["AB"].get("recordOnlySubTypes", ()):
+        out["AB"] = check_abrupt(item, base, rules["AB"], segment, record_only=True)
+    return out
+
+
 def decide_eval_status(checks: Mapping, role: str | None = "main") -> tuple[str, list[str]]:
     """Evaluation recheck (G2, G3, G7 only): a conclusion cell stays usable (`recheck_pass`) unless one fails; a cross,
-    reference or fallback cell is a reference cell whatever its checks say."""
+    reference or fallback cell is a reference cell whatever its checks say. The shape checks run on this segment
+    (AB, GR: `eval_shape_checks`) are not read here: they only feed the evaluation sub-type table."""
     failed = [name for name in EVAL_CHECKS if checks.get(name, {}).get("pass") is False]
     if role not in injection.STATUS_ROLES:
         return "reference_cell", failed
@@ -1577,6 +1603,8 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
                 checks["AB"] = check_abrupt(item, base, rules["AB"], segment)
             elif "AB" in rules and sub in rules["AB"].get("recordOnlySubTypes", ()):
                 checks["AB"] = check_abrupt(item, base, rules["AB"], segment, record_only=True)
+        else:
+            checks.update(eval_shape_checks(item, base, rules, segment, path_cell))
         if side_on:  # report value: not in `blocking`, so it never decides a status
             removed = pd.DataFrame({"uid": item.removed, "batch": item.removed_batch}) if len(item.removed) \
                 else pd.DataFrame(columns=["uid", "batch"])
@@ -1634,7 +1662,10 @@ def evaluate(base: dataset.Base, protocol: Mapping, directory: Path, cells: Sequ
             "observedCases": observed_case_list(burst, extra) if tune else [],
             "protocolSideEffect": ({**protocol_effect.definition(effect_rules), "segment": segment,
                                     "maxUnitsPerCell": int(side["maxUnitsPerCell"])} if side_on else None),
-            "subTypes": subtype_summary(cells_out, protocol) if tune else None,
+            # evaluation: the same table from the re-check statuses (recheck_pass) and the shape checks run there
+            # (G7, AB, GR; FM is tuning-only, so 4-a / 4-b cells are never counted on this segment)
+            "subTypes": subtype_summary(cells_out, protocol) if tune else eval_subtype_words(
+                subtype_summary(cells_out, protocol)),
             "note": "aggregate values only; a pass means 'plausible within the customer data constraints', not that a "
                     "real fault looks the same"}
 
@@ -1660,11 +1691,14 @@ SUBTYPE_WORDS = {PUBLIC_PASS: "공개 생성기로 통과", CUSTOM_PASS: "직접
                  "not_run": "이번 실행에 칸 없음", EXCLUDED: "대상에서 제외"}
 
 
+PASSING_STATUSES = ("pass", "pass_no_observation", "recheck_pass")  # recheck_pass: evaluation files only
+
+
 def _cell_passes(cell: Mapping) -> bool:
     status = cell.get("status")
-    if status in ("pass", "pass_no_observation"):
+    if status in PASSING_STATUSES:
         return True
-    return cell.get("statusIfUsed") in ("pass", "pass_no_observation")
+    return cell.get("statusIfUsed") in PASSING_STATUSES
 
 
 def _server_rule_realized(cell: Mapping) -> bool:
@@ -1827,8 +1861,25 @@ def subtype_summary(cells: Mapping[str, Mapping], protocol: Mapping) -> dict:
     return out
 
 
+# evaluation table label (user review 2026-12-14): a 4-a / 4-b sub-type whose cells pass the re-check but have no shape
+# check there (FM is tuning-only) is not counted on the evaluation segment, which is not "not made"
+EVAL_NOT_COUNTED_WORDS = "평가 구간에서 세지 않음(FM은 튜닝 전용)"
+
+
+def eval_subtype_words(summary: dict) -> dict:
+    """Evaluation sub-type table: the words only (verdict and cell lists unchanged) of a 4-a / 4-b sub-type left
+    not_made because its cells pass without a shape check on this segment become EVAL_NOT_COUNTED_WORDS, with
+    `evalNotCounted` true."""
+    for sub, value in summary.items():
+        if sub in RANGE_SUBTYPES and value.get("verdict") == NOT_MADE and value.get("passingWithoutShapeCheck"):
+            value["words"] = EVAL_NOT_COUNTED_WORDS
+            value["evalNotCounted"] = True
+    return summary
+
+
 def merge_subtype_cells(*files: Mapping) -> dict:
-    """Cells of several tuning validity.json bodies (later files win per cell id), for one sub-type table. Callers order
+    """Cells of several validity.json bodies of one segment (tuning, or evaluation: never mixed, `subtype_report`
+    refuses it) (later files win per cell id), for one sub-type table. Callers order
     the bodies by when they were made (`subtype_report.ordered`), so the argument order does not matter there."""
     cells: dict = {}
     for body in files:

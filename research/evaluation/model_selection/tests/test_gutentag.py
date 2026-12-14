@@ -485,6 +485,38 @@ def test_subtype_report_reads_validity_files(tmp_path):
     assert out.loc["2-b", "verdict"] == "public_generator_pass" and out.loc["1-a", "verdict"] == "not_run"
 
 
+def test_subtype_report_reads_evaluation_files_and_refuses_mixed_segments(tmp_path):
+    """User 2026-12-14: an evaluation file gives the same table from recheck_pass and the shape checks run there (AB
+    for 2-b); a tuning and an evaluation file are never merged (a later run of a cell would overwrite the other)."""
+    from research.evaluation.model_selection import subtype_report
+
+    def body(segment, status, ab):
+        return {"segment": segment, "cells": {"gutentag/sharp_drop_platform/hard": {
+            "generator": "gutentag", "type": "sharp_drop_platform", "status": status, "modification": "structure_change",
+            "pointKind": "judge", "checks": {"G7": {"applies": True, "pass": True}, "AB": {"pass": ab}}}}}
+
+    paths = {}
+    for name, item in {"eval_ok": body("eval", "recheck_pass", True), "eval_ab": body("eval", "recheck_pass", False),
+                       "eval_ref": body("eval", "reference_cell", True), "tune": body("tune", "pass", True)}.items():
+        paths[name] = tmp_path / f"{name}.json"
+        paths[name].write_text(json.dumps(item), encoding="utf-8")
+    verdict = {name: subtype_report.table([paths[name]]).set_index("subType").loc["2-b", "verdict"]
+               for name in ("eval_ok", "eval_ab", "eval_ref")}
+    assert verdict == {"eval_ok": validity.PUBLIC_PASS, "eval_ab": validity.NOT_MADE, "eval_ref": validity.NOT_MADE}
+    with pytest.raises(subtype_report.SegmentMixError, match="older file without a segment field"):
+        subtype_report.table([paths["tune"], paths["eval_ok"]])
+    # 4-a on an evaluation file: re-check passes, no FM there -> 'not counted on the evaluation segment' (words only)
+    four_a = {"generator": "gutentag", "type": "completion_shortfall_platform", "status": "recheck_pass",
+              "modification": "structure_change", "pointKind": "judge", "subType": "4-a", "frame": "window",
+              "checks": {"G7": {"applies": True, "pass": True}, "GR": {"pass": True, "landing": {"recorded": True}}}}
+    for segment, words in (("eval", validity.EVAL_NOT_COUNTED_WORDS), ("tune", validity.SUBTYPE_WORDS[validity.NOT_MADE])):
+        path = tmp_path / f"four_a_{segment}.json"
+        path.write_text(json.dumps({"segment": segment, "cells": {"gutentag/completion_shortfall_platform/hard": four_a}}),
+                        encoding="utf-8")
+        row = subtype_report.table([path]).set_index("subType").loc["4-a"]
+        assert row["verdict"] == validity.NOT_MADE and row["words"] == words, segment
+
+
 def test_protocol_has_no_duplicate_keys():
     import json
 

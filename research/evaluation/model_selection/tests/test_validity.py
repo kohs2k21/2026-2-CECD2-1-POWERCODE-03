@@ -400,6 +400,115 @@ def test_evaluation_values_never_change_tuning_batches(tmp_path):
             check()
 
 
+def test_evaluation_segment_opens_only_the_shape_checks_ab_and_gr():
+    """User 2026-12-14: AB and GR also run on the evaluation segment; FM (and G4..G6) stay tuning-only; no check runs
+    on any other segment name."""
+    assert validity.EVAL_SHAPE_CHECKS == ("AB", "GR")
+    for check in ("AB", "GR"):
+        validity._refuse_eval("eval", check)
+        validity._refuse_eval("tune", check)
+        with pytest.raises(validity.EvaluationSegmentRefused):
+            validity._refuse_eval("train", check)
+    for check in ("FM", "G4", "G5", "G6"):
+        with pytest.raises(validity.EvaluationSegmentRefused):
+            validity._refuse_eval("eval", check)
+    data = validity.CellData(injection.Cell("gutentag", "zero_drop_platform", "medium"), {"frame": "window"},
+                             pd.DataFrame(), pd.DataFrame(), np.zeros(0), pd.DataFrame(), pd.DataFrame(), {})
+    rules = _paths.load_protocol()["validity"]
+    assert validity.check_abrupt(data, None, rules["AB"], "eval")["reason"] == "no_event_bins"
+    assert validity.check_range_path(data, None, rules["GR"], "eval")["reason"] == "no_event_bins"
+    with pytest.raises(validity.EvaluationSegmentRefused):
+        validity.check_fm_window(data, None, rules["FM"], "eval")
+
+
+def test_evaluation_run_records_ab_and_gr_without_changing_the_cell_status(tmp_path, monkeypatch):
+    """On the evaluation segment: 2-a gets AB (pass judged), 3-b AB record only, 4-c GR (path part); the cell status
+    stays the G2 / G3 / G7 re-check (an AB or GR failure never makes a reference cell), and the evaluation sub-type
+    table counts a cell only when its re-check passes AND its shape checks (G7, AB / GR) pass there."""
+    protocol = _paths.load_protocol()
+    wanted = {"gutentag/zero_drop_platform/medium", "gutentag/throughput_decline_amplitude/medium",
+              "deepalign/path_insert/medium"}
+    cells = [c for c in injection.default_cells(protocol, inputs=("B", "Bx"), roles=protocol["validity"]["rolesChecked"]
+                                                + ["candidate", "reference", "cross", "aux"], server_rule_cells=True)
+             if c.id in wanted]
+    assert {c.id for c in cells} == wanted
+    (tmp_path / "manifest.json").write_text('{"batches": {}}', encoding="utf-8")
+    calls = []
+    ab_pass = {"value": False}
+
+    def abrupt(item, base, rules, segment, record_only=False):
+        calls.append(("AB", item.cell.type, segment, record_only))
+        return {"applies": True, "pass": None if record_only else ab_pass["value"]}
+
+    def range_path(item, base, rules, segment):
+        calls.append(("GR", item.cell.type, segment, None))
+        return {"applies": True, "pass": True}
+
+    monkeypatch.setattr(validity, "check_abrupt", abrupt)
+    monkeypatch.setattr(validity, "check_range_path", range_path)
+    monkeypatch.setattr(validity, "check_g7", lambda item, rules, midnight: {"applies": True, "pass": True})
+    monkeypatch.setattr(validity, "check_g7_path", lambda item, rule, shape: {"applies": True, "pass": True})
+    monkeypatch.setattr(validity, "check_g2", lambda *a: {"pass": True})
+    monkeypatch.setattr(validity, "check_g3", lambda *a: {"pass": True, "events": 30})
+    monkeypatch.setattr(validity, "normal_of", lambda base, segment: None)
+    monkeypatch.setattr(validity, "non_normal_rows", lambda base: {})
+    out = validity.evaluate(None, protocol, tmp_path, cells, segment="eval", seed=11, log=lambda *a: None)
+    assert sorted(calls) == [("AB", "throughput_decline_amplitude", "eval", True), ("AB", "zero_drop_platform", "eval", False),
+                             ("GR", "path_insert", "eval", None)]
+    got = out["cells"]
+    assert set(got["gutentag/zero_drop_platform/medium"]["checks"]) == {"G1", "G2", "G3", "G7", "AB"}
+    assert set(got["deepalign/path_insert/medium"]["checks"]) == {"G1", "G2", "G3", "G7", "GR"}
+    # AB failed on 2-a: the status is still the re-check's, the evaluation sub-type table does not count the cell
+    assert got["gutentag/zero_drop_platform/medium"]["status"] == "recheck_pass"
+    assert got["gutentag/zero_drop_platform/medium"]["blockingFailed"] == []
+    assert out["subTypes"]["2-a"]["verdict"] == validity.NOT_MADE
+    assert out["subTypes"]["3-b"]["verdict"] == validity.PUBLIC_PASS  # AB is a record there
+    # 4-c also needs the server-rule gate (no protocol side effect without a base): not counted, as on tuning
+    assert out["subTypes"]["4-c"]["verdict"] == validity.NOT_MADE
+    ab_pass["value"] = True
+    out = validity.evaluate(None, protocol, tmp_path, cells, segment="eval", seed=11, log=lambda *a: None)
+    assert out["subTypes"]["2-a"]["verdict"] == validity.PUBLIC_PASS
+    assert out["subTypes"]["2-a"]["words"] == validity.BY_DEFINITION_WORDS
+
+
+def test_evaluation_run_judges_4a_4b_cells_with_the_range_check_and_labels_them_not_counted(tmp_path, monkeypatch):
+    """On the evaluation segment a 4-a window cell and a 4-b row cell go through `check_range` (GR, same numbers), get
+    no FM (tuning-only) and so no shape check: the evaluation sub-type table keeps verdict not_made for 4-a but says
+    'not counted on the evaluation segment' instead of 'not made'; 4-b stays excluded. The tuning table is unchanged."""
+    protocol = _paths.load_protocol()
+    wanted = {"gutentag/completion_shortfall_platform/medium", "adbench/adbench_local/single/B/log_space"}
+    cells = [c for c in injection.default_cells(protocol, inputs=("B", "Bx"), roles=["main", "aux", "candidate",
+                                                                                     "reference", "cross", "fallback"])
+             if c.id in wanted]
+    assert {c.id for c in cells} == wanted
+    (tmp_path / "manifest.json").write_text('{"batches": {}}', encoding="utf-8")
+    calls = []
+
+    def ranged(item, base, rules, segment):
+        calls.append((item.cell.type, segment, rules["minInRangeShare"]))
+        return {"applies": True, "pass": True, "landing": {"recorded": True}}
+
+    monkeypatch.setattr(validity, "check_range", ranged)
+    monkeypatch.setattr(validity, "check_g7", lambda item, rules, midnight: {"applies": True, "pass": True})
+    monkeypatch.setattr(validity, "check_g2", lambda *a: {"pass": True})
+    monkeypatch.setattr(validity, "check_g3", lambda *a: {"pass": True, "events": 30})
+    monkeypatch.setattr(validity, "normal_of", lambda base, segment: None)
+    monkeypatch.setattr(validity, "non_normal_rows", lambda base: {})
+    out = validity.evaluate(None, protocol, tmp_path, cells, segment="eval", seed=11, log=lambda *a: None)
+    gr = protocol["validity"]["GR"]["minInRangeShare"]
+    assert sorted(calls) == [("adbench_local", "eval", gr), ("completion_shortfall_platform", "eval", gr)]
+    for cell in out["cells"].values():
+        assert "GR" in cell["checks"] and "FM" not in cell["checks"] and "AB" not in cell["checks"]
+    four_a = out["subTypes"]["4-a"]
+    assert four_a["verdict"] == validity.NOT_MADE and four_a["evalNotCounted"]
+    assert four_a["words"] == validity.EVAL_NOT_COUNTED_WORDS
+    assert four_a["passingWithoutShapeCheck"] == ["gutentag/completion_shortfall_platform"]
+    assert out["subTypes"]["4-b"]["verdict"] == validity.EXCLUDED
+    # the label is evaluation-only: the same summary on tuning keeps the plain words
+    plain = validity.subtype_summary(out["cells"], protocol)["4-a"]
+    assert plain["words"] == validity.SUBTYPE_WORDS[validity.NOT_MADE] and "evalNotCounted" not in plain
+
+
 def test_validity_run_writes_cell_statuses_on_row_cells(tmp_path):
     """End to end without the generation env: build row cells on the fixture's tuning day, run every check, write the
     four result files."""

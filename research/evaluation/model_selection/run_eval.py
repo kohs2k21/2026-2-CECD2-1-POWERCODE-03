@@ -23,7 +23,8 @@ saved results by `aggregate.py`, no model runs; the full report goes to `runs/re
 terminal gets a summary), `speed-row` / `speed-window` (decision speed measured again alone, `speed_only`), `external`
 (the same models on FlowBench / IoT-SFC / RCAEval RE2, `external/run.py`; `--flowbench`, `--iot-sfc`, `--re2`), `rq34` (RQ3 / RQ4 from saved
 results, `runs/report/<plan>/rq34.json`) and `validity` (synthetic validity checks, `validity.py`: one seed, the tuning
-segment by default, cells of roles main / aux / fallback; `--segment eval` re-checks G2 / G3 / G7 only;
+segment by default, cells of roles main / aux / fallback; `--segment eval` re-checks G2 / G3 / G7 (the cell status) and runs AB / GR
+(the evaluation sub-type table only);
 `--attempt` = 1..3, recorded; results under `runs/validity/<plan>/<segment>/s<seed>/a<attempt>/`; the same attempt run
 again retries the failed batches only), `fixed-rules` (hard-rule and rule-recommendation p95 baselines on the same
 injection cache, `fixed_rules.py`, `runs/fixed/<plan>/`), `rule-thresholds` (the p95 rule's number made stricter —
@@ -864,7 +865,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="validity: an extra observed customer case for G6 (.npz from `external.rq34 customer-burst` "
                              "with --label / --cause / --shape / --compare-type), repeatable; report only")
     parser.add_argument("--segment", choices=("tune", "eval"), default="tune",
-                        help="validity: tune = every check; eval = re-check G2 / G3 / G7 only")
+                        help="validity: tune = every check; eval = G2 / G3 / G7 decide the cell status, AB / GR feed the evaluation sub-type table only")
     parser.add_argument("--attempt", type=int, default=1, help="validity: 1 = first run, at most 3 (recorded)")
     parser.add_argument("--roles", nargs="*", help="validity: cell roles to build and check (default protocol "
                                                    "validity.rolesChecked)")

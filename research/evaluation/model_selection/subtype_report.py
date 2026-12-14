@@ -1,4 +1,7 @@
-"""Sub-type table (protocol validity.subTypes) from one or more TUNING validity.json files.
+"""Sub-type table (protocol validity.subTypes) from one or more validity.json files of ONE segment: tuning (the
+verdict), or evaluation (the re-check: recheck_pass statuses and the shape checks run there, G7 / AB / GR; FM is
+tuning-only). Files of different segments are refused (SegmentMixError): a tuning and an evaluation result of the same
+cell must not overwrite each other.
 
 Usage: python -m research.evaluation.model_selection.subtype_report <validity.json> [<validity.json> ...] [--csv out.csv]
        [--cells-csv cells.csv]
@@ -27,6 +30,10 @@ class SubtypeMergeWarning(UserWarning):
     """A merge of validity files that may mix runs: no createdAt, or different protocol versions."""
 
 
+class SegmentMixError(ValueError):
+    """Validity files of different segments (tune and eval) were given to one table."""
+
+
 def ordered(paths: Sequence[Path]) -> list[tuple[str, dict]]:
     """(label, body) oldest first, so a later run of a cell wins whatever order the files are given in: by `createdAt`
     (written by validity since the sub-type table) and, for a file without it, by the file's modification time (with a
@@ -39,6 +46,11 @@ def ordered(paths: Sequence[Path]) -> list[tuple[str, dict]]:
             warnings.warn(f"{path}: no createdAt, ordered by its file time", SubtypeMergeWarning, stacklevel=2)
         when = pd.Timestamp(made).timestamp() if made else Path(path).stat().st_mtime
         items.append((when, index, str(path), body))
+    segments = sorted({str(body.get("segment")) for _, _, _, body in items})
+    if len(segments) > 1:
+        raise SegmentMixError(f"validity files of different segments ({', '.join(segments)}): one table per segment "
+                              "('None' = an older file without a segment field: give it alone or with files of its "
+                              "own segment after checking which segment it is)")
     versions: dict[str, list[str]] = {}
     for _, _, label, body in items:
         versions.setdefault(str(body.get("protocolVersion")), []).append(label)
@@ -60,8 +72,11 @@ def merged_with_sources(items: Sequence[tuple[str, dict]]) -> tuple[dict, dict]:
 
 
 def table(paths: Sequence[Path]) -> pd.DataFrame:
-    cells, source = merged_with_sources(ordered(paths))
+    items = ordered(paths)
+    cells, source = merged_with_sources(items)
     summary = validity.subtype_summary(cells, _paths.load_protocol())
+    if items and items[0][1].get("segment") == "eval":  # one segment per table (`ordered`): the evaluation words
+        summary = validity.eval_subtype_words(summary)
     files_of: dict[str, list[str]] = {}
     for cell_id, label in source.items():
         names = files_of.setdefault(validity.subtype_cell_name(cell_id), [])

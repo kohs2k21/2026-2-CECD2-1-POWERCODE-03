@@ -373,6 +373,18 @@
 - 본 평가와 다른 지표(`rq34.json`의 `metricNote`): FlowBench는 시간이 없어 하루 묶음 경보·사건 재현율 대신 정상 단위 경보 비율·단위(작업) 재현율. IoT-SFC 창 단위는 [t−W, t)에 공격 행이 있으면 대상이라 공격이 끝난 뒤 W분도 맞힌 것으로 셈 → 본 평가와는 사건 재현율로 견줌
 - 산출물은 Git 밖: 점수 `.npz`, IoT 줄인 자료 폴더(`iot_reduced/` 등, `reduce_manifest.json`), 고객 몰림 표본(`customer_burst*`, `burst*.json`)은 패키지 `.gitignore`에 들어 있음. 그래도 `runs/` 아래에 두는 것을 권함
 
+## 2단계 난이도: 시간대 변동·연쇄 장애(연구용, protocol.json 변경 없음)
+
+- `variation.py`: 깨끗한 PROCESS 행에 하루 곡선(정점 14시 KST, 최저 2시)을 곱함. 도착 = 거래 단위로 0~k번 남김(복사본 거래 ID `<id>#v<j>`), 처리시간 = 거래 시간 줄 전체를 첫 START 기준으로 늘림(행 순서 유지). 도착·처리시간 정점/최저 비가 1이면 행을 그대로 둠. 고객 학습 날 시간대 모양은 거의 평평해서(`hourly_profile`로 잼) 곡선은 가정임
+- `hour_rule.py`: 시간대 기준 robust z(`robust_z_hour`). 서버 robust z와 같은 식이고 중앙값·MAD만 (키, KST 시) 칸별로 학습 틱에서 구함(칸 값 20개 미만이면 키 기준 하나). import할 때만 등록되므로 기본 실행·이전 결과는 그대로
+- `cascade.py`: 연쇄 칸 `gutentag/cascade_creep_drop/medium`(3-a `drift_mean_creep` 60분 바로 뒤 2-b `sharp_drop_platform` 10분). 이 프로세스 안에서만 생성기·protocol 사본에 칸을 더함
+- `variation_run.py`: 위 셋을 설치한 뒤 `run_eval`·`budget_compare`를 그대로 부름
+
+```
+python -m research.evaluation.model_selection.variation_run --count-ratio 10 --elapsed-ratio 2.25 --record <폴더> \
+    --cascade --fix-setting lstm_ae=2 run_eval --bundle window --models lstm_ae robust_z robust_z_hour ...
+```
+
 ## 한계(결과 해석 때 함께 적을 것)
 
 1. Numalogic 크기를 난이도에 맞춰 다시 조정함: 위치·길이·모양은 Numalogic이 정하지만 크기는 원래 크기가 아님(`native_sigma`에 원래 크기; 원래 크기 참고 칸 1개를 함께 돌림)
